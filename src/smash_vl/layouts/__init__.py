@@ -45,3 +45,23 @@ def load_timer_layout(name_or_path: str | pathlib.Path) -> dict:
     if missing:
         raise ValueError(f"layout {str(name_or_path)!r} has no usable timer section: missing {missing}")
     return layout
+
+
+def load_stock_layout(name_or_path: str | pathlib.Path) -> dict:
+    """Load the stock-icon layout expected by `StockReader` from a full HUD layout or stock JSON."""
+    layout = load_layout(name_or_path)
+    section = layout["stocks"] if "stocks" in layout else layout
+    icon = section.get("icon") or section.get("icon_size")
+    if icon is None or "left" not in section or "right" not in section:
+        raise ValueError(f"layout {str(name_or_path)!r} has no usable stocks section")
+    return {
+        "screen": layout.get("screen", [1280, 720]),
+        "left": section["left"],
+        "right": section["right"],
+        "icon": list(icon),
+        "pitch": section["pitch"],
+        "max_stocks": section.get("max_stocks", 5),
+        "scale": section.get("scale", 3),
+        "pad": section.get("pad", 4),
+        "blur": section.get("blur", 18),
+    }

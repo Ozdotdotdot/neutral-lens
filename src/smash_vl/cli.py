@@ -3,24 +3,39 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 import time
 
 import numpy as np
 
-from smash_vl.eval.metrics import report_timer
+from smash_vl.eval.damage_metrics import DamageTruth, report_damage
+from smash_vl.eval.metrics import match_stock_losses, report_timer
 from smash_vl.eval.truth import TimerTruth, about_offset, fit_offset, parse_clock
 from smash_vl.geometry import ScreenGeometry, iter_frames
+from smash_vl.layouts import load_stock_layout, load_timer_layout
+from smash_vl.readers.damage import (
+    DamageReader,
+    PaddleOcrDamageBackend,
+    observe_damage,
+)
+from smash_vl.readers.stock_loss import (
+    GameEndDetector,
+    SplashSignalDetector,
+    StockLossDetector,
+    format_stock_loss_report,
+    merge_observations,
+)
+from smash_vl.readers.stocks import DEFAULT_STOCK_LAYOUT, StockReader, observe_stocks
 from smash_vl.readers.timer import (
     DEFAULT_LAYOUT_PATH,
     TimerReader,
     examples,
-    load_layout,
     observe_timer,
     region,
 )
-from smash_vl.schema import read_jsonl, write_jsonl
+from smash_vl.schema import Observation, read_jsonl, write_jsonl
 
 
 def _geometry_from_args(args: argparse.Namespace) -> ScreenGeometry:
@@ -80,7 +95,7 @@ def _load_slices(args: argparse.Namespace, layout: dict, geom: ScreenGeometry):
 
 
 def cmd_calibrate_timer(args: argparse.Namespace) -> None:
-    layout = load_layout(args.layout)
+    layout = load_timer_layout(args.layout)
     geom = _geometry_from_args(args)
     slices, chance = _load_slices(args, layout, geom)
 
@@ -168,7 +183,7 @@ def cmd_read_timer(args: argparse.Namespace) -> None:
     reader = TimerReader.load(args.model)
     geom = _geometry_from_args(args)
     begin = time.monotonic()
-    n = write_jsonl(args.out, observe_timer(iter_frames(args.video), reader, geom))
+    n = write_jsonl(args.out, observe_timer(iter_frames(args.video), reader, geom, source_id=args.video))
     print(f"{n} pictures in {time.monotonic() - begin:.1f} s -> {args.out}")
 
 
@@ -191,15 +206,109 @@ def cmd_eval_timer(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def cmd_read_damage(args: argparse.Namespace) -> None:
+    if args.backend == "paddleocr":
+        reader = PaddleOcrDamageBackend()
+    else:
+        if not args.model:
+            raise SystemExit("--model is required for the template damage backend")
+        reader = DamageReader.load(args.model)
+    geom = _geometry_from_args(args)
+    begin = time.monotonic()
+    n = write_jsonl(args.out, observe_damage(iter_frames(args.video), reader, geom, source_id=args.video))
+    print(f"{n} rows in {time.monotonic() - begin:.1f} s -> {args.out}")
+
+
+def cmd_eval_damage(args: argparse.Namespace) -> None:
+    rows = read_jsonl(args.rows)
+    truth = DamageTruth(args.truth, hold_s=args.hold_s)
+    result = report_damage(rows, truth, args.offset, *args.test)
+    print(json.dumps(result, indent=2))
+
+
+def cmd_read_stocks(args: argparse.Namespace) -> None:
+    geom = _geometry_from_args(args)
+    layout = load_stock_layout(args.layout) if args.layout else DEFAULT_STOCK_LAYOUT
+    begin = time.monotonic()
+    n = write_jsonl(
+        args.out,
+        observe_stocks(iter_frames(args.video), geom, layout=layout, source_id=args.video),
+    )
+    print(f"{n} rows in {time.monotonic() - begin:.1f} s -> {args.out}")
+
+
+def cmd_detect_kos(args: argparse.Namespace) -> None:
+    geom = _geometry_from_args(args)
+    stock_layout = load_stock_layout(args.layout) if args.layout else DEFAULT_STOCK_LAYOUT
+    detector = StockLossDetector()
+
+    if args.obs:
+        streams = ([Observation.from_dict(r) for r in read_jsonl(p)] for p in args.obs)
+        events = list(detector.process_stream(merge_observations(*streams)))
+    else:
+        if not args.video:
+            raise SystemExit("pass either a VIDEO or --obs JSONL files")
+        stock_reader = StockReader(geom, layout=stock_layout, source_id=args.video)
+        splash = SplashSignalDetector(geom, source_id=args.video) if not args.no_signals else None
+        game_end = GameEndDetector(geom, need=3, source_id=args.video) if not args.no_signals else None
+        dmg_stream = None
+        if args.damage_model:
+            dmg_reader = DamageReader.load(args.damage_model)
+            dmg_stream = observe_damage(iter_frames(args.video), dmg_reader, geom, source_id=args.video)
+            # Single-pass video iteration with damage + stocks + signals in time order
+            stock_obs: list[Observation] = []
+            for n, t, img in iter_frames(args.video):
+                stock_obs.extend(stock_reader.push(n, t, img))
+                if splash is not None:
+                    stock_obs.append(splash.push(n, t, img))
+                if game_end is not None:
+                    stock_obs.append(game_end.push(n, t, img))
+            events = list(detector.process_stream(merge_observations(stock_obs, dmg_stream)))
+        else:
+            events = []
+            for n, t, img in iter_frames(args.video):
+                for obs in stock_reader.push(n, t, img):
+                    events.extend(detector.push(obs))
+                if splash is not None:
+                    events.extend(detector.push(splash.push(n, t, img)))
+                if game_end is not None:
+                    events.extend(detector.push(game_end.push(n, t, img)))
+            events.extend(detector.flush())
+
+    if args.out:
+        write_jsonl(args.out, events)
+    report = format_stock_loss_report(events, clip_pre_s=args.clip_pre, clip_post_s=args.clip_post, fmt=args.fmt)
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as fh:
+            fh.write(report)
+    else:
+        print(report, end="")
+
+
+def cmd_eval_kos(args: argparse.Namespace) -> None:
+    pred_rows = read_jsonl(args.events)
+    pred = [(str(r["screen_side"]), float(r["t"])) for r in pred_rows]
+    truth: list[tuple[str, float]] = []
+    with open(args.truth, encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            truth.append((str(row["screen_side"]), float(row["t"]) + args.offset))
+    result = match_stock_losses(pred, truth, tolerances_s=tuple(args.tol))
+    print(json.dumps(result, indent=2))
+
+
+def _add_geometry_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--corners", help="Switch webcam 4-corner file (ffmpeg perspective format).")
+    parser.add_argument("--crop", help="Tournament overlay gameplay box: 'x,y,w,h'.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="smash-vl", description="Video-only Smash Ultimate observation pipeline.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_cal = sub.add_parser("calibrate-timer", help="Calibrate timer digit templates and thresholds.")
     p_cal.add_argument("model", help="Output .npz model path.")
-    p_cal.add_argument("--corners", help="Switch webcam 4-corner file (ffmpeg perspective format).")
-    p_cal.add_argument("--crop", help="Tournament overlay gameplay box: 'x,y,w,h'.")
-    p_cal.add_argument("--layout", default=str(DEFAULT_LAYOUT_PATH), help="Timer layout JSON path.")
+    _add_geometry_args(p_cal)
+    p_cal.add_argument("--layout", default=str(DEFAULT_LAYOUT_PATH), help="Layout name (e.g. 'clean-1v1', 'webcam-timer') or JSON path.")
     p_cal.add_argument(
         "--slice",
         nargs=5,
@@ -213,8 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("video", help="Input video path.")
     p_read.add_argument("model", help="Calibrated .npz model path.")
     p_read.add_argument("out", help="Output observations .jsonl path.")
-    p_read.add_argument("--corners", help="Switch webcam 4-corner file.")
-    p_read.add_argument("--crop", help="Tournament overlay gameplay box: 'x,y,w,h'.")
+    _add_geometry_args(p_read)
 
     p_eval = sub.add_parser("eval-timer", help="Evaluate timer JSONL against a ground-truth CSV.")
     p_eval.add_argument("rows", help="Observations .jsonl path.")
@@ -223,6 +331,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--fit", type=float, nargs=2, metavar=("START", "END"))
     p_eval.add_argument("--test", type=float, nargs=2, required=True, metavar=("START", "END"))
     p_eval.add_argument("--gone", type=float, help="Video second after which no timer is shown.")
+
+    p_rdmg = sub.add_parser("read-damage", help="Run causal video-only damage % reader -> JSONL.")
+    p_rdmg.add_argument("video", help="Input video path.")
+    p_rdmg.add_argument("out", help="Output observations .jsonl path.")
+    p_rdmg.add_argument("--model", help="Calibrated DamageReader .npz path.")
+    p_rdmg.add_argument("--backend", choices=("template", "paddleocr"), default="template")
+    _add_geometry_args(p_rdmg)
+
+    p_edmg = sub.add_parser("eval-damage", help="Evaluate damage % JSONL against a ground-truth CSV.")
+    p_edmg.add_argument("rows", help="Observations .jsonl path.")
+    p_edmg.add_argument("truth", help="Ground-truth CSV path.")
+    p_edmg.add_argument("--offset", type=float, default=0.0, help="Video offset in seconds.")
+    p_edmg.add_argument("--test", type=float, nargs=2, required=True, metavar=("START", "END"))
+    p_edmg.add_argument("--hold-s", type=float, default=None, help="Max hold duration for sparse hand-labeled truth.")
+
+    p_rstk = sub.add_parser("read-stocks", help="Run self-templated stock-icon counter -> JSONL.")
+    p_rstk.add_argument("video", help="Input video path.")
+    p_rstk.add_argument("out", help="Output observations .jsonl path.")
+    p_rstk.add_argument("--layout", default=None, help="Layout name (e.g. 'clean-1v1') or JSON path.")
+    _add_geometry_args(p_rstk)
+
+    p_ko = sub.add_parser("detect-kos", help="Detect causal stock-loss events from video or observation JSONLs.")
+    p_ko.add_argument("video", nargs="?", help="Input video path (omit if passing --obs).")
+    p_ko.add_argument("--obs", nargs="+", help="Precomputed observation JSONL files to fuse.")
+    p_ko.add_argument("--damage-model", help="Optional calibrated DamageReader .npz path.")
+    p_ko.add_argument("--layout", default=None, help="Layout name (e.g. 'clean-1v1') or JSON path.")
+    p_ko.add_argument("--no-signals", action="store_true", help="Disable splash and GAME! visual detectors.")
+    p_ko.add_argument("--out", help="Optional output StockLossEvent .jsonl path.")
+    p_ko.add_argument("--report", help="Optional output report file path (defaults to stdout).")
+    p_ko.add_argument("--fmt", choices=("markdown", "json"), default="markdown")
+    p_ko.add_argument("--clip-pre", type=float, default=4.0)
+    p_ko.add_argument("--clip-post", type=float, default=2.0)
+    _add_geometry_args(p_ko)
+
+    p_eko = sub.add_parser("eval-kos", help="Score predicted stock-loss JSONL against truth CSV (screen_side,t).")
+    p_eko.add_argument("events", help="Predicted StockLossEvent .jsonl path.")
+    p_eko.add_argument("truth", help="Ground-truth KO CSV with columns 'screen_side,t'.")
+    p_eko.add_argument("--offset", type=float, default=0.0)
+    p_eko.add_argument("--tol", type=float, nargs="+", default=[0.5, 1.0, 5.0])
 
     return ap
 
@@ -233,6 +380,11 @@ def main(argv: list[str] | None = None) -> None:
         "calibrate-timer": cmd_calibrate_timer,
         "read-timer": cmd_read_timer,
         "eval-timer": cmd_eval_timer,
+        "read-damage": cmd_read_damage,
+        "eval-damage": cmd_eval_damage,
+        "read-stocks": cmd_read_stocks,
+        "detect-kos": cmd_detect_kos,
+        "eval-kos": cmd_eval_kos,
     }[args.cmd](args)
 
 

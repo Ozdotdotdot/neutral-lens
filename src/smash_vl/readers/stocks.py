@@ -10,6 +10,7 @@ bright slots instead does not work (1/14 in RunItBack, see `docs/PRIOR-ART.md`).
 
 from __future__ import annotations
 
+import math
 from typing import Iterable, Iterator, Literal
 
 import cv2
@@ -40,13 +41,18 @@ DEFAULT_STOCK_LAYOUT: dict = {
 }
 
 
+def _icon_size(layout: dict) -> tuple[int, int]:
+    w, h = layout.get("icon") or layout["icon_size"]
+    return int(w), int(h)
+
+
 def side_roi_layout(layout: dict, side: Side) -> dict:
     """ROI description of one side's icon row, as `ScreenGeometry.roi_matrix` expects."""
     x, y = layout[side]
-    w, h = layout["icon"]
-    pad = layout["pad"]
-    width = layout["pitch"] * (layout["max_stocks"] - 1) + w + 2 * pad
-    return {"screen": layout["screen"], "roi": [x - pad, y - pad, width, h + 2 * pad], "scale": layout["scale"]}
+    w, h = _icon_size(layout)
+    pad = int(layout["pad"])
+    width = int(math.ceil(layout["pitch"] * (layout["max_stocks"] - 1) + w + 2 * pad))
+    return {"screen": layout["screen"], "roi": [int(x) - pad, int(y) - pad, width, h + 2 * pad], "scale": layout["scale"]}
 
 
 def stock_region(picture: np.ndarray, matrix: np.ndarray, layout: dict, side: Side) -> np.ndarray:
@@ -79,16 +85,17 @@ def _mean_unit(rows: list[np.ndarray]) -> np.ndarray:
 
 def slot_views(roi: np.ndarray, layout: dict, slot: int, shift: int = 1, dx: int = 0) -> np.ndarray:
     """All `(dx, dy)`-shifted views of one slot as unit rows; the unshifted view is first."""
-    s, pad = layout["scale"], layout["pad"]
-    w, h = layout["icon"]
-    x0 = pad + slot * layout["pitch"] + dx
+    s, pad = int(layout["scale"]), int(layout["pad"])
+    w, h = _icon_size(layout)
+    x0 = pad + slot * float(layout["pitch"]) + dx
     moves = sorted(
         ((mx, my) for my in range(-shift, shift + 1) for mx in range(-shift, shift + 1)),
         key=lambda m: (abs(m[0]) + abs(m[1]), m),
     )
     rows = []
     for mx, my in moves:
-        x, y = (x0 + mx) * s, (pad + my) * s
+        x = int(round((x0 + mx) * s))
+        y = int(round((pad + my) * s))
         if x < 0 or y < 0 or x + w * s > roi.shape[1] or y + h * s > roi.shape[0]:
             continue
         rows.append(roi[y : y + h * s : 2, x : x + w * s : 2].ravel())
