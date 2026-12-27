@@ -4,7 +4,8 @@ Pixels in, structured `Observation` rows out: this module never imports ground-t
 telemetry or game internals, and ships no game artwork.
 
 Each side's stock icon is captured from its own first slot at match start, then every
-slot is scored by normalized cross-correlation against that learned icon. Counting
+slot is scored by normalized cross-correlation against that learned icon, per colour
+channel and only over the pixels that belong to the icon rather than to the scenery. Counting
 bright slots instead does not work (1/14 in RunItBack, see `docs/PRIOR-ART.md`).
 """
 
@@ -22,12 +23,12 @@ from smash_vl.schema import ObsStatus, Observation
 
 cv2.setNumThreads(1)
 
-MODEL_VERSION = "stocks-self-template-v1"
+MODEL_VERSION = "stocks-self-template-v2"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 
-# Canonical 1280x720 1v1 layout. `scale`, `pad`, and `blur` control the warped ROI:
-# pixels per canonical pixel, canonical border around the icon row, high-pass sigma.
+# Canonical 1280x720 1v1 layout. `scale` and `pad` control the warped ROI: pixels per
+# canonical pixel, and canonical border around the icon row.
 DEFAULT_STOCK_LAYOUT: dict = {
     "screen": [1280, 720],
     "left": [318, 691],
@@ -37,7 +38,6 @@ DEFAULT_STOCK_LAYOUT: dict = {
     "max_stocks": 5,
     "scale": 3,
     "pad": 4,
-    "blur": 18,
 }
 
 
@@ -56,35 +56,17 @@ def side_roi_layout(layout: dict, side: Side) -> dict:
 
 
 def stock_region(picture: np.ndarray, matrix: np.ndarray, layout: dict, side: Side) -> np.ndarray:
-    """Warp one side's icon row to canonical size; returns the unfiltered grey ROI."""
+    """Warp one side's icon row to canonical size; returns the unfiltered BGR ROI."""
     _, _, w, h = side_roi_layout(layout, side)["roi"]
     s = layout["scale"]
     out = cv2.warpPerspective(
         picture, matrix, (w * s, h * s), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
     )
-    return cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
-
-def high_pass(grey: np.ndarray, layout: dict) -> np.ndarray:
-    return grey - cv2.GaussianBlur(grey, (0, 0), layout["blur"])
-
-
-def _unit_rows(rows: np.ndarray, flat: float = 2.0) -> np.ndarray:
-    """Zero-mean, unit-norm rows. Rows whose contrast is under `flat` grey levels become
-    zero, so near-flat scenery correlates with nothing."""
-    rows = rows - rows.mean(axis=1, keepdims=True)
-    norms = np.linalg.norm(rows, axis=1, keepdims=True)
-    return np.where(norms > flat * rows.shape[1] ** 0.5, rows / np.maximum(norms, 1e-6), 0.0)
-
-
-def _mean_unit(rows: list[np.ndarray]) -> np.ndarray:
-    """Unit-norm average of unit rows."""
-    mean = np.mean(rows, axis=0)
-    return mean / max(float(np.linalg.norm(mean)), 1e-6)
+    return out.astype(np.float32)
 
 
 def slot_views(roi: np.ndarray, layout: dict, slot: int, shift: int = 1, dx: int = 0) -> np.ndarray:
-    """All `(dx, dy)`-shifted views of one slot as unit rows; the unshifted view is first."""
+    """All `(dx, dy)`-shifted views of one slot, shape (views, pixels, 3); the unshifted one is first."""
     s, pad = int(layout["scale"]), int(layout["pad"])
     w, h = _icon_size(layout)
     x0 = pad + slot * float(layout["pitch"]) + dx
@@ -98,8 +80,66 @@ def slot_views(roi: np.ndarray, layout: dict, slot: int, shift: int = 1, dx: int
         y = int(round((pad + my) * s))
         if x < 0 or y < 0 or x + w * s > roi.shape[1] or y + h * s > roi.shape[0]:
             continue
-        rows.append(roi[y : y + h * s : 2, x : x + w * s : 2].ravel())
-    return _unit_rows(np.stack(rows))
+        rows.append(roi[y : y + h * s : 2, x : x + w * s : 2].reshape(-1, 3))
+    return np.stack(rows)
+
+
+def _centred(views: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Views minus their weighted mean **per colour channel**, times sqrt(weight), and their RMS.
+
+    One mean over all three channels would let any scenery of the icon's overall colour
+    match it: orange on orange scores high without a single matching edge.
+    """
+    w = weights / weights.sum()
+    mean = np.einsum("p,npc->nc", w, views)
+    out = ((views - mean[:, None, :]) * np.sqrt(w)[None, :, None]).reshape(len(views), -1)
+    return out, np.linalg.norm(out, axis=1)
+
+
+def _alike(views: np.ndarray, icon: np.ndarray, weights: np.ndarray | None = None, faintest: float = 0.25) -> np.ndarray:
+    """Correlation of each view with `icon` (pixels, 3). Views much fainter than it score 0."""
+    weights = np.ones(len(icon), np.float32) if weights is None else weights
+    v, contrast = _centred(views, weights)
+    (t,), (strength,) = _centred(icon[None], weights)
+    least = max(faintest * float(strength), 3.0)
+    return np.where(contrast > least, v @ t / np.maximum(contrast * max(float(strength), 1e-6), 1e-6), 0.0)
+
+
+class IconTemplate:
+    """One player's icon, and which pixels of its box really belong to it.
+
+    The icon is not a rectangle: the corners of its box show moving scenery, and a bright
+    stage there used to outweigh the icon itself, which read as a lost stock. Icon pixels
+    repeat from one sample to the next and scenery does not, so the pixels that vary most
+    are ignored. Until the scenery has moved there is nothing to tell apart and the whole
+    box counts. `add` keeps a bounded number of samples.
+    """
+
+    def __init__(self, samples: Iterable[np.ndarray], keep: int = 48, scenery: float = 8.0):
+        self.samples = [np.asarray(v, np.float32) for v in samples]
+        self.keep = keep
+        self.scenery = scenery
+        self.refresh()
+
+    def refresh(self) -> None:
+        stack = np.stack(self.samples)
+        self.icon = np.median(stack, axis=0)
+        spread = np.abs(stack - self.icon).mean(axis=(0, 2))
+        low, high = np.quantile(spread, [0.1, 0.9])
+        if high - low < self.scenery:
+            self.weights = np.ones(len(spread), np.float32)
+        else:
+            # 1 below the first quarter of the range, 0 above the third.
+            self.weights = np.clip(1.5 - 2.0 * (spread - low) / (high - low), 0.0, 1.0).astype(np.float32)
+
+    def add(self, view: np.ndarray) -> None:
+        self.samples.append(np.asarray(view, np.float32))
+        if len(self.samples) > self.keep:
+            self.samples = self.samples[::2]  # thinning keeps old and new scenery alike
+        self.refresh()
+
+    def score(self, views: np.ndarray) -> float:
+        return float(_alike(views, self.icon, self.weights).max())
 
 
 class IconLearner:
@@ -128,26 +168,23 @@ class IconLearner:
 
     def reset(self) -> None:
         self.stocks: int | None = None
-        self.samples: list[np.ndarray] = []
+        self.samples: list[list[np.ndarray]] = []
         self.since: float | None = None
 
-    def push(self, t: float, roi: np.ndarray) -> np.ndarray | None:
+    def push(self, t: float, roi: np.ndarray) -> IconTemplate | None:
         """Add one distinct picture; returns the icon template once it is stable."""
-        s, pad = self.layout["scale"], self.layout["pad"]
-        w, h = self.layout["icon"]
-        slot0 = roi[pad * s : (pad + h) * s, pad * s : (pad + w) * s]
-        if float(slot0.std()) < self.min_contrast:
+        first = slot_views(roi, self.layout, 0, shift=0)[0]
+        if float(first.std(axis=0).max()) < self.min_contrast:
             self.reset()
             return None
-        first = slot_views(roi, self.layout, 0, shift=0)[0]
-        between = slot_views(roi, self.layout, 0, shift=0, dx=self.layout["pitch"] // 2)
-        if float((between @ first).max()) >= self.alike:
+        between = slot_views(roi, self.layout, 0, shift=0, dx=int(self.layout["pitch"] // 2))
+        if float(_alike(between, first).max()) >= self.alike:
             self.reset()
             return None
         views = [first]
         for slot in range(1, self.layout["max_stocks"]):
             near = slot_views(roi, self.layout, slot, shift=1)
-            scores = near @ first
+            scores = _alike(near, first)
             best = int(np.argmax(scores))
             if scores[best] < self.alike:
                 break
@@ -155,18 +192,18 @@ class IconLearner:
         if len(views) < self.min_init_stocks:
             self.reset()
             return None
-        view = _mean_unit(views)
-        if self.samples and (
-            self.stocks != len(views) or float(view @ _mean_unit(self.samples)) < self.alike
-        ):
-            self.reset()
+        if self.samples:
+            before = np.mean([v for picture in self.samples for v in picture], axis=0)
+            if self.stocks != len(views) or float(_alike(np.mean(views, axis=0)[None], before)[0]) < self.alike:
+                self.reset()
         if self.since is None:
             self.since = t
         self.stocks = len(views)
-        self.samples.append(view)
+        self.samples.append(views)
         if len(self.samples) < self.init_pictures:
             return None
-        return _mean_unit(self.samples)
+        self.samples = self.samples[-2 * self.init_pictures :]
+        return IconTemplate(v for picture in self.samples for v in picture)
 
 
 class StockTracker:
@@ -256,7 +293,8 @@ class _SideState:
     def __init__(self, learner: IconLearner, tracker: StockTracker):
         self.learner = learner
         self.tracker = tracker
-        self.template: np.ndarray | None = None
+        self.template: IconTemplate | None = None
+        self.sampled_t = -math.inf
 
 
 class StockReader:
@@ -274,8 +312,10 @@ class StockReader:
         layout: dict | None = None,
         init_pictures: int = 5,
         min_init_stocks: int = 2,
-        score: float = 0.65,
-        empty_score: float = 0.57,
+        score: float = 0.75,
+        empty_score: float = 0.6,
+        bright: float = 225.0,
+        sample_every_s: float = 0.5,
         shift: int = 1,
         relearn_s: float = 1.0,
         tracker_options: dict | None = None,
@@ -292,6 +332,8 @@ class StockReader:
             raise ValueError("shift must not exceed the layout pad")
         self.score = score
         self.empty_score = empty_score
+        self.bright = bright
+        self.sample_every_s = sample_every_s
         self.shift = shift
         self.relearn_s = relearn_s
         self.source_id = source_id
@@ -311,18 +353,24 @@ class StockReader:
         self._prev_roi: np.ndarray | None = None
         self._seen_since: float | None = None
 
-    def slot_scores(self, roi: np.ndarray, template: np.ndarray) -> list[float]:
+    def slot_scores(self, roi: np.ndarray, template: IconTemplate) -> list[float]:
         return [
-            float((slot_views(roi, self.layout, slot, self.shift) @ template).max())
-            for slot in range(self.layout["max_stocks"])
+            template.score(slot_views(roi, self.layout, slot, self.shift)) for slot in range(self.layout["max_stocks"])
         ]
 
-    def count(self, scores: list[float]) -> int | None:
-        """Contiguous icons from slot 0, or None if any slot is unclear or out of order."""
+    def count(self, scores: list[float], glare: bool = False) -> int | None:
+        """Contiguous icons from slot 0, or None if any slot is unclear or out of order.
+
+        `glare` says that slot 0 is almost white, where a camera may wash an icon out: then
+        "no icons" is unknown. Later slots need no such care, because the icon left of the
+        first missing one was read in the very same picture.
+        """
         k = 0
         while k < len(scores) and scores[k] >= self.score:
             k += 1
-        return k if all(s < self.empty_score for s in scores[k:]) else None
+        if not all(s < self.empty_score for s in scores[k:]):
+            return None
+        return None if k == 0 and glare else k
 
     def push(self, frame: int, t: float, picture: np.ndarray) -> list[Observation]:
         if self._shape != picture.shape[:2]:
@@ -330,23 +378,23 @@ class StockReader:
             self._matrices = {
                 side: self.geometry.roi_matrix(side_roi_layout(self.layout, side), picture.shape) for side in SIDES
             }
-        greys = {side: stock_region(picture, self._matrices[side], self.layout, side) for side in SIDES}
+        regions = {side: stock_region(picture, self._matrices[side], self.layout, side) for side in SIDES}
         thumb = cv2.resize(picture, (64, 36), interpolation=cv2.INTER_AREA)
-        both = np.stack([greys["left"], greys["right"]])
+        both = np.stack([regions["left"], regions["right"]])
         is_dup = _is_duplicate_frame(self._prev_thumb, thumb, self._prev_roi, both, self.dup_tol)
         if not is_dup:
             self.picture_id += 1
             self._prev_thumb, self._prev_roi = thumb, both
 
-        rois = {side: high_pass(greys[side], self.layout) for side in SIDES}
         scores: dict[Side, list[float]] = {}
         counts: dict[Side, int | None] = {}
         for side in SIDES:
             state = self.sides[side]
-            scores[side] = [] if state.template is None else self.slot_scores(rois[side], state.template)
-            counts[side] = self.count(scores[side]) if scores[side] else None
+            scores[side] = [] if state.template is None else self.slot_scores(regions[side], state.template)
+            washed = float(slot_views(regions[side], self.layout, 0, shift=0).mean()) > self.bright
+            counts[side] = self.count(scores[side], washed) if scores[side] else None
             if not is_dup:
-                self._learn(state, t, rois[side], counts[side])
+                self._learn(state, t, regions[side], counts[side])
 
         t_round = round(float(t), 3)
         rows = []
@@ -396,6 +444,13 @@ class StockReader:
 
     def _learn(self, state: _SideState, t: float, roi: np.ndarray, count: int | None) -> None:
         """Learn the first icon, or a new one when a new match shows a different fighter."""
+        if state.template is not None and state.tracker.value and t >= state.sampled_t + self.sample_every_s:
+            # More scenery behind the first icon tells icon and scenery pixels further apart.
+            views = slot_views(roi, self.layout, 0, self.shift)
+            scores = _alike(views, state.template.icon, state.template.weights)
+            if scores.max() >= self.empty_score:
+                state.template.add(views[int(scores.argmax())])
+                state.sampled_t = t
         if count:
             state.learner.reset()
             return
@@ -405,8 +460,9 @@ class StockReader:
         if state.template is not None:
             if t - state.learner.since < self.relearn_s:  # type: ignore[operator]
                 return
-            # The old count belongs to the old fighter; it must not read as a rise or fall.
-            state.tracker.reset()
+            if state.template.score(icon.icon[None]) < self.empty_score:
+                # The old count belongs to the old fighter; it must not read as a rise or fall.
+                state.tracker.reset()
         state.template = icon
         state.learner.reset()
 

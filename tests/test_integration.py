@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import weakref
 
 import cv2
 import numpy as np
+import pytest
 
 from smash_vl import cli
+from smash_vl.eval import tournament_bench
 from smash_vl.eval.metrics import match_stock_losses
 from smash_vl.geometry import ScreenGeometry
 from smash_vl.layouts import load_stock_layout, load_timer_layout
@@ -149,3 +152,67 @@ def test_damage_and_stocks_fuse_end_to_end_via_cli(tmp_path):
     )
     assert scores["0.5s"]["f1"] == 1.0
     assert scores["0.5s"]["wrong_side_count"] == 0
+
+
+def test_clock_truth_from_sparse_labels(tmp_path):
+    path = tmp_path / "timer.csv"
+    path.write_text("video_s,clock_s\n10.0,419.85\n15.0,414.85\n", encoding="utf-8")
+    ref = tournament_bench.ClockTruth(path)
+    assert ref.at([9.9, 10.0, 10.84, 10.86, 14.9, 15.0, 15.1]).tolist() == [-1, 419, 419, 418, 414, 414, -1]
+
+
+def test_bench_pipeline_streams_one_frame_at_a_time_and_finds_the_ko(tmp_path):
+    """All readers share one pass; the only frame alive is the current one."""
+    s_layout, clean = load_stock_layout("clean-1v1"), damage.CLEAN_DAMAGE_LAYOUT
+    drawn = {**clean, "left": [clean["left"][0], clean["left"][1], 0, 0], "scale": 1}
+    alive: list[weakref.ref] = []
+    most_alive = 0
+
+    def frames():
+        nonlocal most_alive
+        for i in range(105):
+            t = i / 15
+            blank = 3.0 <= t < 4.2
+            img = _draw_match_frame(i, s_layout, drawn, 3 if t < 3.0 else 2, 3, None if blank else (87 if t < 3 else 0), 41)
+            alive.append(weakref.ref(img))
+            most_alive = max(most_alive, sum(r() is not None for r in alive))
+            yield i, t, img
+            del img
+
+    box = damage.side_layout(clean, "left")
+    matrix = ScreenGeometry.full().roi_matrix(box, (720, 1280, 3))
+    shown = [0, 12, 34, 56, 78, 90, 41, 87, 123]
+    crops = [damage.crop_side(_draw_match_frame(i, s_layout, drawn, 3, 3, n, 0), matrix, box) for i, n in enumerate(shown)]
+    percent = damage.GlyphDamageReader(*damage.glyph_templates(crops, shown))
+
+    layout = load_timer_layout("clean-1v1")
+    size = len(timer.patch(np.zeros((120, 260), np.float32), layout["cells"]["ones"]))
+    colon = len(timer.patch(np.zeros((120, 260), np.float32), layout["cells"]["colon"]))
+    noise = np.random.default_rng(0).standard_normal((10, size)).astype(np.float32)
+    noise /= np.linalg.norm(noise, axis=1, keepdims=True)
+    clock = timer.TimerReader(noise, np.arange(10), np.ones((1, colon), np.float32) / colon**0.5, layout, score=0.9)
+
+    rows, events, _ = tournament_bench.run_pipeline(frames(), clock, percent, "synthetic")
+    assert most_alive <= 2
+    assert len(rows) == 105 * 7 and {r.source_id for r in rows} == {"synthetic"}
+    assert [r.t for r in rows] == sorted(r.t for r in rows)
+    assert [(e.screen_side, e.t, e.stocks_before, e.stocks_after) for e in events] == [("left", 3.0, 3, 2)]
+    assert events[0].meta["strength"] == "ok"
+
+
+def test_frozen_models_refuse_changes(tmp_path, monkeypatch):
+    models, clips = tmp_path / "models", tmp_path / "clips"
+    models.mkdir()
+    clips.mkdir()
+    for name in (tournament_bench.TIMER_MODEL, tournament_bench.DAMAGE_MODEL):
+        (models / name).write_bytes(b"model")
+    frozen = {"sha256": tournament_bench._hashes(models)}
+    (models / tournament_bench.FROZEN).write_text(json.dumps(frozen), encoding="utf-8")
+    (clips / "clips.json").write_text("[]", encoding="utf-8")
+    args = ["score", "--clips", str(clips), "--models", str(models), "--out", str(tmp_path), "--once"]
+    tournament_bench.main(args)
+    with pytest.raises(SystemExit, match="scored once"):
+        tournament_bench.main(args)
+    (models / tournament_bench.DAMAGE_MODEL).write_bytes(b"tuned")
+    with pytest.raises(SystemExit, match="changed since they were frozen"):
+        tournament_bench.main(args[:-1])

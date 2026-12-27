@@ -32,6 +32,7 @@ from smash_vl.schema import ObsStatus, Observation
 cv2.setNumThreads(1)
 
 MODEL_VERSION = "damage-nn-causal-v1"
+GLYPH_MODEL_VERSION = "damage-glyph-causal-v1"
 OCR_MODEL_VERSION = "damage-paddleocr-causal-v1"
 SIDES: tuple[Literal["left", "right"], ...] = ("left", "right")
 SLOTS = ("hundreds", "tens", "ones")
@@ -55,6 +56,22 @@ DEFAULT_DAMAGE_LAYOUT: dict[str, Any] = {
         "tens": [82, 22, 68, 94],
         "ones": [146, 22, 68, 94],
     },
+}
+
+# For `GlyphDamageReader` on clean 1v1 video, from the digit places measured for layout
+# `ssbu_1v1_clean_v1` (docs/HUD-LAYOUTS.md). The real digits are 33 px apart, not 32. The
+# hundreds slot lies over the fighter portrait, which shows whenever damage is below 100%.
+CLEAN_DAMAGE_LAYOUT: dict[str, Any] = {
+    "version": "ssbu_1v1_clean_v1",
+    "screen": [1280, 720],
+    "left": [333, 613, 102, 48],
+    "right": [826, 613, 102, 48],
+    "scale": 1,
+    "pad": 8,
+    "shift": {"reach": 6, "step": 1},
+    "outline": 3,  # width of the dark outline around a digit
+    "decimal_point": [27, 37, 9, 9],  # inside a digit cell; drawn over the ones digit only
+    "cells": {"hundreds": [0, 0, 36, 48], "tens": [33, 0, 36, 48], "ones": [66, 0, 36, 48]},
 }
 
 
@@ -249,8 +266,11 @@ class DamageReader:
         )
 
     @classmethod
-    def load(cls, path: str | pathlib.Path) -> DamageReader:
+    def load(cls, path: str | pathlib.Path) -> DamageReader | GlyphDamageReader:
+        """Load any damage model file: the file decides which of the two readers it is."""
         with np.load(path, allow_pickle=False) as z:
+            if "glyphs" in z:
+                return GlyphDamageReader._from_file(z)
             return cls(
                 z["digits"].astype(np.float32),
                 z["names"],
@@ -325,6 +345,165 @@ class DamageReader:
         if margin < self.margin:
             return _reading("weak", "weak", guess=value, score=score, margin=margin, contrast=contrast)
         return _reading("ok", "ok", percent=value, score=score, margin=margin, contrast=contrast)
+
+
+def glyph_templates(
+    crops: Iterable[np.ndarray], percents: Iterable[int], layout: dict[str, Any] = CLEAN_DAMAGE_LAYOUT
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average picture and mask of the digits 0-9, both (10, height, width), from steady crops.
+
+    Uses the red plane: the fill stays bright in it from 0% white to 150%+ dark red, and the
+    outline stays black. A mask covers the fill and that outline, nothing else.
+    """
+    pad, s = layout["pad"] * layout["scale"], layout["scale"]
+    found: list[list[np.ndarray]] = [[] for _ in range(10)]
+    for crop, percent in zip(crops, percents):
+        for slot, digit in zip(SLOTS, split_percent(int(percent))):
+            if digit is None:
+                continue
+            x, y, w, h = layout["cells"][slot]
+            cell = crop[y + pad : y + pad + h, x + pad : x + pad + w, 2].astype(np.float32)
+            low, high = float(cell.min()), float(np.percentile(cell, 95))
+            found[digit].append((cell - low) / max(high - low, 1.0))
+    missing = [digit for digit, cells in enumerate(found) if not cells]
+    if missing:
+        raise ValueError(f"the calibration never shows {missing}")
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * layout["outline"] * s + 1,) * 2)
+    px, py, pw, ph = (v * s for v in layout["decimal_point"])
+    glyphs, masks = [], []
+    for cells in found:
+        mean = np.median(np.stack(cells), axis=0)
+        # Scenery can be as bright as the fill, but it does not stay the same.
+        steady = np.abs(np.stack(cells) - mean).mean(axis=0) < 0.2
+        _, parts, stats, _ = cv2.connectedComponentsWithStats(((mean > 0.55) & steady).astype(np.uint8))
+        fill = (parts == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype(np.uint8)
+        mask = cv2.dilate(fill, kernel)
+        mask[py : py + ph, px : px + pw] = 0
+        glyphs.append(np.where(fill, mean, np.minimum(mean, 0.5)))
+        masks.append(mask)
+    return np.float32(glyphs), np.float32(masks)
+
+
+class GlyphDamageReader:
+    """Matches only the pixels a digit itself paints: its fill and its dark outline.
+
+    `DamageReader` compares whole cells, so real footage defeats it: behind the digits the
+    stage moves, and left of a number below 100% is the fighter portrait. A digit looks the
+    same in every game, and here everything outside its outline is ignored. The scenery on a
+    blank display then simply fails to look like any digit.
+
+    Limits:
+      - `score`: least correlation for a slot to show a digit
+      - `empty`: below this correlation with every digit, a leading slot shows none
+      - `blank`: below this, the ones slot shows none; only then can the display be blank
+      - `margin`: least lead over the runner-up digit for a sure reading
+      - `contrast`: least RMS inside the mask, in grey levels
+      - `shift_cost`: score lost per pixel of shift, so that steady digits win over chance
+    """
+
+    LIMITS = ("score", "empty", "blank", "margin", "contrast", "shift_cost")
+    tracker_options = {"blank_hold_s": 0.35}
+
+    def __init__(
+        self,
+        glyphs: np.ndarray,
+        masks: np.ndarray,
+        layout: dict[str, Any] = CLEAN_DAMAGE_LAYOUT,
+        score: float = 0.68,
+        empty: float = 0.6,
+        blank: float = 0.5,
+        margin: float = 0.06,
+        contrast: float = 12.0,
+        shift_cost: float = 0.004,
+        model_version: str = GLYPH_MODEL_VERSION,
+    ):
+        self.glyphs = np.asarray(glyphs, np.float32)
+        self.masks = np.asarray(masks, np.float32)
+        self.layout = layout
+        self.score = score
+        self.empty = empty
+        self.blank = blank
+        self.margin = margin
+        self.contrast = contrast
+        self.shift_cost = shift_cost
+        self.model_version = model_version
+
+        weights = self.masks.reshape(10, -1)
+        weights = weights / weights.sum(axis=1, keepdims=True)
+        flat = self.glyphs.reshape(10, -1)
+        flat = flat - (weights * flat).sum(axis=1, keepdims=True)
+        flat = flat / np.sqrt((weights * flat * flat).sum(axis=1, keepdims=True))
+        self._weights, self._weighted = weights, weights * flat
+        reach, step = layout["shift"]["reach"], layout["shift"]["step"]
+        moves = np.arange(-reach, reach + 1, step)
+        self._cost = shift_cost / layout["scale"] * np.hypot(*np.meshgrid(moves, moves, indexing="ij")).ravel()
+
+    def save(self, path: str | pathlib.Path) -> None:
+        np.savez(
+            path,
+            glyphs=self.glyphs.astype(np.float16),
+            masks=self.masks.astype(np.float16),
+            layout=json.dumps(self.layout),
+            limits=[getattr(self, name) for name in self.LIMITS],
+            model_version=self.model_version,
+        )
+
+    @classmethod
+    def _from_file(cls, z: Any) -> GlyphDamageReader:
+        limits = dict(zip(cls.LIMITS, map(float, z["limits"])))
+        layout = json.loads(str(z["layout"]))
+        return cls(z["glyphs"], z["masks"], layout, **limits, model_version=str(z["model_version"]))
+
+    @classmethod
+    def load(cls, path: str | pathlib.Path) -> GlyphDamageReader:
+        with np.load(path, allow_pickle=False) as z:
+            return cls._from_file(z)
+
+    def measure(self, crop: np.ndarray) -> list[dict[str, float]]:
+        """Per slot: best digit, its score, its margin and the contrast where it was found."""
+        red = crop[:, :, 2].astype(np.float32)
+        pad, reach, step = self.layout["pad"] * self.layout["scale"], self.layout["shift"]["reach"], self.layout["shift"]["step"]
+        out = []
+        for slot in SLOTS:
+            x, y, w, h = self.layout["cells"][slot]
+            area = red[y + pad - reach : y + pad + h + reach, x + pad - reach : x + pad + w + reach]
+            views = np.lib.stride_tricks.sliding_window_view(area, (h, w))[::step, ::step].reshape(-1, h * w).T
+            spread = np.sqrt(np.maximum(self._weights @ (views * views) - (self._weights @ views) ** 2, 1e-6))
+            alike = np.where(spread >= self.contrast, (self._weighted @ views) / spread, 0.0) - self._cost
+            best = alike.max(axis=1)
+            order = np.argsort(best)
+            digit = int(order[-1])
+            out.append(
+                {
+                    "digit": digit,
+                    "score": float(best[digit]),
+                    "margin": float(best[digit] - best[order[-2]]),
+                    "contrast": float(spread[digit, int(alike[digit].argmax())]),
+                }
+            )
+        return out
+
+    def read(self, crop: np.ndarray) -> dict[str, Any]:
+        """Classify one crop into a sure `percent`, a weak `guess`, `blank`, or `unknown`."""
+        if _washed_out(crop):
+            return _reading("unknown", "overexposed")
+        slots = self.measure(crop)
+        ones = slots[-1]
+        if ones["score"] < self.blank and all(slot["score"] < self.empty for slot in slots):
+            return _reading("blank", "blank_hud", score=max(ones["score"], 0.0), contrast=ones["contrast"])
+        shown = [slot["digit"] if slot["score"] >= self.score else None for slot in slots]
+        used = [slot for slot, digit in zip(slots, shown) if digit is not None]
+        if ones["score"] < self.score or any(self.empty <= slot["score"] < self.score for slot in slots):
+            # A leading slot in doubt matters as much as the ones: 129 must not read as 29.
+            return _reading("unknown", "unreadable", score=ones["score"], contrast=ones["contrast"])
+        score, margin = min(slot["score"] for slot in used), min(slot["margin"] for slot in used)
+        value = sum((digit or 0) * unit for digit, unit in zip(shown, (100, 10, 1)))
+        if tuple(shown) != split_percent(value):
+            return _reading("unknown", "malformed", score=score, margin=margin, contrast=ones["contrast"])
+        if margin < self.margin:
+            return _reading("weak", "weak", guess=value, score=score, margin=margin, contrast=ones["contrast"])
+        return _reading("ok", "ok", percent=value, score=score, margin=margin, contrast=ones["contrast"])
 
 
 def parse_percent_text(text: str) -> int | None:
@@ -435,6 +614,9 @@ class DamageTracker:
     `jump_window` seconds, a rise above `max_rise` or a drop above `max_drop` that does not
     look like a respawn (`respawn_below`) needs `jump_pictures` pictures. Unreadable pictures
     in between neither help nor hurt; any other readable picture starts the count again.
+
+    A blank must also last `blank_hold_s`. After a hit the digits scatter and glow without
+    their outline for up to about 0.25 s, which looks like no digits at all.
     """
 
     def __init__(
@@ -447,7 +629,9 @@ class DamageTracker:
         jump_window: float = 1.0,
         pending_memory: float = 1.0,
         memory: float = 10.0,
+        blank_hold_s: float = 0.0,
     ):
+        self.blank_hold_s = blank_hold_s
         self.confirm_pictures = confirm_pictures
         self.jump_pictures = max(confirm_pictures, jump_pictures)
         self.max_rise = max_rise
@@ -509,7 +693,8 @@ class DamageTracker:
             self.pending.picture_id = picture_id
 
         now = self.pending
-        if now.pictures >= now.need:
+        held_long = reading != BLANK or t - now.since >= self.blank_hold_s - 1e-9
+        if now.pictures >= now.need and held_long:
             self.held, self.held_since, self.held_last = reading, now.since, t
             self.pending = None
             return self._confirmed()
@@ -537,7 +722,7 @@ def observe_damage(
     `meta["raw_status"]` is what this picture alone says, before tracking. `meta["since"]`
     is the first evidence for the row's claim: on blank rows, the first blank picture.
     """
-    trackers = trackers or {side: DamageTracker() for side in SIDES}
+    trackers = trackers or {side: DamageTracker(**getattr(reader, "tracker_options", {})) for side in SIDES}
     layouts = {side: side_layout(reader.layout, side) for side in SIDES}
     matrices: dict[str, np.ndarray] = {}
     last_shape: tuple[int, ...] | None = None

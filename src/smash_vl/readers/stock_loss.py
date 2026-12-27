@@ -4,7 +4,7 @@ Observations in, `StockLossEvent`s out: this module never imports ground-truth t
 or game internals.
 
 - `SplashSignalDetector` sees the central `N - M` count shown after a stock loss.
-- `GameEndDetector` sees the `GAME!` banner.
+- `GameEndDetector` sees the `GAME!` or `GAME SET` banner.
 - `StockLossDetector` fuses those (both optional) with damage and stock-icon rows.
 
 There is no damage threshold: early KOs and 0% self-destructs count like any other.
@@ -29,31 +29,34 @@ from smash_vl.schema import Observation, StockLossEvent
 cv2.setNumThreads(1)
 
 MODEL_VERSION = "stock-loss-multisignal-v1"
-SPLASH_VERSION = "stock-splash-v1"
-GAME_END_VERSION = "game-end-banner-v1"
+SPLASH_VERSION = "stock-splash-v2"
+GAME_END_VERSION = "game-end-banner-v2"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 
-# Canonical 1280x720 `x, y, w, h` boxes. The dash and digit places follow the geometry
-# reported by SmartCV-SSBU (MIT, idea only, see docs/PRIOR-ART.md).
+# Canonical 1280x720 `x, y, w, h` boxes, measured on real broadcasts (docs/HUD-LAYOUTS.md).
 SPLASH_LAYOUT: dict = {
     "screen": [1280, 720],
     "roi": [260, 220, 760, 170],
     "scale": 1,
-    "dash": [607, 300, 67, 23],
-    "above": [607, 258, 67, 24],
-    "below": [607, 341, 67, 24],
-    "left_digit": [280, 240, 300, 133],
-    "right_digit": [700, 240, 300, 133],
+    "dash": [607, 299, 66, 24],  # inside the white dash, which fills x 602..678, y 294..328
+    "rim": {  # the dark outline on each side of it, about 4 px thick
+        "top": [612, 290, 56, 3],
+        "bottom": [612, 329, 56, 3],
+        "left": [598, 302, 3, 18],
+        "right": [679, 302, 3, 18],
+    },
+    "left_digit": [300, 236, 180, 150],
+    "right_digit": [800, 236, 180, 150],
 }
 GAME_END_LAYOUT: dict = {
     "screen": [1280, 720],
-    "roi": [160, 220, 960, 190],
+    "roi": [230, 110, 820, 275],
     "scale": 1,
-    "outline_y": [330, 400],
-    "letters_y": [240, 325],
-    "band_above": [8, 18],
-    "min_run": 260,
+    # One line of banner text each: `GAME!`, and the upper line of the Japanese `GAME SET`.
+    "lines": [[262, 205, 750, 155], [290, 128, 690, 155]],
+    "columns": 10,
+    "min_lettered": 6,
 }
 
 
@@ -99,13 +102,14 @@ class _GlobalSignal:
         self._prev_roi: np.ndarray | None = None
         self._seen_since: float | None = None
 
-    def measure(self, grey: np.ndarray) -> float:
+    def measure(self, roi: np.ndarray, grey: np.ndarray) -> float:
+        """Score from 0 to 1 of one picture, given the BGR ROI and its grey version."""
         raise NotImplementedError
 
-    def box(self, grey: np.ndarray, name: str) -> np.ndarray:
-        x, y, w, h = self.layout[name]
+    def box(self, image: np.ndarray, box: list[int]) -> np.ndarray:
+        x, y, w, h = box
         x0, y0, _, _ = self.layout["roi"]
-        return grey[y - y0 : y - y0 + h, x - x0 : x - x0 + w]
+        return image[y - y0 : y - y0 + h, x - x0 : x - x0 + w]
 
     def push(self, frame: int, t: float, picture: np.ndarray) -> Observation:
         if self._shape != picture.shape[:2]:
@@ -119,7 +123,7 @@ class _GlobalSignal:
         thumb = cv2.resize(picture, (64, 36), interpolation=cv2.INTER_AREA)
         is_dup = _is_duplicate_frame(self._prev_thumb, thumb, self._prev_roi, grey, self.dup_tol)
         t_round = round(float(t), 3)
-        score = self.measure(grey)
+        score = self.measure(out, grey)
         shown = score >= self.min_score
         if not is_dup:
             self.picture_id += 1
@@ -156,80 +160,66 @@ class _GlobalSignal:
 
 
 class SplashSignalDetector(_GlobalSignal):
-    """Central `N - M` splash: a white dash on a dark backing between two big digits.
+    """Central `N - M` splash: an evenly white dash with a dark outline, between two big digits.
 
-    All levels are relative to the dash brightness, so camera gain cancels out.
+    Only the outline is dark. What lies beyond it is the stage, often lit up by the KO
+    itself, so nothing is asked of it. Levels are relative to the dash: camera gain cancels.
     """
 
     field_name = "stock_splash"
     default_layout = SPLASH_LAYOUT
     version = SPLASH_VERSION
 
-    def measure(self, grey: np.ndarray) -> float:
-        dash = self.box(grey, "dash")
+    def measure(self, roi: np.ndarray, grey: np.ndarray) -> float:
+        dash = self.box(grey, self.layout["dash"])
         white = float(np.median(dash))
         if white < 90.0:
             return 0.0
-        # Filled dash, and dark on both sides of it.
-        filled = float((dash >= 0.75 * white).mean())
-        dark = max(float(np.percentile(self.box(grey, n), 75)) for n in ("above", "below"))
-        contrast = (white - dark) / white
-        # Digits on both sides: some, but not mostly, dash-bright ink next to darker backing.
-        ink = []
-        for name in ("left_digit", "right_digit"):
-            share = float((self.box(grey, name) >= 0.7 * white).mean())
-            ink.append(share if share <= 0.6 else 0.0)
-        if min(ink) < 0.02:
+        even = float(np.percentile(dash, 5)) / white
+        rim = max(float(np.median(self.box(grey, box))) for box in self.layout["rim"].values()) / white
+        ink = min(float((self.box(grey, self.layout[f"{side}_digit"]) >= 0.7 * white).mean()) for side in SIDES)
+        if ink < 0.05:
             return 0.0
-        balance = min(1.0, 4.0 * min(ink) / max(ink))
-        return float(np.clip((filled - 0.4) / 0.5, 0, 1) * np.clip((contrast - 0.2) / 0.4, 0, 1) * balance)
-
-
-def _longest_run(mask: np.ndarray, gap: int = 6) -> int:
-    """Longest run of True in a 1-D mask, bridging holes of up to `gap` pixels."""
-    at = np.flatnonzero(mask)
-    if len(at) == 0:
-        return 0
-    breaks = np.flatnonzero(np.diff(at) > gap + 1)
-    starts = np.concatenate([[0], breaks + 1])
-    ends = np.concatenate([breaks, [len(at) - 1]])
-    return int((at[ends] - at[starts] + 1).max())
+        return float(np.clip((even - 0.6) / 0.3, 0, 1) * np.clip((0.85 - rim) / 0.3, 0, 1))
 
 
 class GameEndDetector(_GlobalSignal):
-    """`GAME!` banner: a long white bottom outline, a dark band just above, letters over it.
+    """`GAME!` / `GAME SET` banner: vivid yellow-green letters on black, all along the line.
 
-    Finds the end-of-match banner family; `TIME!` has the same outline, which is why the
-    banner alone never makes a stock loss in `StockLossDetector`.
+    Finds the end-of-match banner family; `TIME!` may look alike, which is why the banner
+    alone never makes a stock loss in `StockLossDetector`. Bright edges say nothing here:
+    platforms and KO beams have those too. Black next to vivid yellow-green in nearly every
+    part of the line, with hardly any other colour but white, is what stages do not show.
     """
 
     field_name = "game_end"
     default_layout = GAME_END_LAYOUT
     version = GAME_END_VERSION
 
-    def measure(self, grey: np.ndarray) -> float:
-        lay = self.layout
-        y0, width = lay["roi"][1], grey.shape[1]
+    def measure(self, roi: np.ndarray, grey: np.ndarray) -> float:
         top = float(np.percentile(grey, 99))
         if top < 90.0:
             return 0.0
-        white, dark = grey >= 0.75 * top, grey <= 0.4 * top
-        best = 0
-        for y in range(lay["outline_y"][0] - y0, min(lay["outline_y"][1] - y0, len(grey))):
-            run = _longest_run(white[y])
-            # A line across the whole screen is a stage edge or letterbox, not the banner.
-            if run < lay["min_run"] or run > 0.95 * width:
-                continue
-            near, far = lay["band_above"]
-            under = max(_longest_run(dark[y - d]) for d in range(near, far + 1))
-            best = max(best, min(run, under))
-        if best < lay["min_run"]:
-            return 0.0
-        # Letter strokes: many light/dark changes along the rows above the outline.
-        a, b = (y - y0 for y in lay["letters_y"])
-        strokes = grey[a:b] >= 0.5 * top
-        changes = float(np.median(np.abs(np.diff(strokes.astype(np.int8), axis=1)).sum(axis=1)))
-        return float(np.clip(changes / 8.0, 0, 1) * np.clip(best / (1.5 * lay["min_run"]), 0, 1))
+        blue, green, red = (roi[:, :, i].astype(np.float32) for i in range(3))
+        ink = (green >= 0.55 * top) & (blue <= 0.65 * green) & (red <= 1.15 * green)
+        black = roi.max(axis=2) <= 0.22 * top
+        # The letters fade from yellow to green. Those of `GO!` go from yellow to red.
+        pure_green = red <= 0.75 * green
+        other = ~(ink | black | (roi.min(axis=2) >= 0.6 * top))
+        best = 0.0
+        for box in self.layout["lines"]:
+            shares = [
+                np.sort([part.mean() for part in np.array_split(self.box(mask, box), self.layout["columns"], axis=1)])
+                for mask in (ink, black)
+            ]
+            # Black backing nearly everywhere, letters in most parts: a shine crosses the
+            # letters and turns some of them white for a moment.
+            letters, backing = shares[0][-self.layout["min_lettered"]], shares[1][1]
+            plain = np.clip((0.42 - float(self.box(other, box).mean())) / 0.12, 0, 1)
+            inked = self.box(ink, box)
+            plain *= np.clip(float(self.box(pure_green, box)[inked].mean()) / 0.15, 0, 1) if inked.any() else 0.0
+            best = max(best, float(np.clip(letters / 0.12, 0, 1) * np.clip(backing / 0.15, 0, 1) * plain))
+        return best
 
 
 def observe_stock_signals(
@@ -273,6 +263,17 @@ class _Candidate:
     respawn_t: float | None = None
     unchanged_icons: int = 0
     damage_went_on: int = 0
+    numbers_inside: list[tuple[float, float]] = field(default_factory=list)  # (number, next blank)
+
+    def skip_hit_flash(self) -> None:
+        """Move the blank past a number that was read before the icon went.
+
+        The last hit makes the digits glow, which reads as a short blank. If the number then
+        shows once more, the fighter was still alive and the real blank began after it.
+        """
+        for number_t, blank_again_t in self.numbers_inside:
+            if self.blank_t is not None and self.icon_t is not None and self.blank_t < number_t <= self.icon_t:
+                self.blank_t, self.seen_since = blank_again_t, number_t
 
     @property
     def onset(self) -> float:
@@ -292,6 +293,7 @@ class _Side:
     alone_s: float = 0.0
     returned: int = 0
     returned_id: int | None = None
+    returned_t: float | None = None
     # Stock icons: `uncounted` losses were already reported before the icons showed them.
     stocks: int | None = None
     stocks_t: float | None = None
@@ -396,6 +398,8 @@ class StockLossDetector:
     def _on_damage(self, side: Side, obs: Observation) -> None:
         s, t = self._sides[side], obs.t
         if obs.status == "blank" or obs.meta.get("raw_status") == "blank":
+            if s.returned and s.candidate and s.blank_run_t is not None:
+                s.candidate.numbers_inside.append((s.returned_t, t))
             s.returned, s.returned_id = 0, None
             if s.blank_run_t is None:
                 s.blank_run_t = s.last_run_t = t
@@ -427,7 +431,7 @@ class StockLossDetector:
                 # One stray number inside a real blank must not undo it; two pictures do.
                 if obs.picture_id is None or obs.picture_id != s.returned_id:
                     s.returned += 1
-                    s.returned_id = obs.picture_id
+                    s.returned_id, s.returned_t = obs.picture_id, t
                 if s.returned < 2:
                     return
                 if c and c.icon_t is not None:
@@ -677,6 +681,7 @@ class StockLossDetector:
     def _emit(self, side: Side, evidence: dict[str, float], strength: str, truncated: bool = False) -> StockLossEvent:
         s = self._sides[side]
         c = s.candidate
+        c.skip_hit_flash()
         before = self._stocks_before(side)
         after = c.icon_after if c.icon_after is not None else (None if before is None else before - 1)
         for name in ("stock_splash", "game_end"):
