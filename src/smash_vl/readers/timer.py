@@ -156,7 +156,12 @@ class TimerReader:
 
 
 class TimerTracker:
-    """Strictly causal countdown tracker. Never fills unreadable frames with interpolation."""
+    """Strictly causal countdown tracker. Never fills unreadable frames with interpolation.
+
+    Requires `need` **distinct pictures** (tracked by `picture_id` when supplied) to start
+    or replace a track, so duplicated container frames (e.g. a ~10 fps webcam inside a
+    25 fps container) cannot confirm themselves.
+    """
 
     def __init__(self, need: int = 3, slack: float = 0.3, memory: float = 10.0, jitter: float = 0.05):
         self.need = need
@@ -164,7 +169,7 @@ class TimerTracker:
         self.memory = memory
         self.jitter = jitter
         self.last: tuple[float, int] | None = None
-        self.wait: list[tuple[float, int]] = []
+        self.wait: list[tuple[float, int, int | None]] = []
         self.clock: tuple[float, float, float] | None = None
 
     def fits(self, before: tuple[float, int], now: tuple[float, int]) -> bool:
@@ -184,7 +189,13 @@ class TimerTracker:
         self.clock = (t, low, high)
         return seconds, "ok"
 
-    def push(self, t: float, seconds: int | None, guess: int | None = None) -> tuple[int | None, str]:
+    def push(
+        self,
+        t: float,
+        seconds: int | None,
+        guess: int | None = None,
+        picture_id: int | None = None,
+    ) -> tuple[int | None, str]:
         if seconds is None:
             if guess is None:
                 return None, "unreadable"
@@ -198,9 +209,10 @@ class TimerTracker:
         now = (t, seconds)
         if self.last and self.fits(self.last, now):
             return self.accept(t, seconds, False)
-        if self.wait and not self.fits(self.wait[-1], now):
+        if self.wait and not self.fits((self.wait[-1][0], self.wait[-1][1]), now):
             self.wait = []
-        self.wait.append(now)
+        if not self.wait or picture_id is None or self.wait[-1][2] != picture_id:
+            self.wait.append((t, seconds, picture_id))
         if len(self.wait) >= self.need:
             return self.accept(t, seconds, True)
         return None, "contradicts" if self.last else "starting"
@@ -214,24 +226,53 @@ def _status_from_why(value: int | None, why: str) -> ObsStatus:
     return "unknown"
 
 
+def _is_duplicate_frame(
+    prev_thumb: np.ndarray | None,
+    curr_thumb: np.ndarray,
+    prev_roi: np.ndarray | None,
+    curr_roi: np.ndarray,
+    tol: float,
+) -> bool:
+    if prev_thumb is None or prev_roi is None or tol <= 0.0:
+        return False
+    full_diff = float(np.mean(np.abs(curr_thumb.astype(np.float32) - prev_thumb.astype(np.float32))))
+    roi_diff = float(np.mean(np.abs(curr_roi - prev_roi)))
+    return full_diff <= tol and roi_diff <= tol
+
+
 def observe_timer(
     frames: Iterable[tuple[int, float, np.ndarray]],
     reader: TimerReader,
     geometry: ScreenGeometry,
     tracker: TimerTracker | None = None,
+    *,
+    source_id: str | None = None,
+    geometry_id: str | None = None,
+    dup_tol: float = 0.15,
 ) -> Iterator[Observation]:
     """Stream causal `Observation` rows for `field='timer'` from `(frame_idx, t, bgr)`."""
     tracker = tracker or TimerTracker()
     matrix: np.ndarray | None = None
     last_shape: tuple[int, ...] | None = None
     seen_since: float | None = None
+    prev_thumb: np.ndarray | None = None
+    prev_roi: np.ndarray | None = None
+    picture_id = -1
 
     for n, t, picture in frames:
         if matrix is None or picture.shape[:2] != last_shape:
             matrix = geometry.roi_matrix(reader.layout, picture.shape)
             last_shape = picture.shape[:2]
-        raw_row = reader.read(region(picture, matrix, reader.layout))
-        seconds, why = tracker.push(t, raw_row["seconds"], raw_row["guess"])
+        roi = region(picture, matrix, reader.layout)
+        thumb = cv2.resize(picture, (64, 36), interpolation=cv2.INTER_AREA)
+        is_dup = _is_duplicate_frame(prev_thumb, thumb, prev_roi, roi, dup_tol)
+        if not is_dup:
+            picture_id += 1
+            prev_thumb = thumb
+            prev_roi = roi
+
+        raw_row = reader.read(roi)
+        seconds, why = tracker.push(t, raw_row["seconds"], raw_row["guess"], picture_id=picture_id)
         t_round = round(float(t), 3)
         yield Observation(
             frame=n,
@@ -244,12 +285,17 @@ def observe_timer(
             status=_status_from_why(seconds, why),
             why=why,
             model_version=reader.model_version,
+            picture_id=picture_id,
+            decided_t=t_round,
+            source_id=source_id,
+            geometry_id=geometry_id or geometry.mode,
             meta={
                 "raw": raw_row["seconds"],
                 "guess": raw_row["guess"],
                 "score": raw_row["score"],
                 "margin": raw_row["margin"],
                 "colon": raw_row["colon"],
+                "duplicate_frame": is_dup,
             },
         )
         seen_since = t_round

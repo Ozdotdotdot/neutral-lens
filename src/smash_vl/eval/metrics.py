@@ -107,12 +107,7 @@ def match_events_1to1(
     truth_times: list[float],
     tol_s: float = 0.5,
 ) -> dict[str, Any]:
-    """Match predicted event timestamps to ground-truth timestamps 1-to-1 within `tol_s`.
-
-    Uses greedy nearest-pair matching over all pairs with `|pred - truth| <= tol_s`,
-    reporting matched pairs, missed truth events, extra predicted events, precision,
-    recall, F1, and median absolute timing error.
-    """
+    """Match predicted event timestamps to ground-truth timestamps 1-to-1 within `tol_s`."""
     pairs: list[tuple[float, int, int]] = []
     for pi, pt in enumerate(pred_times):
         for ti, tt in enumerate(truth_times):
@@ -160,3 +155,78 @@ def match_events_1to1(
         "f1": round(f1, 4),
         "median_abs_err_s": round(float(np.median(abs_errs)), 3) if abs_errs else None,
     }
+
+
+def match_stock_losses(
+    pred_events: list[tuple[str, float]],
+    truth_events: list[tuple[str, float]],
+    tolerances_s: tuple[float, ...] = (0.5, 1.0, 5.0),
+) -> dict[str, Any]:
+    """Match `(screen_side, t)` stock-loss events 1-to-1 per side across tolerances.
+
+    Also explicitly counts `wrong_side` errors where an unmatched predicted KO falls
+    within tolerance of an unmatched ground-truth KO on the opposite side.
+    """
+    sides = sorted({side for side, _ in pred_events} | {side for side, _ in truth_events})
+    by_tol: dict[str, Any] = {}
+    for tol in tolerances_s:
+        per_side: dict[str, Any] = {}
+        tp = fp = fn = 0
+        all_errs: list[float] = []
+        rem_pred: list[tuple[str, float]] = []
+        rem_truth: list[tuple[str, float]] = []
+        for side in sides:
+            p_times = [t for s, t in pred_events if s == side]
+            t_times = [t for s, t in truth_events if s == side]
+            res = match_events_1to1(p_times, t_times, tol_s=tol)
+            per_side[side] = res
+            tp += res["tp"]
+            fp += res["fp"]
+            fn += res["fn"]
+            all_errs.extend(m["abs_err_s"] for m in res["matched"])
+            rem_pred.extend((side, t) for t in res["extra_pred_t"])
+            rem_truth.extend((side, t) for t in res["missed_truth_t"])
+
+        # Detect wrong-side KOs among unmatched remainders.
+        cross_pairs = []
+        for pi, (ps, pt) in enumerate(rem_pred):
+            for ti, (ts, tt) in enumerate(rem_truth):
+                if ps != ts and abs(pt - tt) <= tol:
+                    cross_pairs.append((abs(pt - tt), pi, ti))
+        cross_pairs.sort()
+        used_cp, used_ct = set(), set()
+        wrong_side = []
+        for err, pi, ti in cross_pairs:
+            if pi in used_cp or ti in used_ct:
+                continue
+            used_cp.add(pi)
+            used_ct.add(ti)
+            wrong_side.append(
+                {
+                    "pred_side": rem_pred[pi][0],
+                    "pred_t": rem_pred[pi][1],
+                    "truth_side": rem_truth[ti][0],
+                    "truth_t": rem_truth[ti][1],
+                    "abs_err_s": round(float(err), 3),
+                }
+            )
+
+        total_p = len(pred_events)
+        total_t = len(truth_events)
+        precision = tp / total_p if total_p else (1.0 if not total_t else 0.0)
+        recall = tp / total_t if total_t else (1.0 if not total_p else 0.0)
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        by_tol[f"{tol:g}s"] = {
+            "tol_s": tol,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "wrong_side_count": len(wrong_side),
+            "wrong_side": wrong_side,
+            "precision": round(precision, 4),
+            "recall": round(recall, 4),
+            "f1": round(f1, 4),
+            "median_abs_err_s": round(float(np.median(all_errs)), 3) if all_errs else None,
+            "per_side": per_side,
+        }
+    return by_tol

@@ -5,8 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from smash_vl.eval.metrics import match_events_1to1, report_timer
+from smash_vl.eval.metrics import match_events_1to1, match_stock_losses, report_timer
 from smash_vl.eval.truth import TimerTruth, about_offset, fit_offset
+from smash_vl.schema import StockLossEvent, read_jsonl, write_jsonl
 
 
 @pytest.fixture
@@ -63,3 +64,35 @@ def test_match_events_1to1_within_half_second():
     assert res["precision"] == 0.5
     assert res["recall"] == 0.5
     assert res["median_abs_err_s"] == 0.225
+
+
+def test_match_stock_losses_tracks_side_and_wrong_side_errors():
+    res = match_stock_losses(
+        pred_events=[("left", 10.2), ("right", 30.1), ("left", 60.0)],
+        truth_events=[("left", 10.0), ("left", 30.0), ("left", 60.8)],
+        tolerances_s=(0.5, 1.0, 5.0),
+    )
+    assert res["0.5s"]["tp"] == 1
+    assert res["0.5s"]["wrong_side_count"] == 1
+    assert res["0.5s"]["wrong_side"][0]["pred_side"] == "right"
+    assert res["0.5s"]["wrong_side"][0]["truth_side"] == "left"
+    assert res["1s"]["tp"] == 2  # 60.0 matches 60.8 at 1.0s
+    assert res["1s"]["wrong_side_count"] == 1
+
+
+def test_write_jsonl_handles_stock_loss_events(tmp_path):
+    ev = StockLossEvent(
+        t=42.5,
+        seen_since=42.4,
+        screen_side="left",
+        stocks_before=3,
+        stocks_after=2,
+        confidence=0.95,
+        model_version="stock-v0",
+        decided_t=43.1,
+        evidence=["damage_blank", "icon_drop"],
+    )
+    out = tmp_path / "events.jsonl"
+    assert write_jsonl(out, [ev]) == 1
+    rows = read_jsonl(out)
+    assert StockLossEvent.from_dict(rows[0]) == ev

@@ -123,7 +123,7 @@ def test_dual_source_full_and_crop_overlay_modes():
 
     # 1. Clean 1080p direct capture (full mode auto-scales to canonical 1280x720)
     frames_1080p = [
-        (i, i * 0.2, cv2.resize(draw_screen(300 - (i // 5)), (1920, 1080)))
+        (i, i * 0.2, cv2.resize(draw_screen(300 - (i // 5), back=(120 + i, 90, 60)), (1920, 1080)))
         for i in range(6)
     ]
     obs_full = list(timer.observe_timer(frames_1080p, clean_reader, ScreenGeometry.full()))
@@ -134,7 +134,7 @@ def test_dual_source_full_and_crop_overlay_modes():
     # 2. Tournament overlay 1080p stream with gameplay inside (160, 40, 1600, 900)
     geom_crop = ScreenGeometry.from_crop("160,40,1600,900")
     frames_overlay = [
-        (i, i * 0.2, simulate_overlay_stream(draw_screen(240 - (i // 5))))
+        (i, i * 0.2, simulate_overlay_stream(draw_screen(240 - (i // 5), back=(120 + i, 90, 60))))
         for i in range(6)
     ]
     obs_crop = list(timer.observe_timer(frames_overlay, clean_reader, geom_crop))
@@ -154,6 +154,25 @@ def test_tracker_drops_single_wrong_reading_and_backward_clock():
 def test_tracker_allows_pause_and_new_match():
     assert _run_tracker([100] * 50)[-1] == 100
     assert _run_tracker([100] * 4 + [None] + [420] * 4) == [None, None, 100, 100, None, None, None, 420, 420]
+
+
+def test_tracker_requires_distinct_pictures_not_duplicate_container_frames():
+    trk = timer.TimerTracker(need=3)
+    # 5 duplicate container frames of picture_id=0 must NOT confirm a track!
+    out = [trk.push(i * 0.04, 100, picture_id=0)[0] for i in range(5)]
+    assert out == [None, None, None, None, None]
+    # Two more distinct pictures confirm the track.
+    assert trk.push(0.24, 100, picture_id=1)[0] is None
+    assert trk.push(0.36, 100, picture_id=2)[0] == 100
+
+
+def test_observe_timer_flags_duplicate_frames(cam_reader):
+    pic = simulate_camera(draw_screen(100))
+    frames = [(i, i * 0.04, pic.copy()) for i in range(4)]
+    obs = list(timer.observe_timer(frames, cam_reader, GEOM_CAM))
+    assert [o.picture_id for o in obs] == [0, 0, 0, 0]
+    assert [o.meta["duplicate_frame"] for o in obs] == [False, True, True, True]
+    assert all(o.value is None for o in obs)
 
 
 def test_weak_readings_only_accepted_within_clock_window():
