@@ -1,15 +1,18 @@
 """Causal main-stage geometry and two-fighter tracking from pictures alone.
 
-Two cues need no character sprites and no game assets:
+Three cues need no character sprites and no game assets:
 
 - the small red (P1) or blue (P2) triangle below each fighter's name tag, and the coloured
   ring of the magnifying bubble that replaces it when a fighter leaves the screen;
+- what the fighter below a visible tag looks like, learned online. The game hides both tags when
+  the camera is close; the body is then followed for up to three seconds;
 - the main stage deck: the longest straight horizontal edge, whose two ends are the ledges.
 
-`x, y` is the tip of the triangle, just above the head. It is not the body or the feet.
-Nothing is filled in: a fighter whose marker is not seen in a picture gets `value=None`,
-with the prediction kept apart in `meta["predicted"]`. The game itself hides both tags when
-the camera is close, so long unknown stretches are normal (docs/M3-TRACKING-DESIGN.md).
+`x, y` is the tip of the triangle, just above the head, or where it would be above a followed
+body. It is not the body or the feet. Rows from a tag have status `ok`; rows from a body have
+status `weak`, `meta["source"] = "body_track"`, and as confidence the calibrated chance of being
+right. Nothing else is filled in: a fighter that is not seen in a picture gets `value=None`,
+with the prediction kept apart in `meta["predicted"]` (docs/M3-TRACKING-DESIGN.md).
 
 This module never imports ground-truth telemetry.
 """
@@ -31,8 +34,8 @@ from smash_vl.schema import Observation
 
 cv2.setNumThreads(1)
 
-STAGE_VERSION = "stage-ledges-v1"
-FIGHTER_VERSION = "fighter-marker-v1"
+STAGE_VERSION = "stage-ledges-v2"
+FIGHTER_VERSION = "fighter-marker-body-v2"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 SCREEN = (1280, 720)
@@ -97,6 +100,20 @@ class StageGeometry:
 
 
 @dataclass(slots=True)
+class _Ghost:
+    """Where the stage should be after its edge was lost, in half-resolution pixels."""
+
+    left: np.ndarray
+    right: np.ndarray
+    doubt: float  # standard deviation of the logarithm of the width
+    slack: float  # how far the corners may be off
+
+    @property
+    def width(self) -> float:
+        return float(self.right[0] - self.left[0])
+
+
+@dataclass(slots=True)
 class _Line:
     """A straight horizontal edge in half-resolution pixels."""
 
@@ -114,6 +131,94 @@ class _Line:
         return self.y0 + (x - self.x0) / max(self.width, 1.0) * (self.y1 - self.y0)
 
 
+class _CameraFlow:
+    """Similarity between consecutive pictures from the scenery, at quarter resolution.
+
+    Scenery far behind the stage moves less than the stage does when the camera zooms, so this
+    is a fallback for when the stage itself cannot be followed.
+    """
+
+    def __init__(self) -> None:
+        self._grey: np.ndarray | None = None
+        self._open = np.full((SCREEN[1] // 4, SCREEN[0] // 4), 255, np.uint8)
+        for x, y, w, h in HUD_BOXES:
+            self._open[y // 4 : (y + h) // 4, x // 4 : (x + w) // 4] = 0
+
+    def push(self, half_grey: np.ndarray) -> np.ndarray | None:
+        """2x3 matrix in canonical pixels, or `None` at a cut or without enough texture."""
+        grey = cv2.resize(half_grey, (SCREEN[0] // 4, SCREEN[1] // 4), interpolation=cv2.INTER_AREA)
+        before, self._grey = self._grey, grey
+        if before is None:
+            return None
+        points = cv2.goodFeaturesToTrack(before, 120, 0.01, 9, mask=self._open)
+        if points is None or len(points) < 12:
+            return None
+        moved, ok, _ = cv2.calcOpticalFlowPyrLK(before, grey, points, None, winSize=(13, 13), maxLevel=3)
+        keep = ok.ravel() == 1
+        if keep.sum() < 12:
+            return None
+        matrix, inliers = cv2.estimateAffinePartial2D(
+            points[keep], moved[keep], method=cv2.RANSAC, ransacReprojThreshold=0.7
+        )
+        if matrix is None or inliers.sum() < max(8, 0.2 * keep.sum()):
+            return None
+        if not 0.85 < math.hypot(matrix[0, 0], matrix[1, 0]) < 1.18:
+            return None
+        matrix[:, 2] *= 4
+        return matrix
+
+
+class _CornerMemory:
+    """What the deck looks like just inside each ledge, in stage widths so that zoom cancels.
+
+    Learned online while both ledges are in view. Later one corner alone can be recognised,
+    and the size at which it fits tells the stage width.
+    """
+
+    SIZE = (60, 24)  # 0.20 by 0.08 stage widths
+    SPAN = (0.20, 0.08)
+
+    def __init__(self, keep: int = 6):
+        self.patches: dict[int, deque[np.ndarray]] = {0: deque(maxlen=keep), 1: deque(maxlen=keep)}
+
+    def _cut(self, half: np.ndarray, corner: np.ndarray, width: float, end: int, margin: int = 0) -> np.ndarray | None:
+        """Patch inside ledge `end` (0 left, 1 right), always drawn with the ledge on the left."""
+        step = width * self.SPAN[0] / self.SIZE[0]
+        sign = 1.0 if end == 0 else -1.0
+        w, h = self.SIZE[0] + 2 * margin, self.SIZE[1] + 2 * margin
+        x0 = corner[0] - sign * margin * step
+        y0 = corner[1] - (margin + 1) * step
+        far = x0 + sign * w * step
+        if min(x0, far) < -2 or max(x0, far) > half.shape[1] + 2 or y0 + h * step > half.shape[0] + 2:
+            return None
+        matrix = np.float32([[sign * step, 0, x0], [0, step, y0]])
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        return cv2.warpAffine(half, matrix, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
+
+    def fit(self, half: np.ndarray, corner: np.ndarray, width: float, end: int) -> float:
+        """Best correlation with what was learned, for this corner and stage width."""
+        view = self._cut(half, corner, width, end, margin=2)
+        if view is None or not self.patches[end]:
+            return -1.0
+        return max(float(cv2.matchTemplate(view, p, cv2.TM_CCOEFF_NORMED).max()) for p in self.patches[end])
+
+    def learn(self, half: np.ndarray, corner: np.ndarray, width: float, end: int) -> None:
+        patch = self._cut(half, corner, width, end)
+        if patch is not None and self.fit(half, corner, width, end) < 0.85:
+            self.patches[end].append(patch)
+
+    def scale(
+        self, half: np.ndarray, corner: np.ndarray, end: int, low: float, high: float
+    ) -> tuple[float, float]:
+        """`(stage width, correlation)` of the size that fits best between two widths."""
+        best = (0.0, -1.0)
+        for width in np.geomspace(low, high, 2 + int(math.log(high / low) / 0.03)):
+            fit = self.fit(half, corner, float(width), end)
+            if fit > best[1]:
+                best = (float(width), fit)
+        return best
+
+
 class StageLedgeTracker:
     """Finds the main deck once both ledges are in view, then follows it through the camera.
 
@@ -122,6 +227,9 @@ class StageLedgeTracker:
     the edge stops. Between pictures, optical flow on the stage itself gives camera scale and
     shift; the new edge measurement then corrects it. The scale from flow is the only source
     for a ledge that is off screen.
+
+    A lost lock leaves a `_Ghost`: the last corners, carried on by camera motion with growing
+    doubt. It gives no answer by itself, but with it one ledge in view is enough to lock again.
     """
 
     def __init__(
@@ -145,8 +253,16 @@ class StageLedgeTracker:
         self.cut_level = cut_level
         self.edge_level = edge_level
         self.reentry_px: list[tuple[float, float]] = []  # (t, error) each time a hidden ledge came back
+        self.relocks: list[tuple[float, str]] = []  # (t, how) each time a lock began
+        self.motion: np.ndarray | None = None  # 2x3, canonical: stage plane, last picture to this one
+        self._ghost: _Ghost | None = None
+        self._flow = _CameraFlow()
+        self._memory = _CornerMemory()
+        self._parallax = 3.0  # stage motion over scenery motion
         self._reset()
         self._grey: np.ndarray | None = None
+        self._half: np.ndarray | None = None
+        self._last_t: float | None = None
         self._hud = np.ones((SCREEN[1] // 2, SCREEN[0] // 2), np.uint8)
         for x, y, w, h in HUD_BOXES:
             self._hud[y // 2 : (y + h) // 2, x // 2 : (x + w) // 2] = 0
@@ -156,7 +272,11 @@ class StageLedgeTracker:
         self._right: np.ndarray | None = None
         self._measured_t: float | None = None
         self._full_t: float | None = None
+        self._scale_t: float | None = None  # both ledges seen, or the width confirmed at one corner
+        self._both_run = 0
+        self._trusted = False  # looked right at a corner, or stood the test of time
         self._pending: list[_Line] = []
+        self._pending_one: list[tuple[int, np.ndarray, float, int]] = []
         self._rival: list[_Line] = []
         self._returning: list[float] = []
         self._steps: list[float] = []
@@ -205,7 +325,7 @@ class StageLedgeTracker:
         Floating platforms lie above the deck, so the lowest group of long edges counts. The
         deck is drawn in perspective: of its parallel edges the front one is the widest.
         """
-        top = 40
+        top = 37
         found: list[_Line] = []
         for edge in self._edges(grey, top, grey.shape[0] - 4):
             score, start, end, density = self._best_segments(edge, self._hud[top : top + len(edge)])
@@ -271,13 +391,20 @@ class StageLedgeTracker:
 
     # ---- camera
 
-    def _camera(self, grey: np.ndarray) -> np.ndarray | None:
+    @property
+    def width_px(self) -> float | None:
+        """Best guess of the stage width, also without a lock. For sizes, not for positions."""
+        if self._left is not None:
+            return 2 * float(self._right[0] - self._left[0])
+        return 2 * self._ghost.width if self._ghost and self._ghost.doubt < 0.35 else None
+
+    def _camera(self, grey: np.ndarray, left: np.ndarray, right: np.ndarray) -> np.ndarray | None:
         """2x3 similarity taking stage points from the previous picture to this one."""
-        if self._grey is None or self._left is None:
+        if self._grey is None:
             return None
         h, w = grey.shape
-        x0, x1 = int(max(0, self._left[0])), int(min(w, self._right[0]))
-        y = 0.5 * (self._left[1] + self._right[1])
+        x0, x1 = int(max(0, left[0])), int(min(w, right[0]))
+        y = 0.5 * (left[1] + right[1])
         y0, y1 = int(max(35, y - 14)), int(min(h, y + 40))
         if x1 - x0 < 30 or y1 - y0 < 8:
             return None
@@ -300,6 +427,50 @@ class StageLedgeTracker:
             return None
         return matrix
 
+    def _near_plane(self, far: np.ndarray, at: np.ndarray) -> tuple[np.ndarray, float]:
+        """Scenery motion turned into motion of the nearer stage plane, around the point `at`."""
+        scale = math.hypot(far[0, 0], far[1, 0])
+        shift = far[:, :2] @ at + far[:, 2] - at
+        return at + self._parallax * shift, scale**self._parallax
+
+    def _learn_parallax(self, far: np.ndarray, near: np.ndarray) -> None:
+        middle = self._left + self._right  # canonical pixels
+        a = far[:, :2] @ middle + far[:, 2] - middle
+        b = near[:, :2] @ middle + near[:, 2] - middle
+        if np.abs(a).max() >= 1.5:
+            ratio = float(np.clip(a @ b / (a @ a), 1.0, 6.0))
+            self._parallax += 0.03 * (ratio - self._parallax)
+
+    def _lose(self, *, wrong: bool = False) -> None:
+        """End the lock but remember it, unless it was wrong or never proved itself."""
+        if self._left is not None and not wrong:
+            if self._trusted:
+                self._ghost = _Ghost(self._left.copy(), self._right.copy(), 0.03, 20.0)
+            elif self._ghost is None or self._ghost.doubt > 0.3:
+                self._ghost = _Ghost(self._left.copy(), self._right.copy(), 0.2, 60.0)
+        self._reset()
+
+    def _carry(self, grey: np.ndarray, far: np.ndarray | None, dt: float) -> None:
+        """Move the ghost along with the camera."""
+        ghost = self._ghost
+        near = self._camera(grey, ghost.left, ghost.right)
+        if near is not None:
+            ghost.left, ghost.right = (near[:, :2] @ p + near[:, 2] for p in (ghost.left, ghost.right))
+            ghost.doubt += 0.02 * dt
+            ghost.slack += 30.0 * dt
+        elif far is not None:
+            middle, scale = self._near_plane(far, ghost.left + ghost.right)
+            reach = 0.5 * scale * (ghost.right - ghost.left)
+            ghost.left, ghost.right = 0.5 * middle - reach, 0.5 * middle + reach
+            ghost.doubt += 0.05 * dt
+            ghost.slack += 60.0 * dt
+        else:
+            ghost.doubt += 0.02
+            ghost.slack += 10.0
+        ghost.doubt, ghost.slack = min(ghost.doubt, 0.35), min(ghost.slack, 600.0)
+        if not 100 < ghost.width < 2000:
+            self._ghost = None
+
     # ---- one picture at a time
 
     def push(self, t: float, picture: np.ndarray) -> StageGeometry:
@@ -307,21 +478,49 @@ class StageLedgeTracker:
         half = cv2.resize(picture, (SCREEN[0] // 2, SCREEN[1] // 2), interpolation=cv2.INTER_AREA)
         grey = cv2.cvtColor(half, cv2.COLOR_BGR2GRAY)
         self._pictures += 1
+        far = self._flow.push(grey)
+        dt = 0.0 if self._last_t is None else t - self._last_t
+        self._last_t = t
+        self._half = half
+        before = None if self._left is None else (self._left.copy(), self._right.copy())
         if self._grey is not None:
             old, new = (cv2.resize(g, (64, 36), interpolation=cv2.INTER_AREA) for g in (self._grey, grey))
             if float(cv2.absdiff(old, new).mean()) > self.cut_level:
-                self._reset()
+                self._lose()
+                if self._ghost:  # A flash or a cut: the zoom is probably about the same, the place may not be.
+                    self._ghost.doubt += 0.1
+                    self._ghost.slack += 200.0
+                far = None
         if self._left is not None:
-            self._follow(t, grey)
+            self._follow(t, grey, far)
+        if self._ghost and not (self._left is None and before is not None):
+            self._carry(grey, far, dt)
         if self._left is None or self._pictures % 3 == 0 or self._rival or self._steps or self._measured_t != t:
             self._search(t, grey)
         self._grey = grey
+        self.motion = self._plane_motion(before, far)
         return self._geometry(t)
 
-    def _follow(self, t: float, grey: np.ndarray) -> None:
+    def _plane_motion(self, before: tuple[np.ndarray, np.ndarray] | None, far: np.ndarray | None) -> np.ndarray | None:
+        """How the plane in which fighters move went from the last picture to this one."""
+        if before is not None and self._left is not None:
+            scale = float((self._right[0] - self._left[0]) / (before[1][0] - before[0][0]))
+            if 0.8 < scale < 1.25:
+                shift = (self._left + self._right) - scale * (before[0] + before[1])
+                return np.array([[scale, 0.0, shift[0]], [0.0, scale, shift[1]]])
+        if far is None:
+            return None
+        centre = np.array([SCREEN[0] / 2, SCREEN[1] / 2])
+        moved, scale = self._near_plane(far, centre)
+        shift = moved - scale * centre
+        return np.array([[scale, 0.0, shift[0]], [0.0, scale, shift[1]]])
+
+    def _follow(self, t: float, grey: np.ndarray, far: np.ndarray | None = None) -> None:
         w = grey.shape[1]
-        matrix = self._camera(grey)
+        matrix = self._camera(grey, self._left, self._right)
         if matrix is not None:
+            if far is not None:
+                self._learn_parallax(far, np.column_stack([matrix[:, :2], 2 * matrix[:, 2]]))
             self._left = matrix[:, :2] @ self._left + matrix[:, 2]
             self._right = matrix[:, :2] @ self._right + matrix[:, 2]
         line = self._measure_near(grey, _Line(self._left[0], self._right[0], self._left[1], self._right[1], 1.0))
@@ -338,22 +537,64 @@ class StageLedgeTracker:
             if all(seen):
                 self._left[0] += 0.6 * errors[0]
                 self._right[0] += 0.6 * errors[1]
-                self._full_t = t
+                self._full_t = self._scale_t = t
             elif errors:  # One ledge fixes the shift; the width stays that of the camera scale.
                 self._left[0] += 0.6 * errors[0]
                 self._right[0] += 0.6 * errors[0]
             seen = self._welcome_back(t, line, seen, w)
+            if sum(seen) == 1 and line.density >= 0.8:
+                # The deck runs on to the picture border: it is at least that wide.
+                end = 0 if seen[0] else 1
+                if (line.x1 >= w - 5) if end == 0 else (line.x0 <= 5):
+                    least = line.width
+                    if self._right[0] - self._left[0] < least:
+                        self._set_width(end, least)
             if any(seen) or (self._left[0] < 0 and self._right[0] > w):
                 self._measured_t = t
                 self._density = line.density
         self._visible = (seen[0], seen[1])
+        self._use_memory(t, line)
         width = 2 * float(self._right[0] - self._left[0])
         if (
             t - self._measured_t > 5 * self.coast_s
-            or t - self._full_t > self.max_extrapolated_s
+            or t - self._scale_t > self.max_extrapolated_s
             or not 0.6 * self.min_width < width < 4000
         ):
-            self._reset()
+            self._lose()
+
+    def _use_memory(self, t: float, line: _Line | None) -> None:
+        """Learn both corners while both are in view; check the width at one corner otherwise."""
+        both = all(self._visible) and line is not None and line.density >= 0.85
+        self._both_run = self._both_run + 1 if both else max(0, self._both_run - 2)
+        width = float(self._right[0] - self._left[0])
+        if both and self._both_run % 9 == 0:
+            corners = ((0, self._left), (1, self._right))
+            if any(self._memory.fit(self._half, corner, width, end) >= 0.7 for end, corner in corners):
+                self._trust()
+            elif self._both_run >= (18 if self._ghost is None or self._ghost.doubt > 0.25 else 36):
+                self._trust()
+            if self._trusted:
+                for end, corner in corners:
+                    self._memory.learn(self._half, corner, width, end)
+        elif sum(self._visible) == 1 and self._pictures % 5 == 0:
+            end = 0 if self._visible[0] else 1
+            corner = (self._left, self._right)[end]
+            found, fit = self._memory.scale(self._half, corner, end, 0.88 * width, 1.14 * width)
+            if fit >= 0.75:
+                self._set_width(end, width + 0.4 * (found - width))
+                self._scale_t = t
+                self._trust()
+                self._memory.learn(self._half, corner, float(self._right[0] - self._left[0]), end)
+
+    def _trust(self) -> None:
+        self._trusted, self._ghost = True, None
+
+    def _set_width(self, end: int, width: float) -> None:
+        """Move the ledge that is out of view so that the stage is this wide."""
+        if end == 0:
+            self._right[0] = self._left[0] + width
+        else:
+            self._left[0] = self._right[0] - width
 
     def _welcome_back(self, t: float, line: _Line, seen: list[bool], w: int) -> list[bool]:
         """Correct a ledge whose off-screen position had drifted, once it is back in view."""
@@ -375,7 +616,7 @@ class StageLedgeTracker:
         self._returning.clear()
         self.reentry_px.append((round(t, 3), round(2 * float(error), 1)))
         corner[0] = x
-        self._full_t = t
+        self._full_t = self._scale_t = t
         return [True, True]
 
     def _resync(self, t: float, line: _Line, w: int) -> None:
@@ -389,7 +630,11 @@ class StageLedgeTracker:
                 gains.append(float(sign * (x - corner[0])))
         step = float(np.mean(gains)) if gains else 0.0
         steady = bool(gains) and max(gains) - min(gains) < 8 and line.density >= 0.85
-        if not steady or abs(step) < 4 or (step < 0 and t == self._measured_t):
+        # A hanging fighter hides the corner of the front edge but not that of the lower lip: one
+        # corner alone may not move the deck far.
+        lift = line.y0 - 0.5 * (self._left[1] + self._right[1])
+        far = len(gains) == 1 and abs(lift) > 0.06 * float(self._right[0] - self._left[0])
+        if not steady or far or abs(step) < 4 or (step < 0 and t == self._measured_t):
             self._steps.clear()
             return
         if self._steps and abs(step - self._steps[-1]) > 3:
@@ -401,7 +646,6 @@ class StageLedgeTracker:
         # The deck is symmetric: a hidden ledge moves as far as the one in view.
         self._left[0] -= step
         self._right[0] += step
-        lift = line.y0 - 0.5 * (self._left[1] + self._right[1])
         self._left[1] += lift
         self._right[1] += lift
         self._measured_t, self._density = t, line.density
@@ -425,7 +669,10 @@ class StageLedgeTracker:
             and not self._beside_hud(line.x0, line.y0)
             and not self._beside_hud(line.x1, line.y1)
         )
-        if line is None or line.density < (0.75 if locked else 0.85) or (not locked and not in_view):
+        if line is not None and not locked and not in_view:
+            self._search_one(t, line, w)
+            return
+        if line is None or line.density < (0.75 if locked else 0.85):
             self._miss(pending)
             return
         if locked:
@@ -453,16 +700,78 @@ class StageLedgeTracker:
             pending.clear()
         pending.append(line)
         self._misses = 0
-        if len(pending) >= self.need * (2 if locked else 1):
+        need = self.need * (2 if locked else 1)
+        if not locked and self._doubtful(line):
+            need = 7 * self.need
+        if len(pending) >= need:
             wide_enough = self.min_width <= 2 * line.width <= self.max_width
+            if locked:
+                self._lose(wrong=True)
             self._reset()
             if not in_view or not wide_enough:
                 return  # The old lock was wrong, and this picture cannot replace it.
+            self.relocks.append((round(t, 3), "both ledges"))
             self._left = np.array([line.x0, line.y0], float)
             self._right = np.array([line.x1, line.y1], float)
-            self._measured_t = self._full_t = t
+            self._measured_t = self._full_t = self._scale_t = t
             self._visible = (True, True)
             self._density = line.density
+
+    def _doubtful(self, line: _Line) -> bool:
+        """An edge with two ends whose size contradicts the stage lost a moment ago: a platform."""
+        ghost = self._ghost
+        if ghost is None or abs(math.log(line.width / ghost.width)) < 0.15 + 2 * ghost.doubt:
+            return False
+        ends = ((0, line.x0, line.y0), (1, line.x1, line.y1))
+        return all(self._memory.fit(self._half, np.array([x, y]), line.width, end) < 0.6 for end, x, y in ends)
+
+    def _search_one(self, t: float, line: _Line, w: int) -> None:
+        """Lock again on one ledge: its place is measured, the stage width is remembered."""
+        ends = [i for i, x in enumerate((line.x0, line.x1)) if 5 < x < w - 5 and not self._beside_hud(x, line.y0)]
+        ghost = self._ghost
+        if ghost is None or line.density < 0.8 or len(ends) != 1:
+            self._miss(self._pending_one)
+            return
+        end = ends[0]
+        corner = np.array([line.x0, line.y0] if end == 0 else [line.x1, line.y1], float)
+        low, high = (ghost.width * math.exp(k * (0.06 + 1.5 * ghost.doubt)) for k in (-1, 1))
+        width, fit = self._memory.scale(self._half, corner, end, low, high)
+        off = math.dist(corner, ghost.left if end == 0 else ghost.right)
+        # How the width is known: seen at this corner, carried by the camera, or hardly at all.
+        if fit >= 0.7 and off <= 3 * ghost.slack + 60:
+            how = 0
+        else:
+            how = 1 if ghost.doubt <= 0.3 and off <= ghost.slack + 20 else 2
+            width = max(ghost.width, line.width)
+        if (
+            (how == 2 and line.density < 0.85)
+            or not (0.35 if how == 2 else 0.12) * width <= line.width <= 1.08 * width
+            or not self.min_width <= 2 * width <= 4000
+        ):
+            self._miss(self._pending_one)
+            return
+        pending = self._pending_one
+        if pending and (pending[-1][0] != end or math.dist(pending[-1][1], corner) > 34):
+            pending.clear()
+        pending.append((end, corner, width, how))
+        self._misses = 0
+        how = max(p[3] for p in pending[-self.need :])
+        if len(pending) < self.need * (2 if how == 2 else 1):
+            return
+        width = float(np.median([p[2] for p in pending[-self.need :]]))
+        doubt = ghost.doubt
+        self._reset()
+        if how == 0:
+            self._trust()
+        self._left, self._right = corner.copy(), corner.copy()
+        self._set_width(end, max(width, line.width))
+        self._measured_t = self._full_t = t
+        # Without a fit the width is only as good as the ghost: let it expire sooner.
+        self._scale_t = t - (0.0, min(20.0 * doubt, 0.5 * self.max_extrapolated_s), 0.6 * self.max_extrapolated_s)[how]
+        self._full_t = self._scale_t
+        self._visible = (end == 0, end == 1)
+        self._density = line.density
+        self.relocks.append((round(t, 3), f"one ledge, width {('recognised', 'carried', 'uncertain')[how]}"))
 
     def _geometry(self, t: float) -> StageGeometry:
         if self._left is None:
@@ -471,7 +780,7 @@ class StageLedgeTracker:
         if stale > self.coast_s:
             return StageGeometry.unknown("deck edge not seen")
         left, right = 2 * self._left, 2 * self._right
-        away = t - self._full_t
+        away = t - self._scale_t
         confidence = float(np.clip(self._density, 0, 1)) * (0.5 if stale > 0 else 1.0)
         if not all(self._visible):
             confidence *= 0.8 * math.exp(-away / 10.0)
@@ -717,17 +1026,93 @@ class _Track:
     pending: list[tuple[float, MarkerDetection]] = field(default_factory=list)
 
 
-def assign_pair(costs: np.ndarray, skip: float) -> list[int | None]:
-    """Cheapest joint assignment of two tracks to distinct detections; `skip` leaves one out."""
+def assign_pair(costs: np.ndarray, skip: float, clash: np.ndarray | None = None) -> list[int | None]:
+    """Cheapest joint assignment of two tracks to distinct detections; `skip` leaves one out.
+
+    `clash[a, b]` is an extra cost for choosing `a` and `b` together.
+    """
     options = [None, *range(costs.shape[1])]
     best, chosen = math.inf, [None, None]
     for a, b in itertools.product(options, options):
         if a is not None and a == b:
             continue
         cost = (skip if a is None else costs[0, a]) + (skip if b is None else costs[1, b])
+        if clash is not None and a is not None and b is not None:
+            cost += clash[a, b]
         if cost < best:
             best, chosen = cost, [a, b]
     return chosen
+
+
+class _Body:
+    """What one fighter looks like below the tag, learned online, and where it is now.
+
+    Everything is measured on a view scaled so that the stage is `UNIT` pixels wide; zoom
+    then changes neither sizes nor patches. No picture of any character is stored in advance.
+    """
+
+    UNIT = 320.0
+    BOX = (40, 46)  # body box: this wide, and this far down from the tip
+    BINS = 12
+    FAINT = 1e-3  # histogram share below which a colour is no evidence
+    WHITE = 0.35  # how far the flash goes towards white
+    CUT = 0.3  # likelihood of an ordinary pixel around the body
+
+    def __init__(self) -> None:
+        self.inside: np.ndarray | None = None  # colour histogram of the fighter
+        self.glow: np.ndarray | None = None  # the same, flashing white: how the game draws intangible fighters
+        self.outside: np.ndarray | None = None  # and of what surrounds it
+        self.shape = self._prior()  # soft silhouette in the body box
+        self.usual = 0.0  # colour score at places confirmed by a tag
+        self.lessons = 0
+        self.patch: np.ndarray | None = None
+        self.pos: np.ndarray | None = None  # tip of the triangle, canonical pixels
+        self.vel = np.zeros(2)  # stage widths per second, camera motion removed
+        self.flown = np.zeros(2)  # the velocity used for the last prediction
+        self.tag_t: float | None = None
+        self.good_t: float | None = None
+        self.trust: np.ndarray | None = None  # motion, margin, colour contrast; smoothed over 0.2 s
+        self.refound = False  # lost since the last tag, and found again by looks alone
+        self.shown_t: float | None = None  # last time it was sure enough to be reported
+        self.steady = 0  # pictures in a row in which it was measured
+        self.sightings: list[np.ndarray] = []  # the same far place, in nearly consecutive pictures
+        self.blinks = 0
+
+    @classmethod
+    def _prior(cls) -> np.ndarray:
+        w, h = cls.BOX
+        yy, xx = np.mgrid[0:h, 0:w] + 0.5
+        return np.exp(-(((xx - w / 2) / 11.0) ** 2) - ((yy - 24.0) / 15.0) ** 2).astype(np.float32)
+
+    @classmethod
+    def codes(cls, view: np.ndarray) -> np.ndarray:
+        """One colour bin per pixel."""
+        lab = cv2.cvtColor(view, cv2.COLOR_BGR2LAB).astype(np.int32)
+        light = lab[..., 0] * cls.BINS // 256
+        a, b = (np.clip((lab[..., k] - 128) // 8 + cls.BINS // 2, 0, cls.BINS - 1) for k in (1, 2))
+        return (light * cls.BINS + a) * cls.BINS + b
+
+    @classmethod
+    def histogram(cls, codes: np.ndarray, weight: np.ndarray) -> np.ndarray:
+        counts = np.bincount(codes.ravel(), weight.ravel(), cls.BINS**3).reshape((cls.BINS,) * 3).astype(np.float32)
+        for axis in range(3):  # neighbouring bins are nearly the same colour
+            counts += 0.25 * (np.roll(counts, 1, axis) + np.roll(counts, -1, axis))
+        return counts.ravel() / max(float(counts.sum()), 1e-6)
+
+
+# Logistic fit of "within 0.1 stage widths of the hidden tag" on 1,232 body-tracked positions in
+# three DEV clips whose tags were withheld from the tracker (docs/M3-TRACKING-DESIGN.md).
+_BODY_FIT = (3.26, 2.50, 1.02, -0.96, -1.06)
+
+
+def _body_confidence(cues: np.ndarray, unseen: float) -> float:
+    """Chance that a body track is still on its fighter.
+
+    A close patch match is no cue: the tracks that fail mostly do so by settling on scenery,
+    which matches itself perfectly. Moving against the scenery is what tells a fighter.
+    """
+    z = float(np.dot(_BODY_FIT, [*cues, unseen, 1.0]))
+    return 1.0 / (1.0 + math.exp(-z))
 
 
 class FighterTracker:
@@ -737,6 +1122,11 @@ class FighterTracker:
     right one among several blobs of the same colour, and decides how long a lost fighter
     may be picked up again at once. Farther away (respawn, end of a zoom) a marker must show
     in `need` pictures in a row, and starts a new `meta["segment"]`.
+
+    While a tag is in view, `_Body` learns the fighter below it. When the tag goes, that body is
+    followed for at most `max_body_s`. It is reported only while the stage is known and the match
+    is sure, and such rows say `meta["source"] = "body_track"`. A readable tag next to a reported
+    body takes over in the same picture and keeps the segment.
     """
 
     def __init__(
@@ -750,6 +1140,12 @@ class FighterTracker:
         gate_px: tuple[float, float] = (45.0, 260.0),
         forget_s: float = 0.5,
         find_bubbles: bool = True,
+        follow_bodies: bool = True,
+        max_body_s: float = 3.0,
+        min_likeness: float = 0.5,
+        min_body_confidence: float = 0.85,
+        min_match: float = 0.2,
+        need_stage: bool = True,
     ):
         self.need = need
         self.min_label = min_label
@@ -759,6 +1155,19 @@ class FighterTracker:
         self.gate_px = gate_px
         self.forget_s = forget_s
         self.find_bubbles = find_bubbles
+        self.follow_bodies = follow_bodies
+        self.max_body_s = max_body_s
+        self.min_likeness = min_likeness
+        self.min_body_confidence = min_body_confidence
+        self.min_match = min_match
+        self.need_stage = need_stage
+        self.relock_px: list[tuple[float, Side, float, float]] = []  # (t, side, error in stage widths, unseen s)
+        self._bodies: dict[Side, _Body] = {side: _Body() for side in SIDES}
+        self._width = 900.0  # a common stage width, until the stage has been seen
+        self._merged_t: float | None = None  # since when both bodies are at one place
+        self._scene: np.ndarray | None = None
+        self._last: np.ndarray | None = None
+        self._last_t: float | None = None
         self._tracks: dict[Side, _Track] = {side: _Track() for side in SIDES}
         self._stage: StageGeometry | None = None
 
@@ -776,10 +1185,416 @@ class FighterTracker:
         return float(np.clip(4.0 * math.sqrt(track.filter.spread), *self.gate_px))
 
     def push(
-        self, t: float, picture: np.ndarray, stage: StageGeometry | None = None
+        self,
+        t: float,
+        picture: np.ndarray,
+        stage: StageGeometry | None = None,
+        *,
+        motion: np.ndarray | None = None,
+        width_px: float | None = None,
+        found: list[MarkerDetection] | None = None,
     ) -> dict[Side, tuple[FighterObservation | None, dict[str, Any]]]:
-        """Advance by one distinct picture. A side that was not seen maps to `(None, meta)`."""
-        return self.update(t, self.detect(picture), stage)
+        """Advance by one distinct picture. A side that was not seen maps to `(None, meta)`.
+
+        `motion` and `width_px` come from the stage tracker: how the plane of the fighters moved
+        since the last picture, and the stage width, which sets the size of a body.
+        """
+        stage = stage or StageGeometry.unknown()
+        out = self.update(t, self.detect(picture) if found is None else found, stage)
+        if self.follow_bodies:
+            self._width = width_px or self._width
+            self._follow_bodies(t, picture, stage, motion, self._width, out)
+            self._last, self._last_t = picture, t
+        return out
+
+    # ---- bodies
+
+    def _follow_bodies(
+        self,
+        t: float,
+        picture: np.ndarray,
+        stage: StageGeometry,
+        motion: np.ndarray | None,
+        width: float,
+        out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
+    ) -> None:
+        dt = 0.0 if self._last_t is None else t - self._last_t
+        if motion is None:
+            motion = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        step = width / _Body.UNIT
+        self._learn_scene(picture)
+        lost: list[Side] = []
+        for side in SIDES:
+            body, (seen, meta) = self._bodies[side], out[side]
+            if body.pos is not None:
+                body.pos = motion[:, :2] @ body.pos + motion[:, 2]
+            if seen and seen.offscreen:
+                body.pos = None
+            elif seen:
+                tip = np.array([seen.x, seen.y])
+                if body.pos is not None and dt > 0:
+                    if body.tag_t is not None and t - body.tag_t > 0.1:
+                        error = math.dist(tip, body.pos + dt * width * body.vel) / width
+                        self.relock_px.append((round(t, 3), side, round(error, 4), round(t - body.tag_t, 3)))
+                        body.vel = np.zeros(2)
+                    else:
+                        body.vel += 0.4 * ((tip - body.pos) / (width * dt) - body.vel)
+                body.pos, body.tag_t, body.good_t, body.trust = tip, t, t, None
+                body.refound, body.steady = False, 0
+            elif body.pos is not None:
+                if t - body.tag_t > self.max_body_s or t - body.good_t > 0.3 or body.lessons < 3:
+                    body.pos = None
+                    body.sightings.clear()
+                else:
+                    body.flown = body.vel.copy()
+                    body.pos = body.pos + dt * width * body.flown
+                    lost.append(side)
+        for side in SIDES:
+            body = self._bodies[side]
+            if body.pos is not None or out[side][0] is not None:
+                continue
+            if body.lessons >= 3 and t - body.tag_t <= self.max_body_s:
+                body.sightings = [motion[:, :2] @ p + motion[:, 2] for p in body.sightings]
+                if self._find_again(side, picture, motion, step):
+                    body.good_t = t
+                    lost.append(side)
+        if lost:
+            self._search_bodies(t, picture, motion, width, lost, out, stage)
+        for side in SIDES:  # Learn last, so that nothing is matched with itself.
+            seen, meta = out[side]
+            if seen and not seen.offscreen:
+                tagged = meta.get("label", 0.0) >= self.min_label
+                if tagged or "source" in meta:
+                    self._learn_body(side, picture, step, confirmed=tagged)
+
+    def _surroundings(self, body: _Body) -> np.ndarray:
+        """Colours near the fighter, and those common anywhere in the picture."""
+        return np.maximum(body.outside, 0.5 * self._scene)
+
+    @staticmethod
+    def _share(body: _Body, rest: np.ndarray, flashing: bool) -> np.ndarray:
+        """Per colour: how much more likely it is on the fighter than around it, 0..1."""
+        plain = body.inside / (body.inside + rest + body.FAINT)
+        if flashing:
+            plain = np.maximum(plain, 0.9 * body.glow / (body.glow + rest + body.FAINT))
+        return plain.astype(np.float32)
+
+    @staticmethod
+    def _may_flash(pos: np.ndarray, stage: StageGeometry) -> bool:
+        """At a ledge a hanging fighter is intangible and flashes white; elsewhere white is smoke."""
+        if stage.status != "ok":
+            return False
+        rel_x, rel_y = stage.relative(float(pos[0]), float(pos[1]))
+        return near_ledge(rel_x, rel_y, across=0.1, above=0.18, below=0.18) is not None
+
+    def _learn_scene(self, picture: np.ndarray) -> None:
+        small = cv2.resize(picture, (160, 90), interpolation=cv2.INTER_AREA)
+        fresh = _Body.histogram(_Body.codes(small), self._open_view(0.0, 0.0, 8.0, (160, 90)))
+        self._scene = fresh if self._scene is None else self._scene + 0.1 * (fresh - self._scene)
+
+    @staticmethod
+    def _open_view(x0: float, y0: float, step: float, size: tuple[int, int]) -> np.ndarray:
+        """1 where the view shows the game, 0 under the HUD and beyond the picture border."""
+        xs, ys = x0 + step * (np.arange(size[0]) + 0.5), y0 + step * (np.arange(size[1]) + 0.5)
+        view = np.outer((ys >= 0) & (ys < SCREEN[1]), (xs >= 0) & (xs < SCREEN[0])).astype(np.float32)
+        for x, y, w, h in HUD_BOXES:
+            view[np.outer((ys >= y) & (ys < y + h), (xs >= x) & (xs < x + w))] = 0
+        return view
+
+    @staticmethod
+    def _view(picture: np.ndarray, x0: float, y0: float, step: float, size: tuple[int, int]) -> np.ndarray:
+        """`size` view pixels from `(x0, y0)`, each `step` canonical pixels wide."""
+        matrix = np.float32([[step, 0, x0 + step / 2], [0, step, y0 + step / 2]])
+        if step > 2.0:
+            fine = 2 if step < 4 else 3
+            big = np.float32([[step / fine, 0, x0], [0, step / fine, y0]])
+            flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+            view = cv2.warpAffine(
+                picture, big, (size[0] * fine, size[1] * fine), flags=flags, borderMode=cv2.BORDER_REPLICATE
+            )
+            return cv2.resize(view, size, interpolation=cv2.INTER_AREA)
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        return cv2.warpAffine(picture, matrix, size, flags=flags, borderMode=cv2.BORDER_REPLICATE)
+
+    def _learn_body(self, side: Side, picture: np.ndarray, step: float, confirmed: bool = True) -> None:
+        """Learn colours, silhouette, and patch at a tag; without a tag, only the surroundings."""
+        body = self._bodies[side]
+        w, h = body.BOX
+        pad = 24
+        size = (w + 2 * pad, h + 2 * pad)
+        x0, y0 = body.pos[0] - step * size[0] / 2, body.pos[1] - step * pad
+        view = self._view(picture, x0, y0, step, size)
+        codes = body.codes(view)
+        box = np.s_[pad : pad + h, pad : pad + w]
+        clear = self._open_view(x0, y0, step, size)
+        around = clear.copy()
+        around[pad - 14 : pad + h, pad + 4 : pad + w - 4] = 0  # body and tag
+        other = self._bodies["right" if side == "left" else "left"]
+        if other.pos is not None:
+            ox, oy = (other.pos - (x0, y0)) / step
+            if abs(ox - size[0] / 2) < 0.4 * w and abs(oy - pad) < 0.5 * h:
+                return  # The two overlap: whose pixels are whose?
+            around[max(0, int(oy)) : max(0, int(oy) + h), max(0, int(ox) - w // 2) : max(0, int(ox) + w // 2)] = 0
+        if around.sum() < 500 or clear[box].mean() < 0.6:
+            return
+        outside = body.histogram(codes, around)
+        body.outside = outside if body.outside is None else 0.5 * (body.outside + outside)
+        if not confirmed:
+            return
+        first = body.histogram(codes[box], body._prior())
+        known = first if body.inside is None else 0.5 * (first + body.inside)
+        share = known / (known + self._surroundings(body) + body.FAINT)
+        likely = share[codes[box]] * clear[box]
+        weight = body.shape * likely
+        fresh = body.histogram(codes[box], weight)
+        rate = max(0.08, 1.0 / (body.lessons + 1))
+        body.inside = fresh if body.inside is None else body.inside + rate * (fresh - body.inside)
+        white = cv2.addWeighted(view[box], 1 - body.WHITE, np.full_like(view[box], 255), body.WHITE, 0.0)
+        pale = body.histogram(body.codes(white), weight)
+        body.glow = pale if body.glow is None else body.glow + rate * (pale - body.glow)
+        body.shape = body.shape + 0.5 * rate * (np.clip(likely, 0, 1) * np.sqrt(body._prior()) - body.shape)
+        score = float(((likely - body.CUT) * body.shape).sum() / body.shape.sum())
+        body.usual += rate * (score - body.usual)
+        body.patch = view[box].copy()
+        body.lessons += 1
+
+    def _find_again(self, side: Side, picture: np.ndarray, motion: np.ndarray, step: float) -> bool:
+        """Look for a lost body anywhere in the picture; it must stand out, move, and stay found."""
+        body = self._bodies[side]
+        w, h = body.BOX
+        size = (int(SCREEN[0] / step), int(SCREEN[1] / step))
+        view = self._view(picture, 0.0, 0.0, step, size)
+        rest = self._surroundings(body)
+        other = self._bodies["right" if side == "left" else "left"]
+        if other.inside is not None:
+            rest = np.maximum(rest, 0.7 * other.inside)
+        likely = self._share(body, rest, False)[body.codes(view)]
+        likely *= self._open_view(0.0, 0.0, step, size)
+        if other.pos is not None:
+            ox, oy = other.pos / step
+            likely[max(0, int(oy)) : max(0, int(oy) + h), max(0, int(ox) - w // 3) : max(0, int(ox) + w // 3)] = 0
+        kernel = body.shape / body.shape.sum()
+        colour = cv2.filter2D(likely - body.CUT, cv2.CV_32F, kernel, anchor=(w // 2, 0), borderType=cv2.BORDER_REPLICATE)
+        colour /= max(body.usual, 0.1)
+        if self._last is None:
+            return False
+        scale = motion[0, 0]
+        old = self._view(self._last, *(-motion[:, 2] / scale), step / scale, size)
+        moving = np.minimum(cv2.absdiff(view, old).max(axis=2).astype(np.float32) / 40.0, 1.0)
+        moving = cv2.boxFilter(moving, -1, (w // 2, h // 2), anchor=(w // 4, 0))
+        total = colour + moving
+        y, x = np.unravel_index(int(total.argmax()), total.shape)
+        best, seen, moved = float(total[y, x]), float(colour[y, x]), float(moving[y, x])
+        total[max(0, y - 20) : y + 21, max(0, x - 20) : x + 21] = -9.0
+        place = np.array([step * x, step * y])
+        if seen < 0.8 or moved < 0.25 or best - float(total.max()) < 0.25:
+            body.blinks += 1
+            if body.blinks > 2:
+                body.sightings.clear()
+            return False
+        if body.sightings and math.dist(body.sightings[-1], place) > 22 * step * (1 + body.blinks):
+            body.sightings.clear()
+        body.blinks = 0
+        body.sightings.append(place)
+        if len(body.sightings) < self.need:
+            return False
+        body.sightings.clear()
+        body.refound, body.steady = True, 0
+        body.pos, body.vel, body.flown, body.trust = place, np.zeros(2), np.zeros(2), None
+        body.patch = self._view(picture, place[0] - step * w / 2, place[1], step, (w, h))
+        return True
+
+    def _search_bodies(
+        self,
+        t: float,
+        picture: np.ndarray,
+        motion: np.ndarray,
+        width: float,
+        lost: list[Side],
+        out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
+        stage: StageGeometry,
+    ) -> None:
+        """Find the lost bodies near where they should be, both at once so that they cannot swap."""
+        w, h = _Body.BOX
+        step = width / _Body.UNIT
+        maps: dict[Side, tuple[np.ndarray, np.ndarray, np.ndarray, float, float, np.ndarray]] = {}
+        spots: list[np.ndarray] = []
+        for side in lost:
+            body = self._bodies[side]
+            reach = 28 if t - body.good_t < 0.05 else 40
+            size = (w + 2 * reach, h + 2 * reach)
+            x0, y0 = body.pos[0] - step * size[0] / 2, body.pos[1] - step * reach
+            view = self._view(picture, x0, y0, step, size)
+            codes = body.codes(view)
+            clear = self._open_view(x0, y0, step, size)
+            rest = self._surroundings(body)
+            other_side: Side = "right" if side == "left" else "left"
+            other = self._bodies[other_side]
+            if other.pos is not None and other.inside is not None:
+                if math.dist(other.pos, body.pos) < 1.6 * w * step:
+                    rest = np.maximum(rest, 0.7 * other.inside)
+            likely = self._share(body, rest, self._may_flash(body.pos, stage))[codes] * clear
+            kernel = body.shape / body.shape.sum()
+            colour = cv2.filter2D(likely - body.CUT, cv2.CV_32F, kernel, anchor=(w // 2, h // 2))
+            colour = colour[h // 2 : h // 2 + 2 * reach + 1, w // 2 : w // 2 + 2 * reach + 1]
+            like = cv2.matchTemplate(view, body.patch, cv2.TM_CCOEFF_NORMED, mask=body.shape)
+            like = np.nan_to_num(like, nan=0.0, posinf=0.0, neginf=0.0)
+            total = colour / max(body.usual, 0.1) + 0.1 * like
+            moves = np.zeros_like(total)
+            if self._last is not None:
+                scale = motion[0, 0]
+                back = ((np.array([x0, y0]) - motion[:, 2]) / scale, step / scale)
+                old = self._view(self._last, back[0][0], back[0][1], back[1], size)
+                moving = np.minimum(cv2.absdiff(view, old).max(axis=2).astype(np.float32) / 40.0, 1.0)
+                moving = cv2.boxFilter(moving, -1, (w // 2, h // 2))
+                moves = moving[h // 2 : h // 2 + 2 * reach + 1, w // 2 : w // 2 + 2 * reach + 1]
+                total += 1.2 * moves
+            yy, xx = np.mgrid[-reach : reach + 1, -reach : reach + 1]
+            total = total - 0.5 * (xx**2 + yy**2) / reach**2
+            seen_other = out[other_side][0]
+            if seen_other and not seen_other.offscreen:
+                ox, oy = (seen_other.x - body.pos[0]) / step, (seen_other.y - body.pos[1]) / step
+                total = total - np.exp(-((xx - ox) ** 2 + (yy - oy) ** 2) / 12.0**2)
+            maps[side] = (total, colour / max(body.usual, 0.1), like, x0, y0, moves)
+            left = total.copy()
+            for _ in range(2):
+                y, x = np.unravel_index(int(left.argmax()), left.shape)
+                spots.append(np.array([x0 + step * (x + w / 2), y0 + step * y]))
+                left[max(0, y - 9) : y + 10, max(0, x - 9) : x + 10] = -9.0
+        # One place may be proposed by both; keep it once.
+        places: list[np.ndarray] = []
+        for spot in spots:
+            if all(math.dist(spot, p) > 0.2 * w * step for p in places):
+                places.append(spot)
+        costs = np.full((2, len(places)), math.inf)
+        index: dict[tuple[int, int], tuple[int, int]] = {}
+        for row, side in enumerate(SIDES):
+            if side not in maps:
+                continue
+            total, _, _, x0, y0, _ = maps[side]
+            for column, place in enumerate(places):
+                x, y = round((place[0] - x0) / step - w / 2), round((place[1] - y0) / step)
+                if 0 <= y < total.shape[0] and 0 <= x < total.shape[1]:
+                    costs[row, column] = 3.0 - float(total[y, x])
+                    index[row, column] = (y, x)
+        clash = np.zeros((len(places), len(places)))
+        for a, b in itertools.permutations(range(len(places)), 2):
+            clash[a, b] = 9.0 if math.dist(places[a], places[b]) < 0.45 * w * step else 0.0
+        chosen = assign_pair(costs, 2.4, clash)
+        dt = 0.0 if self._last_t is None else t - self._last_t
+
+        def miss(body: _Body) -> None:
+            """Do not fly on: a fighter that vanished from its path has mostly just stopped."""
+            body.pos = body.pos - dt * width * body.flown
+            body.vel = np.zeros(2)
+            body.steady = 0
+
+        for row, side in enumerate(SIDES):
+            if side not in maps:
+                continue
+            body, column = self._bodies[side], chosen[row]
+            body.vel *= 0.85
+            if column is None:
+                miss(body)
+                continue
+            likeness = float(maps[side][1][index[row, column]])
+            match = float(np.clip(maps[side][2][index[row, column]], 0.0, 1.0))
+            if likeness < self.min_likeness and not (likeness > 0.6 * self.min_likeness and match >= 0.6):
+                miss(body)
+                continue
+            moves = float(maps[side][5][index[row, column]])
+            score = float(maps[side][0][index[row, column]])
+            y, x = index[row, column]
+            others = maps[side][0].copy()
+            others[max(0, y - 9) : y + 10, max(0, x - 9) : x + 10] = -9.0
+            cues = np.array([moves, score - float(others.max()), body.usual])
+            keep = math.exp(-dt / 0.2) if body.trust is not None else 0.0
+            body.trust = cues if body.trust is None else keep * body.trust + (1 - keep) * cues
+            move = 0.7 * (places[column] - body.pos)
+            body.pos = body.pos + move
+            if dt > 0:
+                body.vel += 0.35 * move / (width * dt)
+                body.vel *= min(1.0, 2.5 / max(float(np.hypot(*body.vel)), 1e-6))
+            body.good_t = t
+            body.steady += 1
+            x0, y0 = body.pos[0] - step * w / 2, body.pos[1]
+            fresh = self._view(picture, x0, y0, step, (w, h))
+            body.patch = cv2.addWeighted(body.patch, 0.4, fresh, 0.6, 0.0)
+            unseen = t - body.tag_t
+            confidence = _body_confidence(body.trust, unseen)
+            if not (-20 <= body.pos[0] <= SCREEN[0] + 20 and -40 <= body.pos[1] <= SCREEN[1]):
+                body.pos = None
+                continue
+            if confidence < self.min_body_confidence:
+                out[side][1]["why"] = "body track too uncertain"
+                continue
+            if self.need_stage and stage.status != "ok":
+                # Camera motion is then a guess from the far scenery, and all of it seems to move.
+                out[side][1]["why"] = "body followed, but the stage is unknown"
+                continue
+            if match < self.min_match or (body.refound and body.steady < self.need):
+                # It jumped, or was picked up again by looks alone: wait until it has proven itself.
+                out[side][1]["why"] = "body track not steady"
+                continue
+            body.shown_t = t
+            out[side] = self._observe_body(side, body, stage, width, confidence, unseen, likeness, match)
+        self._part_bodies(t, 0.5 * w * step, lost, out)
+
+    def _part_bodies(
+        self,
+        t: float,
+        near: float,
+        lost: list[Side],
+        out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
+    ) -> None:
+        """Two tracks on one body: only the surer one answers, and soon the other is given up."""
+        a, b = (self._bodies[side] for side in SIDES)
+        if a.pos is None or b.pos is None or math.dist(a.pos, b.pos) > near:
+            self._merged_t = None
+            return
+        self._merged_t = t if self._merged_t is None else self._merged_t
+
+        def sure(side: Side) -> float:
+            body = self._bodies[side]
+            if side not in lost:
+                return 1.0
+            return 0.0 if body.trust is None else _body_confidence(body.trust, t - body.tag_t)
+
+        doubted = min(lost, key=sure)
+        out[doubted] = (None, {**self._missing(self._tracks[doubted], t), "why": "covered by the other fighter"})
+        if t - self._merged_t > 0.15:
+            self._bodies[doubted].pos = None
+            self._bodies[doubted].sightings.clear()
+
+    def _observe_body(
+        self,
+        side: Side,
+        body: _Body,
+        stage: StageGeometry,
+        width: float,
+        confidence: float,
+        unseen: float,
+        likeness: float,
+        match: float,
+    ) -> tuple[FighterObservation, dict[str, Any]]:
+        x, y = (float(v) for v in body.pos)
+        rel_x = rel_y = None
+        near: Side | None = None
+        if stage.status == "ok":
+            rel_x, rel_y = stage.relative(x, y)
+            near = near_ledge(rel_x, rel_y)
+        vx, vy = (float(v) for v in width * body.vel)
+        meta = {
+            "segment": self._tracks[side].segment,
+            "kind": "body",
+            "source": "body_track",
+            "unseen_tag_s": round(unseen, 3),
+            "likeness": round(likeness, 3),
+            "match": round(match, 3),
+            "refound": body.refound,
+            "steady": body.steady,
+        }
+        return FighterObservation(side, x, y, vx, vy, False, near, rel_x, rel_y, round(confidence, 4)), meta
 
     def update(
         self, t: float, found: list[MarkerDetection], stage: StageGeometry | None = None
@@ -846,6 +1661,13 @@ class FighterTracker:
                 track.pending.clear()
         track.pending.append((t, d))
         need = self.need if d.label >= self.min_label else self.need + 1
+        # A readable tag at a body that was just reported proves itself at once. A body followed
+        # in silence does not count: it may sit on the very scenery that looks like a tag.
+        body = self._bodies[side]
+        reported = body.pos is not None and body.shown_t is not None and t - body.shown_t <= 0.15
+        bridged = d.kind == "tag" and reported and math.dist(body.pos, (d.x, d.y)) <= 0.15 * self._width
+        if bridged and d.label >= self.min_label:
+            need = 1
         if len(track.pending) < need:
             return None
         t0, first = track.pending[-min(2, need)]
@@ -854,7 +1676,7 @@ class FighterTracker:
         track.filter = _Kalman(first.x, first.y, t0, self.accel, self.noise)
         track.filter.predict(t)
         track.filter.update(d.x, d.y)
-        track.segment += 1
+        track.segment += not bridged
         return d
 
     def _missing(self, track: _Track, t: float) -> dict[str, Any]:
@@ -948,7 +1770,9 @@ def observe_tracking(
             thumbs.append(thumb)
             rois.append(roi)
             stage = stage_tracker.push(float(t), picture)
-            fighters = fighter_tracker.push(float(t), picture, stage)
+            fighters = fighter_tracker.push(
+                float(t), picture, stage, motion=stage_tracker.motion, width_px=stage_tracker.width_px
+            )
         common = {
             "frame": frame,
             "t": t_round,
@@ -974,14 +1798,18 @@ def observe_tracking(
             seen["global"] = t_round
         for side in SIDES:
             fighter, meta = fighters[side]
-            why = "off screen, seen in the bubble" if fighter and fighter.offscreen else "tag seen"
+            status, why = "ok", "tag seen"
+            if meta.get("source") == "body_track":
+                status, why = "weak", "body followed, tag not in view"
+            elif fighter and fighter.offscreen:
+                why = "off screen, seen in the bubble"
             yield Observation(
                 seen_since=seen[side],
                 screen_side=side,
                 field="fighter_pos",
                 value=fighter.to_value() if fighter else None,
                 confidence=fighter.confidence if fighter else None,
-                status="ok" if fighter else ("starting" if meta.get("why") == "starting" else "unknown"),
+                status=status if fighter else ("starting" if meta.get("why") == "starting" else "unknown"),
                 why=why if fighter else meta.get("why", "no marker of this colour"),
                 model_version=FIGHTER_VERSION,
                 meta={"duplicate_frame": duplicate, **meta},

@@ -1,14 +1,15 @@
 # M3 Design: Fighter Tracking, Ledges, and Ledge Departures
 
-*Written 2026-12-27. All real-footage numbers come from one development clip (`dev_evo.mp4`, game time 8–154 s, 30 fps, one stage, one matchup). The thresholds were tuned on that same clip, so these are **development numbers, not held-out accuracy**. Nothing here has been compared with `.mgc` telemetry yet.*
+*Written 2026-12-27, updated the same day for v2 (body tracking and one-ledge re-lock). All real-footage numbers are **DEV numbers, not held-out accuracy**: thresholds were tuned on the clips they are measured on. The main clip is `dev_evo.mp4` (game time 8–154 s, 30 fps, one stage, one matchup). `dev_ceo.mp4` and a third DEV clip (`dev_kag.mp4`) were also used for tuning. Nothing here has been compared with `.mgc` telemetry yet.*
 
 ## Verdict
 
-- **Markers are precise when visible, and often not visible.** In a hand check of 80 random answered positions, 79 sat on the right fighter. A position exists for only 44 % (P1) and 36 % (P2) of pictures.
-- **The main limit is the game, not the detector.** The game hides both name tags when the camera is close. That includes several real ledge hangs, so a marker-only tracker cannot see them.
-- **The stage is known in 33.5 % of pictures.** About 1 in 8 checked frames had a clearly misplaced ledge.
-- **Ledge events work end to end, with low yield:** 4 events in 146 s, all 4 real hangs by eye, 3 of them with a named option and 1 `unknown`. Recall has not been measured, and hangs are known to be missed.
-- **Next step:** a body tracker for close zoom. More tuning of the marker cannot recover tags that are not drawn.
+- **v2 finds more real ledge hangs:** 7 instead of 4 in 146 s of `dev_evo`, with 1 false event among its 8. The hang at 108.0 s is now caught. **Those at 98.3 s and 98.9 s are still missed.**
+- **Most of that comes from the stage, not the body.** The stage is known in 52.4 % of pictures (was 33.6 %), and the longest gap fell from 14.4 s to 6.6 s.
+- **Body tracking adds little coverage:** 3.2 % (P1) and 3.7 % (P2) of pictures. Looser settings gave up to 15 %, but one answer in five was wrong, so they were rejected.
+- **Body answers are good, not perfect.** In a hand check of 50, 43 were right, 2 were on the right fighter but displaced, and 5 were on smoke or flames. None were on the opponent. Tags stay far more reliable.
+- **`dev_ceo` does not work yet.** Its stage is known in only 9 % of pictures, blue crystals pass for P2 tags, and no ledge event is found.
+- **Next step:** the human review below, then a stage finder that copes with the CEO stage.
 
 ## 1. Architecture
 
@@ -28,10 +29,10 @@ frames ─ canonical 1280×720 picture ─┬─ StageLedgeTracker ─ StageGeom
 | `src/smash_vl/readers/ledge.py` | Hang, departure, option, and outcome, from rows only |
 | `src/smash_vl/eval/review_clips.py` | Strips, clips, and the human review page |
 
-- Neither reader imports `smash_vl.eval`, `truth`, `card`, or `fight`; a test checks this. No artwork is bundled: the cues are colours, a triangle, rings, letter layout, and straight edges.
+- Neither reader imports `smash_vl.eval`, `truth`, `card`, or `fight`; a test checks this. No artwork is bundled: the cues are colours, a triangle, rings, letter layout, straight edges, and what the clip itself shows below a tag.
 - **Causal.** Each row uses only pictures up to its own time. An event is released at `decided_t`, and `t_grab <= t_depart <= decided_t` always holds.
 - **Unknown stays unknown.** An unseen fighter has `value=None`; the motion prediction is kept apart in `meta["predicted"]`. Repeated pictures repeat their rows and add no evidence.
-- **Cost:** about 145 MB peak per process. Stage tracking alone takes 20–25 ms per picture; the full tracker took 45–80 ms with five processes running side by side.
+- **Cost:** 155–196 MB peak per process and about 50 ms per picture with two processes side by side (v1: about 35 ms alone). That is slower than real time at 30 pictures per second.
 
 `x, y` is the **tip of the triangle**, just above the head. It is not the body, the hands, or the feet, and its height above the feet depends on the fighter and pose.
 
@@ -52,18 +53,34 @@ Thin player-coloured rings, radius 34–58 px, within 112 px of the border. At l
 
 - Constant-velocity Kalman filter per player. When the stage is known, its shift and scale move the state along with the camera.
 - Both players are assigned jointly (exact optimum of the 2×2 problem). Colour names the player, so a crossing cannot swap identities.
-- After 0.5 s unseen the track ends. KO, respawn, and long zooms start a new `meta["segment"]`.
+- After 0.5 s unseen the track ends. KO and respawn start a new `meta["segment"]`. A readable tag within 0.15 stage widths of a body that was just reported is taken **in the same picture** and keeps the segment; elsewhere it needs 3 pictures.
 
-### 2.4 Stage and ledges
+### 2.4 Following the body when the tag is hidden
+
+No picture of any character is stored. Everything below is learned from the clip itself, up to the current picture.
+
+1. **Scale first.** The view is resized so that the stage is 320 px wide. A body box is then 40×46 px at every zoom.
+2. **Learn while the tag is readable:** a Lab colour histogram (12³ bins) of the body against the one around it and that of the whole scene, a soft silhouette, and the latest patch. Nothing is learned about the body without a tag, so a wrong track cannot teach itself.
+3. **Follow when the tag goes:** search near the predicted place, with camera motion removed. The score adds colour, motion against the scenery, and a little patch similarity, and falls with distance. A close patch match says little: failed tracks settle on scenery, which matches itself perfectly.
+4. **Both fighters at once.** The 2×2 assignment forbids one place for both. If two tracks still meet, only the surer one answers, and the other is dropped after 0.15 s.
+5. **Lost bodies** are looked for in the whole picture. A find must stand out, move, and stay for 3 pictures.
+6. **Four conditions to answer:** the stage is known, confidence ≥ 0.85, patch match ≥ 0.2 (no sudden jump), and 3 steady pictures after a find. Otherwise the row is `unknown` and says why. Without the stage, camera motion is a guess, all scenery seems to move, and the motion cue means nothing.
+7. **At most 3.0 s after the last tag,** then `unknown`. Because confidence falls with time, answers end sooner in practice: the longest in `dev_evo` came 1.13 s after the tag, the median 0.1–0.2 s.
+
+Such rows have `status="weak"` and `meta["source"]="body_track"`, with `unseen_tag_s`, `likeness`, `match`, `refound`, and `steady`. White counts as fighter colour only next to a ledge, where a hanging fighter flashes white.
+
+### 2.5 Stage and ledges
 
 1. Half-resolution vertical gradient. In each row, the segment with the largest `sum(edge − 0.6)` is the candidate deck. It bridges fighters and stops where the edge stops. HUD pixels count neither way.
 2. **Main deck, not platform:** among long edges, take the lowest group, then the widest edge in it. The deck is drawn in perspective, and its front edge is the widest.
 3. **First lock needs both ledges in view**, 400–1210 px apart, with edge density ≥ 0.85 in 3 checks.
 4. Between pictures, optical flow on the deck and a RANSAC similarity give camera shift and scale. The measured edge then corrects it.
 5. **A ledge outside the picture is extrapolated** for at most 12 s. `visible` and `extrapolated_s` say so, and confidence falls.
-6. Cuts, cut-ins, and menus: a large picture change resets everything; a deck edge unseen for 0.1 s gives `unknown`, and for 0.5 s ends the lock.
+6. A deck edge unseen for 0.1 s gives `unknown`, and for 0.5 s ends the lock. A large picture change ends it at once.
+7. **Locking again needs only one ledge.** A lost stage is remembered and carried along by the motion of the scenery, with growing doubt. The width comes from what the corner looked like at known sizes, else from the remembered stage; a doubtful width lowers the confidence and expires sooner. Without an earlier full view, one ledge still says nothing.
+8. A correction backed by one corner may move the deck by at most 0.06 stage widths. A hanging fighter covers the upper corner but not the lower lip of the deck.
 
-### 2.5 Ledge departures
+### 2.6 Ledge departures
 
 Distances are in stage widths: `out` is beyond the corner, `y` is below the deck.
 
@@ -84,29 +101,64 @@ Distances are in stage widths: `out` is beyond the corner, `y` is below the deck
 - These are descriptions of movement. **No button press or intent is inferred.** A `getup_attack` that misses looks like a `normal_getup` here.
 - The hang zone and the arc rule come from a few real hangs in the DEV clip. **All other option thresholds are first guesses, tested on synthetic paths only.**
 
-## 3. Feasibility on the DEV clip
+## 3. Results on the DEV clips
 
-### What works
+### Before and after
 
-| Measurement | Result |
+v1 is commit `49f61df` (tags only). Both columns are one continuous run over the whole clip.
+
+| `dev_evo.mp4`, 8–154 s | v1: tags | v2: tags + body |
+|---|---:|---:|
+| P1 position answered | 43.8 % | **47.5 %** (3.2 % from the body) |
+| P2 position answered | 35.8 % | **40.3 %** (3.7 % from the body) |
+| Stage answered | 33.6 % | **52.4 %** |
+| Longest stage gap | 14.4 s | **6.6 s** |
+| Stage gaps longer than 5 s | 7 | **1** |
+| Median of stage gaps longer than 1 s | 4.9 s | **1.8 s** |
+| Ledge events, real / all | 4 / 4 | **7 / 8** |
+
+| `dev_ceo.mp4`, 5–139.5 s | v1 | v2 |
+|---|---:|---:|
+| P1 / P2 position answered | 26.3 % / 39.1 % | 26.2 % / 39.6 % |
+| Stage answered | 8.1 % | 9.0 % |
+| Longest stage gap | 11.4 s | 14.1 s |
+| Ledge events | 0 | 0 |
+
+### How often it is right
+
+All by eye, by the author of the code, on random samples.
+
+| Checked | Right |
 |---|---|
-| Fighter position answered | P1 43.7 %, P2 35.8 % of pictures |
-| Hand check of answered positions | 79 / 80 on the right fighter (1 on scenery under a KO beam) |
-| Stage answered | 33.5 %: both ledges visible in 27.5 % of these, one in 54.1 %, none in 18.5 % |
-| Hand check of answered ledges | about 42 / 48 frames within ~15 px; 6 clearly off, mostly by 30–80 px |
+| Body positions, `dev_evo`, final code | 43 / 50; 2 displaced by about 0.1 stage widths; 5 on smoke or flames, all P2 |
+| Tag positions, `dev_evo` (one step before the final code) | 49 / 50 |
+| Tag positions, `dev_ceo` | about 35 / 44 of the rows v1 also gave; the errors are blue crystals |
+| Body positions, `dev_ceo` | 11 / 20 of the few there are |
+| Ledges in view, `dev_evo` | 44 / 45 pictures. Ledges out of view cannot be judged by eye |
 
-The hand checks were done by eye by the author of the code, on random samples.
+**Withheld tags.** Readable tags were hidden from the tracker for 2.5 s at a time and its body answers compared with them. In three DEV clips it answered 47 of 2,234 such pictures; 44 were within 0.1 stage widths, and none were on the opponent. This is kinder than real use: it only tests places where a tag is readable, and rarely a body that was lost and found again. **Trust the hand check, not this number.** For the same reason a stated confidence of 0.85–0.95 is somewhat too high.
 
-Events found, all by P1. "Seen" is what the pictures show:
+### Events
 
-| Hang → departure (s) | Option / outcome | Seen |
-|---|---|---|
-| 45.95 → 46.22 | `jump` / `hit_dealt` | Real hang, jump, hit, KO of the opponent at 47.9 |
-| 80.52 → 81.02 | `hit_on_ledge` / `hit_taken` | Real hang after a tether, hit while hanging |
-| 94.22 → 94.48 | `drop_aerial_or_regrab` / `hit_taken` | Real hang, then an aerial from beside the ledge that trades hits |
-| 143.58 → 144.02 | `unknown` / `escaped_no_hit` | Real hang; the path afterwards was not seen well enough |
+"Seen" is what the pictures show.
 
-Two late changes were made after looking at these very events: the inner hang limit went from −0.02 to −0.04 (recovering the first one), and the wobble rule joined the second one, which had been split in two. That four of four are real is therefore expected, and says little about new footage.
+| Hang → departure (s) | Player | Option / outcome | v1 | Seen |
+|---|---|---|---|---|
+| 45.95 → 46.22 | P1 | `jump` / `hit_dealt` | yes | Real hang, jump, hit |
+| 80.82 → 81.05 | P1 | `hit_on_ledge` / `hit_taken` | yes | Real hang, hit while hanging |
+| 88.28 → 88.52 | P2 | `jump` / `escaped_no_hit` | new | Real hang, jump |
+| 94.22 → 94.48 | P1 | `unknown` / `hit_taken` | yes | Real hang. v1 named the option `drop_aerial_or_regrab`; v2 has a hole in the path |
+| 108.02 → 108.12 | P1 | `unknown` / `hit_dealt` | new | Real hang, found by the body. The departure is too early: P1 still hangs at 108.4 |
+| 138.72 → 139.08 | P1 | `unknown` / `hit_dealt` | new | Real hang |
+| 142.75 → 143.08 | P1 | `drop_aerial_or_regrab` / `escaped_no_hit` | new | **False.** P2 hangs there, while P1 passes just below |
+| 143.62 → 144.05 | P1 | `unknown` / `escaped_no_hit` | yes | Real hang |
+
+The two hangs still missed:
+
+- **98.3 s (P2):** no stage from 97.2 to 99.0 s, so there is no ledge to hang from. The body is followed, but not surely enough to report.
+- **98.9 s (P1):** the body is found again only at about 98.85 s and never reaches the needed confidence. The stage returns at about 99.0 s.
+
+Lowering the bar would catch them, at the price of the wrong tracks described above.
 
 ### What breaks
 
@@ -118,11 +170,14 @@ Two late changes were made after looking at these very events: the inner hang li
 | 1100–1400 px | 47 % | 38 % |
 | 1400–2600 px | 0 % | 6 % |
 
-  Hangs near 98.3, 98.9, and 108.0 s are lost this way. Of 35 random unanswered samples, about 26 had no readable tag at all and about 9 had one that was missed.
+  Body tracking wins back only part of this. Of 35 random unanswered samples, about 26 had no readable tag at all and about 9 had one that was missed.
 - **Tags switched off:** no positions at all, only off-screen bubbles.
 - **Tags covered or unusual:** a tag behind an effect, the other tag, or the HUD is missed. Very short names and the default `P1`/`P2` text have not been tested. Neither have other player colours: only red against blue is supported.
 - **Look-alikes:** KO beams, blue water, and the music-title banner before `GO!` produced false tags in earlier versions. One KO-beam error remains in the hand check.
-- **Long stage gaps**, such as 30.7–45.1, 49.8–59.8, and 122.7–132.3 s. After a loss the tracker waits until both ledges are in view again.
+- **Dark fighters in smoke and flames.** All five body errors in the last hand check were Joker (P2) lost in an effect.
+- **Two fighters at one ledge.** A fighter passing just below a hanging opponent can be taken for the one who hangs (142.75 s).
+- **Stage gaps** remain when no ledge is in view, such as 52.0–58.6 s. The first lock still needs both ledges.
+- **The CEO stage:** textured stone hides the deck edge, and blue crystals look like P2 tags.
 - **Wrong deck edge:** the back or an inner edge is followed when the front is below the frame or behind the HUD. An error of 40 px on a 1000 px stage is 0.04 stage widths, as large as the hang zone's inner margin.
 - **Moving platforms:** a platform above the deck is ignored when the deck is visible. A platform level with or below the deck, a moving or tilted main stage, stages without a straight deck, and walk-offs are unsupported or untested.
 - **Webcam footage is untested and probably needs work.** The game screen there is roughly 600 raw pixels wide, so the triangle is about 6–7 px across. At about 10 pictures per second, 3-picture confirmation takes 0.3 s and a short hang may show only two pictures.
@@ -132,6 +187,10 @@ Two late changes were made after looking at these very events: the inner hang li
 ```bash
 python -m smash_vl.eval.review_clips --video V.mp4 --events events.jsonl --out data/review/v1
 ```
+
+The first sheet from real footage holds the eight events above, the false one included:
+
+`/home/ozair/.t3/projects/smash-visual-language/data/review_dev_evo/review.html`
 
 `data/` is gitignored, and the output must stay there because it holds footage. Each event gets a strip (grab, departure, +0.3, +0.8, +1.8 s), a clip from 1.5 s before to 2.5 s after the departure, and three separate answers: `clip_valid`, `observed_option`, `outcome_2s`. Predictions stay folded away until opened. "Save annotations.jsonl" exports the answers.
 
@@ -163,7 +222,7 @@ Provisional gate for using these events in coaching text: hang precision ≥ 0.9
 
 ## 7. Next steps
 
-1. Body tracking for close zoom, started from the last tag and held to the same `unknown` rules.
-2. Re-lock the stage from one ledge plus the last known scale, to shorten the long gaps.
-3. A second development clip on another stage, before any threshold is trusted.
-4. A person lists all hangs in the DEV clip, so that recall is known.
+1. A person answers the review sheet and separately lists every hang in the clip, so that recall is known.
+2. Find the stage on textured decks, and reject tags that stay fixed to the scenery (`dev_ceo`).
+3. Decide by body contact, not by nearness, who hangs when both fighters are at one ledge.
+4. Measure once on a clip that no threshold has seen.
