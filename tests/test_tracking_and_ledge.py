@@ -92,6 +92,46 @@ def scene(camera, p1=None, p2=None):
     return img
 
 
+def draw_body(img, camera, tip, look, n):
+    """An invented figure below the tag: head, coat, belt, and limbs that never stand still."""
+    skin, coat, trousers = look
+    swing = 14 * np.sin(0.9 * n)
+
+    def at(dx, dy):
+        x, y = camera(tip[0] + dx, tip[1] + dy)
+        return int(round(x)), int(round(y))
+
+    thick = max(1, int(round(16 * camera.zoom)))
+    for sign in (-1, 1):
+        cv2.line(img, at(sign * 9, 74), at(sign * (14 + swing), 100), trousers, thick, cv2.LINE_AA)
+        cv2.line(img, at(sign * 18, 40), at(sign * 34, 58 + sign * swing), coat, thick, cv2.LINE_AA)
+    cv2.rectangle(img, at(-23, 28), at(23, 80), coat, -1)
+    for k in range(4):  # folds that move with the pose, light and dark
+        x = -23 + (11 * k + 7 * n) % 40
+        shade = [min(255, int(c * (1.7 if k % 2 else 0.35))) for c in coat]
+        cv2.rectangle(img, at(x, 28), at(x + 6, 80), shade, -1)
+    cv2.rectangle(img, at(-23, 60), at(23, 66), (30, 200, 240), -1)
+    cv2.circle(img, at(0, 20), int(round(17 * camera.zoom)), skin, -1, cv2.LINE_AA)
+
+
+LOOKS = {
+    "left": ((150, 190, 240), (60, 150, 40), (40, 80, 30)),
+    "right": ((200, 215, 235), (150, 40, 130), (90, 20, 70)),
+}
+
+
+def body_scene(n, camera, p1, p2, tags):
+    """Fighters with bodies. `tags` false: hidden, as the game does when the camera is close."""
+    img = camera.view()
+    for side, tip in (("right", p2), ("left", p1)):
+        if tip is not None:
+            draw_body(img, camera, tip, LOOKS[side], n)
+    for tip, colour, name in ((p1, RED, "Ana"), (p2, BLUE, "Bo7")):
+        if tags and tip is not None:
+            draw_tag(img, *camera(*tip), colour, name)
+    return img
+
+
 def track(pictures, **options):
     frames = ((n, n / FPS, picture) for n, picture in enumerate(pictures))
     rows = list(observe_tracking(frames, ScreenGeometry.full(), **options))
@@ -278,6 +318,23 @@ def test_stage_is_unknown_without_a_stage_and_after_a_cut():
     assert all(r.value is None for r in rows[12:])
     nothing = StageGeometry.unknown()
     assert nothing.status == "unknown" and nothing.confidence == 0.0 and nothing.to_value() is None
+
+
+def test_one_ledge_is_enough_to_find_a_known_stage_again():
+    """Both ledges, then a picture-filling effect, then a close view of the right ledge only."""
+    close = [Camera(1.3, dx=-350 - 2 * n) for n in range(30)]  # panning, so that no picture is a repeat
+    pictures = [scene(Camera(1.0 + 0.3 * n / 30, dx=-350 * n / 30)) for n in range(30)]
+    pictures += [np.full((720, 1280, 3), 235, np.uint8)] * 4 + [scene(c) for c in close]
+    stage = track(pictures)["stage"]
+    assert all(r.value is None for r in stage[31:34])
+    again = [(r, c(RIGHT, DECK)) for r, c in zip(stage[34:], close) if r.value]
+    assert len(again) >= 15
+    for row, want in again:
+        assert row.value["visible"] == {"left": False, "right": True} and row.confidence < 0.8
+        assert abs(row.value["right_ledge"][0] - want[0]) <= 10
+        assert row.value["stage_width_px"] == pytest.approx(800 * 1.3, rel=0.06)
+    # Without ever having seen the stage, one ledge says nothing.
+    assert all(r.value is None for r in track([scene(c) for c in close])["stage"])
 
 
 def test_tracking_is_causal_and_ignores_repeated_pictures():
@@ -541,6 +598,133 @@ def test_from_pictures_to_a_ledge_event():
     (e,) = decide(rows, damage)
     assert (e.screen_side, e.ledge_side, e.observed_option, e.outcome_2s) == ("left", "right", "roll", "escaped_no_hit")
     assert e.t_depart == pytest.approx(0.9, abs=0.12)
+
+
+# ------------------------------------------------------------ bodies behind hidden tags
+
+
+def is_body(row):
+    return row.value is not None and row.meta.get("source") == "body_track"
+
+
+def off_by(row, want, camera):
+    """Error in stage widths."""
+    return np.hypot(row.value["x"] - want[0], row.value["y"] - want[1]) / (800 * camera.zoom)
+
+
+def test_close_zoom_hands_over_to_the_body_and_back():
+    zooms = np.interp(np.arange(110), [0, 30, 45, 85, 100, 110], [1.0, 1.0, 1.45, 1.45, 1.0, 1.0])
+    hidden = range(42, 88)
+    pictures, truth, cameras = [], {"left": [], "right": []}, []
+    for n, zoom in enumerate(zooms):
+        camera = Camera(float(zoom))
+        tips = (520 + 90 * np.sin(n / 5), 322.0), (790 + 80 * np.cos(n / 4.5), 296 + 24 * np.sin(n / 3))
+        pictures.append(body_scene(n, camera, *tips, tags=n not in hidden))
+        cameras.append(camera)
+        for side, tip in zip(("left", "right"), tips):
+            truth[side].append(camera(*tip))
+    out = track(pictures)
+    without = track(pictures, fighter_tracker=FighterTracker(follow_bodies=False))
+    for side in ("left", "right"):
+        rows = out[side]
+        followed = [n for n in hidden if rows[n].value is not None]
+        assert len(followed) >= 0.8 * len(hidden)
+        for n in followed:
+            row = rows[n]
+            assert is_body(row) and row.status == "weak" and "tag" in row.why
+            assert 0.85 <= row.confidence <= 1.0 and row.meta["unseen_tag_s"] > 0
+            assert off_by(row, truth[side][n], cameras[n]) <= 0.06, (side, n)
+        # The tag takes over in the very picture in which it is back, on the same segment.
+        back = rows[hidden.stop]
+        assert back.status == "ok" and not is_body(back)
+        assert off_by(back, truth[side][hidden.stop], cameras[hidden.stop]) <= 0.01
+        assert {r.meta["segment"] for r in rows if r.value} == {1}
+        # Tag rows are what they were without bodies, and nothing else fills the hole.
+        assert all(without[side][n].value is None for n in hidden)
+        assert all(rows[n].value == without[side][n].value for n in range(hidden.start))
+
+
+def test_fighters_crossing_behind_hidden_tags_keep_their_names():
+    camera, pictures, truth = Camera(1.3), [], {"left": [], "right": []}
+    hidden = range(30, 62)
+    for n in range(75):
+        along = float(np.interp(n, [0, 33, 55, 75], [-170, -150, 150, 170]))
+        tips = (640 + along, 325.0), (640 - along, 318.0)
+        pictures.append(body_scene(n, camera, *tips, tags=n not in hidden))
+        for side, tip in zip(("left", "right"), tips):
+            truth[side].append(camera(*tip))
+    out = track(pictures)
+    for side, other in (("left", "right"), ("right", "left")):
+        rows = [out[side][n] for n in hidden]
+        assert sum(is_body(r) for r in rows) >= 0.4 * len(hidden)  # one of them is covered for a while
+        for n in hidden:
+            row, apart = out[side][n], np.hypot(*np.subtract(truth[side][n], truth[other][n])) / (800 * camera.zoom)
+            if row.value is not None:
+                assert off_by(row, truth[side][n], camera) <= 0.08, (side, n)
+                if apart > 0.16:  # nearer to its own fighter than to the other one
+                    assert off_by(row, truth[side][n], camera) < off_by(row, truth[other][n], camera)
+        assert out[side][hidden.stop].status == "ok"
+        assert off_by(out[side][hidden.stop], truth[side][hidden.stop], camera) <= 0.01
+    assert any(is_body(out[side][n]) for side in ("left", "right") for n in range(52, 62)), "none past the crossing"
+
+
+def test_a_hidden_tag_is_unknown_again_after_the_coast_limit():
+    camera, gone, limit = Camera(1.2), 30, 1.0
+    pictures = [
+        body_scene(n, camera, (500 + 90 * np.sin(n / 5), 322.0), (800 + 80 * np.cos(n / 4.5), 318.0), tags=n < gone)
+        for n in range(90)
+    ]
+    assert FighterTracker().max_body_s == 3.0  # the default; shorter here to keep the test quick
+    out = track(pictures, fighter_tracker=FighterTracker(max_body_s=limit))
+    last_tag = (gone - 1) / FPS
+    for side in ("left", "right"):
+        times = [r.t for r in out[side] if is_body(r)]
+        assert last_tag + 0.8 * limit <= max(times) <= last_tag + limit + 0.002
+        for row in out[side][gone + int(limit * FPS) + 1 :]:
+            assert row.value is None and row.status == "unknown" and row.confidence is None
+
+
+def test_no_body_is_made_up_once_the_fighter_is_gone():
+    """The tag and the fighter vanish together, as at a KO: scenery must not be followed."""
+    camera, gone = Camera(1.2), 30
+    pictures = [
+        body_scene(n, camera, (560 + 60 * np.sin(n / 8), 322.0) if n < gone else None, (780.0, 318.0), tags=n < gone)
+        for n in range(80)
+    ]
+    out = track(pictures)
+    assert out["left"][gone - 1].status == "ok"
+    assert not [r.t for r in out["left"][gone + 3 :] if r.value is not None]
+
+
+def test_ledge_hang_at_close_zoom_is_found_by_the_body():
+    """Both tags go before the hang and return after the roll; only the body shows the departure."""
+    grab, leave = 1.2, 1.5
+
+    def tip(t):
+        if t < leave:
+            return RIGHT + 800 * (0.012 + 0.45 * max(0.0, grab - t)), DECK + 800 * (-0.045 - 0.1 * max(0.0, grab - t))
+        out, y = PATHS["roll"](t - leave)
+        return RIGHT + 800 * out, DECK + 800 * y
+
+    pictures, count = [], 125
+    for n in range(count):
+        t = n / FPS
+        zoom = float(np.interp(t, [0, 0.6, 1.0, 2.1, 2.5], [1.0, 1.0, 1.35, 1.35, 1.0]))
+        camera = Camera(zoom, dx=-300 * (zoom - 1.0) / 0.35)
+        pictures.append(body_scene(n, camera, tip(t), (820 + 40 * np.sin(n / 8), 318.0), tags=not 1.1 <= t < 2.1))
+    damage = [obs(n / FPS, side, "damage_pct", 30.0) for n in range(count) for side in ("left", "right")]
+
+    def events(**options):
+        out = track(pictures, fighter_tracker=FighterTracker(**options))
+        rows = [r for n in range(count) for r in (out["stage"][n], out["left"][n], out["right"][n])]
+        return out, decide(rows, damage)
+
+    out, (e,) = events()
+    hang = [r for r in out["left"] if grab <= r.t < leave]
+    assert sum(is_body(r) for r in hang) >= 0.7 * len(hang)
+    assert (e.screen_side, e.ledge_side, e.observed_option) == ("left", "right", "roll")
+    assert e.t_depart == pytest.approx(leave, abs=0.15)
+    assert events(follow_bodies=False)[1] == []
 
 
 # ---------------------------------------------------------------------------- review
