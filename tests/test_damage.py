@@ -559,3 +559,127 @@ def test_reader_and_metrics_end_to_end(reader, tmp_path):
     assert got["raw_before_tracking"]["exact_on_all"] == 1.0
     assert got["blank_display"]["false_reads"] == 0 and got["blank_display"]["said_blank_rate"] == 1.0
     assert got["changes"]["read_rate"] == 1.0
+
+
+# --- Glyph reader: what real broadcasts showed ----------------------------------------
+
+CLEAN = damage.CLEAN_DAMAGE_LAYOUT
+_RNG = np.random.default_rng(11)
+SCENERY = [
+    cv2.resize(_RNG.integers(0, 256, (24, 43, 3), np.uint8), (1280, 720), interpolation=cv2.INTER_CUBIC)
+    for _ in range(8)
+]
+
+
+def stamp_outlined(out, text, box, colour) -> None:
+    """Like `stamp`, but with the 3 px dark outline of the real digits, whatever the font."""
+    x, y, w, h = box
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 3, 9)
+    m = np.zeros((th + 30, tw + 30), np.uint8)
+    cv2.putText(m, text, (15, th + 15), cv2.FONT_HERSHEY_DUPLEX, 3, 255, 9, cv2.LINE_AA)
+    at = cv2.boundingRect((m > 60).astype(np.uint8))
+    m = m[at[1] : at[1] + at[3], at[0] : at[0] + at[2]]
+    fill = cv2.copyMakeBorder(cv2.resize(m, (w - 6, h - 6), interpolation=cv2.INTER_AREA), *(3,) * 4, cv2.BORDER_CONSTANT)
+    rim = cv2.dilate(fill, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    area = out[y : y + h, x : x + w].astype(np.float64)
+    for alpha, ink in ((rim, (12, 12, 12)), (fill, colour)):
+        area += (np.array(ink) - area) * (alpha[..., None] / 255.0)
+    out[y : y + h, x : x + w] = area.astype(np.uint8)
+
+
+def draw_clean(left=None, right=None, scene=0, portrait=True, colour=None, glow=False):
+    """Digits 33 px apart over scenery, with a contrasty portrait in the hundreds slot."""
+    out = np.roll(SCENERY[scene % len(SCENERY)], 97 * scene, axis=1)
+    for side, percent in (("left", left), ("right", right)):
+        x0, y0 = CLEAN[side][:2]
+        if portrait:
+            cv2.rectangle(out, (x0 - 30, y0 - 20), (x0 + 24, y0 + 60), (40, 60, 200), -1)
+            cv2.circle(out, (x0 + 10, y0 + 22), 13, (190, 220, 250), -1)
+            cv2.line(out, (x0 + 4, y0), (x0 + 26, y0 + 47), (15, 15, 15), 4)
+        if percent is None:
+            continue
+        whole, tenth = f"{percent:.1f}".split(".")
+        for char, slot in zip(reversed(whole), reversed(damage.SLOTS)):
+            x, y, w, h = CLEAN["cells"][slot]
+            if glow:  # just hit: a blurred light blob without any outline, scattered
+                centre = (x0 + x + w // 2 + 8, y0 + y + h // 2 + 9)
+                cv2.ellipse(out, centre, (15, 20), 0, 0, 360, (215, 210, 250), -1)
+            else:
+                narrow = 7 if char == "1" else 0
+                box = (x0 + x + 1 + narrow, y0 + y + 1, w - 2 - 2 * narrow, h - 2)
+                stamp_outlined(out, char, box, colour or colour_of(percent))
+        if not glow:
+            cv2.circle(out, (x0 + 97, y0 + 41), 3, colour or colour_of(percent), -1)
+            stamp_outlined(out, f"{tenth}%", (x0 + 102, y0 + 28, 34, 18), colour or colour_of(percent))
+    return out
+
+
+def clean_crop(picture, side="left"):
+    box = damage.side_layout(CLEAN, side)
+    return damage.crop_side(picture, FULL.roi_matrix(box, picture.shape), box)
+
+
+@pytest.fixture(scope="module")
+def glyph_reader() -> damage.GlyphDamageReader:
+    shown = [n for n in (0, 7, 18, 29, 36, 45, 52, 63, 74, 81, 90, 107, 123, 146, 158) for _ in range(5)]
+    crops = [clean_crop(draw_clean(n, scene=i, portrait=n < 100)) for i, n in enumerate(shown)]
+    return damage.GlyphDamageReader(*damage.glyph_templates(crops, shown))
+
+
+def test_clean_layout_uses_the_measured_33_px_pitch():
+    cells = CLEAN["cells"]
+    assert cells["tens"][0] - cells["hundreds"][0] == cells["ones"][0] - cells["tens"][0] == 33
+    for side, ones_ink in (("left", (402, 432)), ("right", (895, 925))):  # docs/HUD-LAYOUTS.md
+        start = CLEAN[side][0] + cells["ones"][0]
+        assert start < ones_ink[0] and ones_ink[1] < start + cells["ones"][2]
+
+
+@pytest.mark.parametrize("percent", [0, 6, 14, 58, 99, 100, 129, 187, 206])
+def test_portrait_behind_the_hundreds_slot_is_no_digit(glyph_reader, percent):
+    for scene in range(len(SCENERY)):
+        picture = draw_clean(percent, percent, scene=scene)
+        for side in damage.SIDES:
+            assert glyph_reader.read(clean_crop(picture, side))["percent"] == percent
+
+
+def test_moving_scenery_on_an_empty_display_is_blank(glyph_reader):
+    for scene in range(len(SCENERY)):
+        for portrait in (True, False):
+            got = glyph_reader.read(clean_crop(draw_clean(scene=scene, portrait=portrait)))
+            assert (got["status"], got["percent"], got["guess"]) == ("blank", None, None)
+
+
+def test_a_hidden_hundreds_digit_never_shortens_the_number(glyph_reader):
+    picture = draw_clean(129, portrait=False)
+    x, y = CLEAN["left"][:2]
+    picture[y + 30 : y + 48, x : x + 34] = (210, 210, 210)  # a spark over half of the digit
+    assert glyph_reader.read(clean_crop(picture))["percent"] in (None, 129)
+    halves = [draw_clean(129, portrait=False), draw_clean(29, portrait=False)]
+    for share in np.linspace(0, 1, 11):  # and a fade never passes through a sure 29 too early
+        mixed = cv2.addWeighted(halves[0], 1 - share, halves[1], share, 0)
+        got = glyph_reader.read(clean_crop(mixed))["percent"]
+        assert got in (None, 129) or share >= 0.5
+
+
+def test_hit_glow_is_never_a_confirmed_blank(glyph_reader):
+    """Glowing digits have no outline and read as blank for up to 0.25 s; a KO lasts longer."""
+    plan = [draw_clean(41, 12, scene=i) for i in range(4)]
+    plan += [draw_clean(55, 12, scene=i, glow=True) for i in range(4)]
+    plan += [draw_clean(55, 12, scene=i) for i in range(4)]
+    plan += [draw_clean(None, 12, scene=i) for i in range(12)]
+    rows = side_of(damage.observe_damage(((i, i / 15, p) for i, p in enumerate(plan)), glyph_reader, FULL))
+    assert "blank" not in [r.status for r in rows[:12]]
+    assert [r.value for r in rows[9:12]] == [55] * 3 and rows[2].value == 41
+    ko = next(r for r in rows if r.status == "blank")
+    assert ko.meta["since"] == round(12 / 15, 3) and rows[12].meta["raw_status"] == "blank"
+    assert all(r.value is None for r in rows[12:])
+
+
+def test_glyph_model_loads_through_the_common_loader(glyph_reader, tmp_path):
+    glyph_reader.save(tmp_path / "m.npz")
+    for cls in (damage.DamageReader, damage.GlyphDamageReader):
+        again = cls.load(tmp_path / "m.npz")
+        assert isinstance(again, damage.GlyphDamageReader) and again.layout == CLEAN
+        assert again.read(clean_crop(draw_clean(138)))["percent"] == 138
+    with pytest.raises(ValueError, match=r"never shows \[3, 4, 5, 6, 7, 8, 9\]"):
+        damage.glyph_templates([clean_crop(draw_clean(120))], [120])

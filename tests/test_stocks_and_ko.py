@@ -147,7 +147,7 @@ def test_stocks_count_down_on_every_source(mode):
     for r in rows:
         want = truth[r.frame][0 if r.screen_side == "left" else 1]
         assert r.value in (None, want)
-        assert r.field == "stocks" and r.model_version == "stocks-self-template-v1"
+        assert r.field == "stocks" and r.model_version == stocks.MODEL_VERSION
         assert r.source_id == "v" and r.geometry_id == mode
     answered = np.mean([r.value is not None for r in rows if r.frame >= 10])
     assert answered > 0.85
@@ -182,6 +182,50 @@ def test_hidden_slot_out_of_order_is_unknown():
     covered[685:712, 316:335] = 200
     left, right = reader.push(99, 5.0, covered)
     assert left.value is None and left.status == "unknown" and right.value == 3
+
+
+def test_bright_scenery_around_an_icon_is_not_a_stock_loss():
+    """Real icons are not rectangles: with a white stage in the corners of the box, whole-box
+    matching lost most of the score and reported stock losses that never happened."""
+    y, x = np.mgrid[:16, :16]
+    shape = ((x - 7.5) ** 2 + (y - 7.5) ** 2 <= 49)[..., None]
+
+    def picture(i, stocks, level=None):
+        out = background(i) if level is None else np.full((720, 1280, 3), level, np.uint8)
+        for side, kind in (("left", 0), ("right", 1)):
+            x0, y0 = DEFAULT_STOCK_LAYOUT[side]
+            for k in range(stocks):
+                at = (slice(y0, y0 + 16), slice(x0 + 17 * k, x0 + 17 * k + 16))
+                out[at] = np.where(shape, ICONS[kind], out[at])
+        out[400:600, 40 * (i % 30) : 40 * (i % 30) + 40] = 128  # keeps every picture distinct
+        return out
+
+    plan = [(3, None)] * 40 + [(3, 250)] * 10 + [(3, 5)] * 10 + [(3, (40, 120, 230))] * 10 + [(2, 250)] * 10
+    frames = [(i, i * 0.1, picture(i, *p)) for i, p in enumerate(plan)]
+    rows = list(observe_stocks(frames, GEOMETRIES["full"]))
+    for side in ("left", "right"):
+        assert steps(values(rows, side)) == [3, 2]
+        assert set(values(rows, side)[45:70]) == {3}, "bright, dark or orange scenery hid the icons"
+    drop = next(r for r in rows if r.value == 2)
+    assert drop.meta["since_t"] == 7.0
+
+
+def test_icon_colours_are_compared_channel_by_channel():
+    """Orange scenery is not an orange icon."""
+    icon = np.zeros((64, 3), np.float32) + (30, 120, 220)
+    icon[::2] *= 0.6
+    scenery = np.zeros((64, 3), np.float32) + (30, 120, 220)
+    scenery[:32] *= 0.9
+    template = stocks.IconTemplate([icon])
+    assert template.score(icon[None]) > 0.99
+    assert abs(template.score(scenery[None])) < 0.1
+
+
+def test_white_glare_over_the_whole_row_is_unknown_not_zero():
+    reader = StockReader(GEOMETRIES["full"])
+    assert reader.count([0.1, 0.0, 0.0, 0.0, 0.0], glare=True) is None
+    assert reader.count([0.1, 0.0, 0.0, 0.0, 0.0]) == 0
+    assert reader.count([0.9, 0.1, 0.0, 0.0, 0.0], glare=True) == 1
 
 
 def test_scenery_alone_is_never_learned_as_an_icon():
@@ -260,6 +304,68 @@ def test_signals_ignore_lookalikes():
         noisy = [(i, i * 0.1, np.roll(picture, i, axis=1)) for i in range(5)]
         for detector in (SplashSignalDetector(GEOMETRIES["full"]), GameEndDetector(GEOMETRIES["full"])):
             assert not any(r.value for r in detector.observe(noisy))
+
+
+def draw_real_splash(out: np.ndarray, left: int, right: int) -> np.ndarray:
+    """As broadcast: only a thin dark outline separates digits and dash from the stage."""
+    cv2.rectangle(out, (598, 290), (681, 331), (45, 45, 45), -1)
+    cv2.rectangle(out, (602, 294), (677, 327), (252, 252, 252), -1)
+    for n, x in ((left, 312), (right, 862)):
+        for colour, thick in (((40, 40, 40), 40), ((252, 252, 252), 30)):
+            cv2.putText(out, str(n), (x, 380), cv2.FONT_HERSHEY_SIMPLEX, 6, colour, thick, cv2.LINE_AA)
+    return out
+
+
+def draw_word(out, text, y, inks, x=262, width=750):
+    """One banner line in the real place: white edge, black backing, two-tone letters."""
+    (w, h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 4, 20)
+    ink = np.zeros((h + 30, w + 20), np.uint8)
+    cv2.putText(ink, text, (10, h + 15), cv2.FONT_HERSHEY_DUPLEX, 4, 255, 20, cv2.LINE_AA)
+    ink = cv2.resize(ink, (width, 155)) > 127
+    edge, back = (cv2.dilate(ink.astype(np.uint8), np.ones((n, n))) > 0 for n in (47, 33))
+    area = out[y : y + 155, x : x + width]
+    area[edge], area[back] = 252, 8
+    area[:78][ink[:78]], area[78:][ink[78:]] = inks
+    return out
+
+
+YELLOW, GREEN, RED = (40, 235, 245), (60, 215, 70), (30, 60, 240)
+
+
+def stages():
+    """Bright, dark, and busy backgrounds behind the central signals."""
+    return [np.full((720, 1280, 3), 245, np.uint8), np.full((720, 1280, 3), 12, np.uint8), background(5)]
+
+
+def test_splash_is_seen_over_any_stage():
+    detector = SplashSignalDetector(GEOMETRIES["full"])
+    for i, stage in enumerate(stages()):
+        assert detector.push(2 * i, i, stage.copy()).meta["score"] < 0.1
+        assert detector.push(2 * i + 1, i + 0.5, draw_real_splash(stage, 3, 2)).meta["score"] > 0.6
+
+
+def test_banner_family_is_told_apart():
+    """`GAME!` and the two-line `GAME SET` count. The countdown's yellow-red `GO!` does not."""
+    detector = GameEndDetector(GEOMETRIES["full"])
+    for i, stage in enumerate(stages()):
+        game = draw_word(stage.copy(), "GAME!", 205, (YELLOW, GREEN))
+        game_set = draw_word(stage.copy(), "GAME", 128, (YELLOW, GREEN), 290, 690)
+        go = draw_word(stage.copy(), "GO!", 205, (YELLOW, RED))
+        scores = [detector.push(4 * i + k, i + k / 4, p).meta["score"] for k, p in enumerate((game, game_set, go, stage))]
+        assert min(scores[:2]) > 0.6 and max(scores[2:]) < 0.1
+
+
+def test_bright_platforms_and_beams_are_no_banner():
+    """Version 1 fired on long bright edges with a dark band and busy shapes above them."""
+    pictures = []
+    for i in range(6):
+        out = background(i)
+        out[250:352, 200:1100] = (20, 15, 15)
+        out[352:366, 240:1040] = 250  # platform edge as long as the banner
+        for x in range(260, 1040, 70):
+            cv2.line(out, (x, 330), (x + 50, 240), (240, 250, 250), 9)
+        pictures.append((i, i * 0.1, out))
+    assert not any(r.value for r in GameEndDetector(GEOMETRIES["full"]).observe(pictures))
 
 
 # ------------------------------------------------------------------------- fusion
@@ -397,6 +503,18 @@ def test_raw_blank_status_and_icon_onset_anchor_the_event():
     assert [e.t for e in run(rows, drop)[0]] == [5.0]
     alone = run(drop)[0]
     assert [(e.t, e.seen_since) for e in alone] == [(5.3, 5.2)]
+
+
+def test_hit_glow_before_the_ko_does_not_date_it_early():
+    """Seen on a real broadcast: the digits glow (reads as blank), show once more, then go."""
+    number_again = damage("right", [(0, 125), (5.0, "blank"), (5.4, 140), (5.5, "blank"), (7.0, 0)], 20)
+    streams = damage("left", [(0, 40)], 20), icons("right", [(0, 3), (5.6, 2)], 20), icons("left", [(0, 3)], 20)
+    events, _ = run(number_again, *streams)
+    assert [(e.screen_side, e.t, e.seen_since) for e in events] == [("right", 5.5, 5.4)]
+    # A stray number after the icon went lies inside the real blank and changes nothing.
+    stray = damage("right", [(0, 125), (5.0, "blank"), (5.8, 140), (5.9, "blank"), (7.0, 0)], 20)
+    events, _ = run(stray, *streams)
+    assert [(e.screen_side, e.t) for e in events] == [("right", 5.0)]
 
 
 def test_blank_before_the_first_number_still_bounds_the_event():
