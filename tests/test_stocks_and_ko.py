@@ -664,6 +664,85 @@ def test_hit_glow_before_the_ko_does_not_date_it_early():
     assert [(e.screen_side, e.t) for e in events] == [("right", 5.0)]
 
 
+# A number that comes back unchanged. The patterns are from real false losses.
+FALSE_LOSSES = {
+    "a menu hides number and last icon": ([(0, 62), (5, "blank"), (5.5, 62)], [(0, 1), (5.1, 0), (6.5, 1)], None),
+    "the number is higher afterwards": ([(0, 62), (5, "blank"), (5.9, 74)], [(0, 1), (5.2, 0), (7, 1)], None),
+    "the icon went long before the blank": ([(0, 33), (5.9, "blank"), (6.3, 44)], [(0, 1), (5, 0), (8, 1)], None),
+    "the icon never comes back": ([(0, 73), (6.9, "blank"), (7.3, 90)], [(0, 1), (5, 0)], None),
+    "62 was misread as 2 first": ([(0, 62), (5.1, 2), (5.3, "blank"), (5.8, 74)], [(0, 1), (5, 0), (7, 1)], None),
+    "a splash while the icons still show three": ([(0, 52), (5, "blank"), (6.4, 52)], [(0, 3)], (5.9, 7.3)),
+    "a splash and no icons to be read": ([(0, 52), (5, "blank"), (5.8, 52)], [(0, "unknown")], (5.4, 7)),
+}
+
+
+@pytest.mark.parametrize("dt", [0.1, 1 / 15])
+@pytest.mark.parametrize("name", FALSE_LOSSES)
+def test_a_number_that_comes_back_unchanged_was_no_loss(name, dt):
+    number, count, splash = FALSE_LOSSES[name]
+    events, det = run(
+        series("damage_pct", "left", number, 20, dt), series("damage_pct", "right", [(0, 40)], 20, dt),
+        series("stocks", "left", count, 20, dt), series("stocks", "right", [(0, 2)], 20, dt),
+        shown("stock_splash", *splash) if splash else [],
+    )
+    assert events == []
+    assert {r["why"] for r in det.rejected} & {"damage came back", "damage went on without a break"}
+
+
+@pytest.mark.parametrize("count", [[(0, 1), (5.2, 0)], [(0, 3), (5.2, 2)], [(0, 3), (4.8, 2)]])
+def test_a_number_that_comes_back_at_zero_was_a_loss(count):
+    number = [(0, 62), (5, "blank"), (6.1, 0)]
+    events, _ = run(damage("left", number, 20), damage("right", [(0, 40)], 20), icons("left", count, 20))
+    assert [(e.screen_side, e.t, e.meta["strength"]) for e in events] == [("left", min(5.0, count[1][0]), "ok")]
+    assert events[0].decided_t <= 6.1  # the zero answers the question at once
+
+
+def test_last_stock_waits_for_the_number_but_keeps_its_time():
+    right, gone = damage("right", [(0, 40)], 20), damage("left", [(0, 62), (5, "blank")], 20)
+    last = icons("left", [(0, 1), (5.2, 0)], 20)
+    (event,), _ = run(gone, right, last)
+    assert (event.t, event.decided_t, event.meta["strength"]) == (5.0, 6.5, "ok")
+    assert (event.stocks_before, event.stocks_after) == (1, 0)
+    # `GAME!` settles it at once.
+    (event,), _ = run(gone, right, last, shown("game_end", 5.6, 7))
+    assert (event.t, event.decided_t) == (5.0, 5.6) and "game_end" in event.evidence
+    # One stray number inside the blank is no return.
+    stray = damage("left", [(0, 62), (5, "blank"), (5.6, 62), (5.7, "blank")], 20)
+    (event,), _ = run(stray, right, last)
+    assert (event.t, event.meta["strength"]) == (5.0, "ok")
+    # The video may end while it waits.
+    (event,), _ = run(*[[r for r in rows if r.t < 5.9] for rows in (gone, right, last)])
+    assert (event.t, event.meta["strength"], event.meta["truncated"]) == (5.0, "ok", True)
+
+
+@pytest.mark.parametrize("before", [0, 2, 7])
+def test_a_low_number_does_not_wait(before):
+    """A self-destruct at 0% comes back at 0%, so an unchanged number says nothing there."""
+    number = damage("left", [(0, before), (5, "blank"), (6.3, 0)], 20)
+    events, _ = run(number, damage("right", [(0, 40)], 20), icons("left", [(0, 1), (5.2, 0)], 20))
+    assert [(e.t, e.decided_t) for e in events] == [(5.0, 5.2)]
+
+
+def test_hit_flash_before_the_blank_dates_the_loss_at_the_real_blank():
+    """The number glows, comes back for good, and only then does the fighter lose the stock."""
+    number = damage("right", [(0, 124), (5, "blank"), (5.2, 127), (5.6, "blank"), (6.9, 0)], 20)
+    for count in ([(0, 3), (5.7, 2)], [(0, 1), (5.7, 0)]):
+        events, _ = run(number, damage("left", [(0, 40)], 20), icons("right", count, 20), shown("stock_splash", 6.2, 7))
+        assert [(e.screen_side, e.t) for e in events] == [("right", 5.6)]
+
+
+def test_real_last_loss_is_found_after_a_disproved_one():
+    """The faint icon stays unread to the end, so only the number and `GAME!` show the loss."""
+    number = damage("left", [(0, 40), (5, "blank"), (5.5, 40), (12, "blank")], 20)
+    events, _ = run(
+        number, damage("right", [(0, 40)], 20), icons("left", [(0, 1), (5.1, 0)], 20), icons("right", [(0, 2)], 20),
+        shown("game_end", 12.6, 14),
+    )
+    assert [(e.t, e.stocks_before, e.stocks_after, e.evidence) for e in events] == [
+        (12.0, 1, 0, ["damage_blank", "game_end"])
+    ]
+
+
 def test_blank_before_the_first_number_still_bounds_the_event():
     events, _ = run(damage("left", [(0, "unknown"), (5, "blank")], 12), icons("left", [(0, 3), (5.4, 2)], 12))
     assert [(e.t, e.seen_since, e.evidence) for e in events] == [(5.0, 4.9, ["damage_blank", "icon_drop"])]

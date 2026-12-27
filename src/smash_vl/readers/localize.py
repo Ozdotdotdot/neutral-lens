@@ -8,7 +8,8 @@ colon are matched against simple shapes drawn in code (`percent_template`,
 Two `%` signs on one line fix the 16:9 game box: their distance gives the scale and
 their position gives the offset. The timer colon, far away in the opposite corner, has
 to appear where that box predicts it. The answer is the box most sampled frames agree
-on, or an explicit `unknown`. See `docs/LOCALIZATION.md`.
+on, or an explicit `unknown`. If no 16:9 box fits, boxes up to 2.5% wider or narrower
+are tried, because some broadcasts stretch the picture a little. See `docs/LOCALIZATION.md`.
 
 The multi-scale `%` voting idea comes from smashscan (MIT, Melee); no code was copied.
 """
@@ -37,6 +38,8 @@ SCREEN = (1280, 720)
 # `timer.cells.colon` boxes of `ssbu_1v1_clean_v1`, whose corners are rounded.
 ANCHORS = np.array([[456.71, 652.21], [950.09, 652.20], [1140.0, 53.0]])
 LEFT, RIGHT, COLON = 0, 1, 2
+MAX_STRETCH = 0.025  # width over height, relative to 16:9, may be off by this much
+MIN_STRETCH = 0.004  # less than this is measuring noise, and the box stays 16:9
 SEPARATION = float(ANCHORS[RIGHT, 0] - ANCHORS[LEFT, 0])
 
 # All pixel tolerances below are in 1280-wide analysis pixels.
@@ -51,6 +54,8 @@ VOTE_RADIUS = 5.0  # corner distance at which two frames propose the same box
 FULL_RADIUS = 3.0  # corner distance from the frame edges that still counts as `full`
 OVERHANG = 8.0  # how far a box may poke out of the frame (broadcast overscan)
 FAST_SHARE = 0.6  # share of usable frames at which the overlay search is skipped
+SAME_BOX = 3 * VOTE_RADIUS  # corner distance up to which two boxes show the same game
+SAME_STRETCHED = SAME_BOX + MAX_STRETCH * SCREEN[0]  # the same if their stretch may differ
 RIVAL_SHARE = 0.5  # a second box with this share of the winner's frames is a conflict
 MIN_FRAMES = 3  # never accept on fewer agreeing frames than this
 
@@ -60,7 +65,9 @@ class LocalizationResult:
     """Where the 16:9 game picture sits in the source frame.
 
     `crop_box` is `(x, y, w, h)` in source pixels, rounded; `geometry` keeps the
-    sub-pixel box. `geometry` and `crop_box` are `None` when `mode` is `unknown`.
+    sub-pixel box. A stretched picture is a `crop` whose box is not quite 16:9, may reach
+    past the frame, and has its width factor in `meta["stretch"]`; `scale` is then that of
+    the height. `geometry` and `crop_box` are `None` when `mode` is `unknown`.
     """
 
     mode: LocalizationMode
@@ -126,22 +133,36 @@ def colon_template(scale: float) -> np.ndarray:
 # ------------------------------------------------------------------------ geometry
 
 
-def _fit_box(points: np.ndarray, which: np.ndarray) -> tuple[np.ndarray, float]:
-    """Least-squares `(x, y, scale)` placing `ANCHORS[which]` on `points`, and the
-    largest residual in pixels."""
+# A box is `(x, y, scale, stretch)`: `scale` is that of the height, the width has
+# `scale * stretch`. A 16:9 box has stretch 1.
+
+
+def _fit_box(points: np.ndarray, which: np.ndarray, stretch: float | None = 1.0) -> tuple[np.ndarray, float]:
+    """Least-squares box placing `ANCHORS[which]` on `points`, and the largest residual in
+    pixels. With `stretch=None` it is fitted too, which takes all three anchors."""
     model = ANCHORS[which]
+    if stretch is not None:
+        model = model * [stretch, 1.0]
     a, b = model - model.mean(axis=0), points - points.mean(axis=0)
-    scale = float((a * b).sum() / (a * a).sum())
-    offset = points.mean(axis=0) - scale * model.mean(axis=0)
-    error = float(np.abs(scale * model + offset - points).max())
-    return np.array([offset[0], offset[1], scale]), error
+    if stretch is None:
+        scales = (a * b).sum(axis=0) / (a * a).sum(axis=0)
+        scale, stretch = float(scales[1]), float(scales[0] / scales[1])
+    else:
+        scales = scale = float((a * b).sum() / (a * a).sum())
+    offset = points.mean(axis=0) - scales * model.mean(axis=0)
+    error = float(np.abs(scales * model + offset - points).max())
+    return np.array([offset[0], offset[1], scale, stretch]), error
+
+
+def _anchor(box: np.ndarray, k: int) -> np.ndarray:
+    return box[:2] + box[2] * ANCHORS[k] * [box[3], 1.0]
 
 
 def _corners(box: np.ndarray) -> np.ndarray:
-    """`(..., 4)` left, top, right, bottom of `(..., 3)` boxes."""
+    """`(..., 4)` left, top, right, bottom of `(..., 4)` boxes."""
     box = np.asarray(box, float)
-    x, y, s = box[..., 0], box[..., 1], box[..., 2]
-    return np.stack([x, y, x + s * SCREEN[0], y + s * SCREEN[1]], axis=-1)
+    x, y, s, stretch = (box[..., i] for i in range(4))
+    return np.stack([x, y, x + s * stretch * SCREEN[0], y + s * SCREEN[1]], axis=-1)
 
 
 def _distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -150,7 +171,9 @@ def _distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def _inside(box: np.ndarray, height: int) -> bool:
     left, top, right, bottom = _corners(box)
-    return left >= -OVERHANG and top >= -OVERHANG and right <= SCREEN[0] + OVERHANG and bottom <= height + OVERHANG
+    # A picture stretched to more than the frame's width has lost its sides.
+    side = OVERHANG + max(0.0, box[2] * (box[3] - 1.0)) * SCREEN[0]
+    return left >= -side and top >= -OVERHANG and right <= SCREEN[0] + side and bottom <= height + OVERHANG
 
 
 # ------------------------------------------------------------------------ matching
@@ -178,13 +201,14 @@ def _peak_offset(low: float, mid: float, high: float) -> float:
     return 0.0 if curve >= -1e-9 else float(np.clip((low - high) / (2 * curve), -0.5, 0.5))
 
 
-def _locate(picture: np.ndarray, template: np.ndarray, centre: np.ndarray, reach: float) -> tuple[float, np.ndarray]:
+def _locate(picture: np.ndarray, template: np.ndarray, centre: np.ndarray, reach: float, reach_y: float | None = None) -> tuple[float, np.ndarray]:
     """Best match of `template` within `reach` pixels of `centre`: `(score, centre)`."""
     h, w = template.shape
+    reach_y = reach if reach_y is None else reach_y
     x0 = math.floor(centre[0] - w / 2 - reach)
-    y0 = math.floor(centre[1] - h / 2 - reach)
+    y0 = math.floor(centre[1] - h / 2 - reach_y)
     x1 = x0 + w + 2 * math.ceil(reach) + 1
-    y1 = y0 + h + 2 * math.ceil(reach) + 1
+    y1 = y0 + h + 2 * math.ceil(reach_y) + 1
     x0, y0 = max(x0, 0), max(y0, 0)
     window = picture[y0 : max(y1, 0), x0 : max(x1, 0)]
     if window.shape[0] < h or window.shape[1] < w:
@@ -229,11 +253,16 @@ def _percent_peaks(picture: np.ndarray, scale: float, slack: float) -> np.ndarra
     return np.column_stack([x0 + xs + n / 2, y0 + ys + n / 2, response[ys, xs]])
 
 
-def _propose(picture: np.ndarray, scales: np.ndarray, slack: float) -> list[tuple[np.ndarray, float]]:
-    """Boxes in one frame backed by two `%` signs and the timer colon, with scores."""
+def _propose(
+    picture: np.ndarray, scales: np.ndarray, slack: float, peaks_at: list[np.ndarray], stretched: bool = False
+) -> list[tuple[np.ndarray, float]]:
+    """Boxes in one frame backed by two `%` signs and the timer colon, with scores.
+
+    `peaks_at` holds the `_percent_peaks` of each scale. The two `%` give the width only, so
+    a `stretched` box has its colon somewhat higher or lower than a 16:9 one.
+    """
     out = []
-    for scale in scales:
-        peaks = _percent_peaks(picture, scale, slack)
+    for scale, peaks in zip(scales, peaks_at):
         if len(peaks) < 2:
             continue
         ratio = (peaks[None, :, 0] - peaks[:, None, 0]) / (SEPARATION * scale)
@@ -243,13 +272,15 @@ def _propose(picture: np.ndarray, scales: np.ndarray, slack: float) -> list[tupl
         for i, j in zip(lefts[order], rights[order]):
             pair = peaks[[i, j], :2]
             box, _ = _fit_box(pair, np.array([LEFT, RIGHT]))
-            if not _inside(box, picture.shape[0]):
+            if not stretched and not _inside(box, picture.shape[0]):
                 continue
-            where = box[:2] + box[2] * ANCHORS[COLON]
-            score, colon = _locate(picture, colon_template(round(box[2], 2)), where, 4.0)
+            up = 4.0 + stretched * MAX_STRETCH * box[2] * (ANCHORS[LEFT, 1] - ANCHORS[COLON, 1])
+            score, colon = _locate(picture, colon_template(round(box[2], 2)), _anchor(box, COLON), 4.0, up)
             if score < MIN_COLON:
                 continue
-            box, error = _fit_box(np.vstack([pair, colon]), np.array([LEFT, RIGHT, COLON]))
+            box, error = _fit_box(np.vstack([pair, colon]), np.arange(3), None if stretched else 1.0)
+            if stretched and (abs(box[3] - 1.0) > MAX_STRETCH + 0.003 or not _inside(box, picture.shape[0])):
+                continue
             if error <= FIT_ERROR:
                 out.append((box, float(peaks[i, 2] + peaks[j, 2] + score)))
     return out
@@ -264,22 +295,28 @@ class _Lock:
     agreed: list[int]
     score: float
     seen: list[int]  # agreeing frames that show each anchor
+    points: np.ndarray  # median measured place of each anchor
 
 
-def _measure(pictures: dict[int, np.ndarray], start: np.ndarray, reach: float) -> _Lock | None:
-    """Re-measure one box on every frame; `reach` is how far the first guess may be off."""
+def _measure(
+    pictures: dict[int, np.ndarray], start: np.ndarray, reach: float, stretched: bool = False
+) -> _Lock | None:
+    """Re-measure one box on every frame; `reach` is how far the first guess may be off.
+
+    A `stretched` box fits more easily by chance, so only frames with all three anchors count.
+    """
     box = start
     for step in (reach, 3.0, 3.0):
         templates = (percent_template(round(box[2], 2)),) * 2 + (colon_template(round(box[2], 2)),)
         agreed, points, scores = [], [], []
         for idx, picture in pictures.items():
-            hits = [_locate(picture, templates[k], box[:2] + box[2] * ANCHORS[k], step) for k in range(3)]
+            hits = [_locate(picture, templates[k], _anchor(box, k), step) for k in range(3)]
             score = np.array([h[0] for h in hits])
             point = np.array([h[1] for h in hits])
             good = score >= np.array([MIN_PERCENT, MIN_PERCENT, MIN_COLON])
-            if good.sum() < 2:
+            if good.sum() < (3 if stretched else 2):
                 continue
-            _, error = _fit_box(point[good], np.nonzero(good)[0])
+            _, error = _fit_box(point[good], np.nonzero(good)[0], box[3])
             if error > FIT_ERROR:
                 continue
             agreed.append(idx)
@@ -292,22 +329,33 @@ def _measure(pictures: dict[int, np.ndarray], start: np.ndarray, reach: float) -
         # All three anchors have to be part of the lock, or the box is under-supported.
         if (seen < max(2, 0.25 * len(agreed))).any():
             return None
-        box, error = _fit_box(np.nanmedian(points, axis=0), np.arange(3))
-        if error > FIT_ERROR:
+        place = np.nanmedian(points, axis=0)
+        box, error = _fit_box(place, np.arange(3), None if stretched else 1.0)
+        if error > FIT_ERROR or abs(box[3] - 1.0) > MAX_STRETCH + 0.001:
             return None
     if not _inside(box, next(iter(pictures.values())).shape[0]):
         return None
-    return _Lock(box, agreed, float(np.nanmean(scores)), [int(n) for n in seen])
+    return _Lock(box, agreed, float(np.nanmean(scores)), [int(n) for n in seen], place)
 
 
-def _search(pictures: dict[int, np.ndarray], min_scale: float, max_boxes: int = 3) -> list[_Lock]:
-    """The best-supported distinct boxes across frames, strongest first."""
+def _search(
+    pictures: dict[int, np.ndarray],
+    min_scale: float,
+    peaks: dict[int, list[np.ndarray]],
+    stretched: bool = False,
+    max_boxes: int = 3,
+) -> list[_Lock]:
+    """The best-supported distinct boxes across frames, strongest first. `peaks` keeps the
+    `%`-like spots of each frame for a second search."""
     slack = 1.05
+    same = SAME_STRETCHED if stretched else SAME_BOX
     count = max(1, math.ceil(math.log(1.0 / min_scale) / (2 * math.log(slack))) + 1)
     scales = np.geomspace(min_scale, 1.0, count)
     frames, boxes, scores = [], [], []
     for idx, picture in pictures.items():
-        for box, score in _propose(picture, scales, slack):
+        if idx not in peaks:
+            peaks[idx] = [_percent_peaks(picture, scale, slack) for scale in scales]
+        for box, score in _propose(picture, scales, slack, peaks[idx], stretched):
             if box[2] < min_scale / 1.01:
                 continue
             frames.append(idx)
@@ -326,13 +374,38 @@ def _search(pictures: dict[int, np.ndarray], min_scale: float, max_boxes: int = 
         if votes[best] < 2:
             break
         centre = np.median(box_array[ids][near[best]], axis=0)
-        lock = _measure(pictures, centre, 3.0)
+        lock = _measure(pictures, centre, 3.0, stretched)
         left[ids[near[best]]] = False
         if lock is not None:
-            left &= _distance(box_array, lock.box) > 3 * VOTE_RADIUS
-            if all(_distance(lock.box, other.box) > 3 * VOTE_RADIUS for other in locks):
+            left &= _distance(box_array, lock.box) > same
+            if all(_distance(lock.box, other.box) > same for other in locks):
                 locks.append(lock)
     return sorted(locks, key=lambda k: (len(k.agreed), k.score), reverse=True)
+
+
+def _check_stretch(pictures: dict[int, np.ndarray], lock: _Lock, needed: int) -> _Lock | None:
+    """Look for the colon a little above and below, where another stretch would have it.
+
+    A box can fit a picture of another shape by mistake: at 0.98 the colon is one dot's height
+    away, so one dot still matches, and in a small picture the tolerances hide the error. If
+    the colon is found better elsewhere, the box is fitted again with its stretch. `None`
+    means the box is wrong and no allowed stretch fits.
+    """
+    template = colon_template(round(lock.box[2], 2))
+    old = lock.points[COLON]
+    up = 6.0 + 1.5 * MAX_STRETCH * lock.box[2] * (ANCHORS[LEFT, 1] - ANCHORS[COLON, 1])
+    hits = [_locate(pictures[idx], template, old, 4.0, up) for idx in lock.agreed]
+    seen = np.array([point for score, point in hits if score >= MIN_COLON])
+    if len(seen) < 2:
+        return lock
+    colon = np.median(seen, axis=0)
+    box, _ = _fit_box(np.vstack([lock.points[:COLON], colon]), np.arange(3), None)
+    if abs(box[3] - lock.box[3]) < MIN_STRETCH:
+        return lock
+    better = _measure(pictures, box, 3.0, stretched=True)
+    if better is not None and len(better.agreed) >= needed and better.score >= lock.score - 0.05:
+        return better
+    return None if abs(colon[1] - old[1]) > 4.0 * lock.box[2] else lock
 
 
 # ---------------------------------------------------------------------- public API
@@ -378,7 +451,9 @@ def localize_frames(
 
     # Fast path: does the frame as a whole already line up with the HUD?
     height = next(iter(pictures.values())).shape[0]
-    whole = np.array([0.0, (height - SCREEN[1]) / 2, 1.0])
+    whole = np.array([0.0, (height - SCREEN[1]) / 2, 1.0, 1.0])
+    needed = max(MIN_FRAMES, min(math.ceil(min_agree_share * usable), min_agree_frames))
+    peaks: dict[int, list[np.ndarray]] = {}
     locks = []
     if abs(whole[1]) <= OVERHANG:
         lock = _measure(pictures, whole, OVERHANG)
@@ -387,10 +462,24 @@ def localize_frames(
         meta["searched"] = True
         explained = set(locks[0].agreed) if locks else set()
         rest = {k: v for k, v in pictures.items() if k not in explained}
-        for lock in _search(rest, min_scale):
-            if all(_distance(lock.box, other.box) > 3 * VOTE_RADIUS for other in locks):
+        for lock in _search(rest, min_scale, peaks):
+            if all(_distance(lock.box, other.box) > SAME_BOX for other in locks):
                 locks.append(lock)
         locks.sort(key=lambda k: (len(k.agreed), k.score), reverse=True)
+
+    def check(found: list[_Lock]) -> list[_Lock]:
+        checked = [_check_stretch(pictures, k, needed) for k in found]
+        return sorted((k for k in checked if k), key=lambda k: (len(k.agreed), k.score), reverse=True)
+
+    locks = check(locks)
+    if not locks or len(locks[0].agreed) < needed or locks[0].box[3] != 1.0:
+        # No 16:9 box will do: some broadcasts stretch the picture by a percent or two. If the
+        # best box is a stretched one already, a second setup on screen would be as well.
+        meta["searched_stretched"] = True
+        found = check(_search(pictures, min_scale, peaks, stretched=True))
+        if found and len(found[0].agreed) >= needed:
+            locks = found + [k for k in locks if all(_distance(k.box, f.box) > SAME_STRETCHED for f in found)]
+            locks.sort(key=lambda k: (len(k.agreed), k.score), reverse=True)
 
     to_source = size[1] / SCREEN[0]
 
@@ -406,7 +495,6 @@ def localize_frames(
         return unknown("no 16:9 box had two % signs and a timer colon in the right places")
     best = locks[0]
     agreed = len(best.agreed)
-    needed = max(MIN_FRAMES, min(math.ceil(min_agree_share * usable), min_agree_frames))
     if agreed < needed:
         return unknown(f"best box agreed in {agreed} of {usable} usable frames; need {needed}", agreed)
     if len(locks) > 1 and len(locks[1].agreed) >= max(MIN_FRAMES, RIVAL_SHARE * agreed):
@@ -420,6 +508,7 @@ def localize_frames(
     is_full = float(_distance(best.box, whole)) <= FULL_RADIUS
     meta["box"] = [round(v, 2) for v in (x, y, w, h)]
     meta["anchors_seen"] = dict(zip(("percent_left", "percent_right", "colon"), best.seen))
+    meta["stretch"] = round(float(best.box[3]), 4)
     meta["mean_score"] = round(best.score, 3)
     return LocalizationResult(
         mode="full" if is_full else "crop",

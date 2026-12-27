@@ -168,6 +168,81 @@ def test_almost_full_frame_is_a_crop_not_full():
     assert worst_edge(result, box) <= 3.0
 
 
+# --------------------------------------------------------------- stretched pictures
+
+
+def stretched(k: int, stretch: float, scale: float = 1.0, x: float = 0.0, y: float = 0.0) -> np.ndarray:
+    """Match picture `k` in a 1280x720 stream, `stretch` times wider than 16:9."""
+    a = scale * stretch
+    move = np.float32([[a, 0, x + a / 2 - 0.5], [0, scale, y + scale / 2 - 0.5]])
+    flags = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    return cv2.warpAffine(match()[k], move, (1280, 720), flags=flags, borderValue=(70, 30, 45))
+
+
+@functools.lru_cache(maxsize=None)
+def drawn_box() -> tuple[float, ...]:
+    """The box of the unstretched drawing: its marks are not exactly where real ones are."""
+    return tuple(localize_frames(match()).meta["box"])
+
+
+@pytest.mark.parametrize(
+    ("stretch", "scale", "x", "y"),
+    [
+        (1.01, 1.0, 0, 0),  # a real broadcast: 1292.8 x 720, its right edge cut off
+        (0.985, 1.0, 0, 0),  # here the 16:9 search mistakes one colon dot for the other
+        (1.008, 1.0, 0, 0),
+        (1.02, 1.0, -12.8, 0),  # both sides cut off
+        (1.012, 0.7, 30, 50),  # shrunk inside an overlay as well
+        (0.985, 0.8, 100, 20),
+    ],
+)
+def test_slightly_stretched_picture(stretch, scale, x, y):
+    result = localize_frames(stretched(k, stretch, scale, x, y) for k in range(10))
+    assert result.mode == "crop", result.why
+    assert result.meta["stretch"] == pytest.approx(stretch, abs=0.0015)
+    assert result.scale == pytest.approx(scale, abs=0.002)
+    bx, by, bw, bh = drawn_box()
+    a = scale * stretch
+    want = (x + a * bx, y + scale * by, a * bw, scale * bh)
+    assert worst_edge(result, want) < 1.0
+    assert np.abs(np.subtract(result.crop_box, want)).max() <= 1.5  # the same, rounded
+
+
+@pytest.mark.parametrize("stretch", [0.955, 0.965, 1.04, 1.06])
+def test_more_stretch_than_allowed_is_unknown(stretch):
+    assert_unknown(localize_frames(stretched(k, stretch) for k in range(8)))
+
+
+def test_unstretched_pictures_keep_a_16_by_9_box():
+    for frames in (match(), [overlay(f, (1280, 720), (24, 40, 832, 468), k) for k, f in enumerate(match())]):
+        result = localize_frames(frames)
+        assert result.meta["stretch"] == 1.0 and "searched_stretched" not in result.meta
+
+
+@pytest.mark.parametrize("stretch", [0.985, 1.01, 1.02])
+def test_stretched_four_player_menu_and_split_screen_are_unknown(stretch):
+    def widen(frame: np.ndarray) -> np.ndarray:
+        return cv2.warpAffine(frame, np.float32([[stretch, 0, 0], [0, 1, 0]]), (1280, 720))
+
+    def split(k: int) -> np.ndarray:
+        frame = np.full((720, 1280, 3), 50, np.uint8)
+        for n in range(2):
+            half = cv2.resize(match()[(k + 5 * n) % 10], (round(620 * stretch), 349), interpolation=cv2.INTER_AREA)
+            frame[180:529, 640 * n : 640 * n + 635] = half[:, :635] if half.shape[1] >= 635 else np.pad(
+                half, ((0, 0), (0, 635 - half.shape[1]), (0, 0))
+            )
+        return frame
+
+    for spacing in (244, 250, 256):
+        four = [450.5 + (n - 1.5) * spacing + 246.6 for n in range(4)]
+        assert_unknown(localize_frames(widen(game_picture(k, four)) for k in range(4)))
+    menu = np.full((720, 1280, 3), 60, np.uint8)
+    assert_unknown(localize_frames(widen(overlay(menu, (1280, 720), (24, 40, 832, 468), k)) for k in range(4)))
+    result = localize_frames(split(k) for k in range(6))
+    assert_unknown(result)
+    assert len(result.meta["candidates"]) == 2
+
+
 # -------------------------------------------------------------------------- unknown
 
 

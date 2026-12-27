@@ -28,7 +28,7 @@ from smash_vl.schema import Observation, StockLossEvent
 
 cv2.setNumThreads(1)
 
-MODEL_VERSION = "stock-loss-multisignal-v2"
+MODEL_VERSION = "stock-loss-multisignal-v3"
 SPLASH_VERSION = "stock-splash-v2"
 GAME_END_VERSION = "game-end-banner-v3"
 Side = Literal["left", "right"]
@@ -265,6 +265,7 @@ class _Candidate:
     source: Observation
     seen_since: float | None
     prior_damage: float | None
+    level: float | None = None  # highest number read just before; `prior_damage` may be a misread one
     blank_t: float | None = None
     icon_t: float | None = None
     icon_before: int | None = None
@@ -306,7 +307,9 @@ class _Side:
     returned: int = 0
     returned_id: int | None = None
     returned_t: float | None = None
+    recent: list[tuple[float, float]] = field(default_factory=list)  # (t, number) of the last second
     # Stock icons: `uncounted` losses were already reported before the icons showed them.
+    # It is negative while the icons show a loss that the damage number disproved.
     stocks: int | None = None
     stocks_t: float | None = None
     uncounted: int = 0
@@ -338,6 +341,12 @@ class StockLossDetector:
     later second signal can still make it `ok`. Central signals carry no side: they only
     support a side that already has its own evidence, and support nothing if both sides do.
 
+    The last icon can be too faint to read, and a menu or hit shake can hide the number, so a
+    blank backed by only one doubtful signal (see `_awaits_return`) waits up to `return_s`. If
+    the number comes back at its old value or higher, the fighter never respawned and the
+    candidate is dropped. Waiting delays `decided_t`; `t` stays the start of the blank, or of
+    the real blank if an icon seen meanwhile shows that the first one was only a hit flash.
+
     A game may end off screen: the last stock goes and the broadcast cuts to the players. If
     a side on its last stock went blank alone, and `cut_after_s` later at most the whole HUD
     went too and stayed away for `cut_hold_s`, the cut is evidence (`hud_cut_after_last_stock`).
@@ -363,6 +372,10 @@ class StockLossDetector:
         cut_alone_s: float = 0.3,
         cut_after_s: float = 1.2,
         cut_hold_s: float = 2.5,
+        return_s: float = 1.5,
+        return_unseen_s: float = 1.0,
+        return_damage: float = 10.0,
+        return_slack: float = 2.0,
         model_version: str = MODEL_VERSION,
     ):
         self.window_s = window_s
@@ -378,6 +391,10 @@ class StockLossDetector:
         self.cut_alone_s = cut_alone_s
         self.cut_after_s = cut_after_s
         self.cut_hold_s = cut_hold_s
+        self.return_s = return_s
+        self.return_unseen_s = return_unseen_s
+        self.return_damage = return_damage
+        self.return_slack = return_slack
         self.model_version = model_version
         self.clock: float | None = None
         self.rejected: list[dict[str, Any]] = []
@@ -432,10 +449,13 @@ class StockLossDetector:
                 s.blank_run_t = s.last_run_t = t
                 s.blank_run_since = s.damage_t if s.damage_t is not None else obs.seen_since
                 s.alone_s = 0.0
+                if s.candidate and s.candidate.blank_t is None and s.candidate.damage_went_on >= 3:
+                    # The number outlived the icon, so this blank is not part of that loss.
+                    self._disprove(side, "damage went on without a break")
                 if s.candidate and s.candidate.blank_t is None:
                     s.candidate.blank_t = t
                 elif s.candidate is None and s.armed and self._may_open(side, t):
-                    s.candidate = _Candidate(obs, s.blank_run_since, s.damage, blank_t=t)
+                    s.candidate = _Candidate(obs, s.blank_run_since, s.damage, self._level(side, t), blank_t=t)
                 s.armed = False
             elif self._sides[self._other(side)].blank_run_t is None:
                 s.alone_s += t - (s.last_blank_t if s.last_blank_t is not None else t)
@@ -452,6 +472,7 @@ class StockLossDetector:
             known_high = s.damage is not None and s.damage > self.respawn_damage
             least = self.respawn_blank_s if known_high else self.respawn_blank_low_s
             if low and obs.status == "ok" and t - s.blank_run_t >= least:
+                s.recent = []
                 if c:
                     c.respawn_t = t
             else:
@@ -461,7 +482,10 @@ class StockLossDetector:
                     s.returned_id, s.returned_t = obs.picture_id, t
                 if s.returned < 2:
                     return
-                if c and c.icon_t is not None:
+                if c and c.level is not None and self.return_damage <= c.level <= value + self.return_slack:
+                    self._disprove(side, "damage came back")
+                    c = None
+                elif c and c.icon_t is not None:
                     c.blank_t = None
                 elif c:
                     self._reject(side, "damage came back")
@@ -469,10 +493,13 @@ class StockLossDetector:
             s.returned, s.returned_id = 0, None
         elif c and c.blank_t is None and c.prior_damage is not None:
             if low and c.prior_damage > self.respawn_damage and obs.status == "ok":
-                c.respawn_t = t
+                # A respawn takes a while. A number that drops at once has lost a digit.
+                if s.damage_t is None or t - s.damage_t >= self.respawn_blank_s:
+                    c.respawn_t = t
             elif not low and value >= c.prior_damage and t >= c.onset + 0.5 and c.respawn_t is None:
                 c.damage_went_on += 1
         s.damage, s.damage_t, s.armed = value, t, True
+        s.recent = [x for x in s.recent if x[0] >= t - 1.0] + [(t, value)]
 
     def _on_stocks(self, side: Side, obs: Observation) -> None:
         if obs.value is None or obs.status != "ok":
@@ -484,8 +511,10 @@ class StockLossDetector:
         if before is None:
             return
         if now == before:
-            if s.uncounted and s.last_event and t > s.last_event.t + self.window_s:
+            if s.uncounted > 0 and s.last_event and t > s.last_event.t + self.window_s:
                 s.uncounted = 0  # The icons never confirmed that event; do not hide the next one.
+            if s.uncounted < 0:
+                return  # these icons already show one loss too many, so they contradict nothing
             if c and c.icon_t is None and t >= c.onset + 1.0:
                 c.unchanged_icons += 1
             if c and c.icon_t is None and t > c.onset + self.together_s:
@@ -509,7 +538,7 @@ class StockLossDetector:
         seen = obs.meta.get("before_since_t")
         seen = obs.seen_since if seen is None else float(seen)
         if c is None:
-            c = s.candidate = _Candidate(obs, seen, s.damage)
+            c = s.candidate = _Candidate(obs, seen, s.damage, self._level(side, onset))
             # The damage may have been blank already without a number ever being read before it.
             run, event = s.blank_run_t, s.last_event
             if run is not None and run >= onset - self.window_s and (
@@ -673,6 +702,33 @@ class StockLossDetector:
             out["hud_cut_after_last_stock"] = 0.7
         return out
 
+    def _level(self, side: Side, onset: float) -> float | None:
+        """The highest damage read in the second before `onset`: 62 may be misread as 2."""
+        s = self._sides[side]
+        return max([v for t, v in s.recent if onset - 1.0 <= t], default=s.damage)
+
+    def _awaits_return(self, side: Side, evidence: dict[str, float]) -> bool:
+        """The number may still come back and show that nothing was lost.
+
+        Doubtful are the last icon going (it is often faint), any icon that went while the
+        number was still there, and the central splash, which names no side.
+        """
+        s = self._sides[side]
+        c = s.candidate
+        if c.blank_t is None or c.level is None or c.level < self.return_damage:
+            return False
+        if len(evidence) < 2 or not set(evidence) <= {"damage_blank", "icon_drop", "stock_splash"}:
+            return False
+        if "icon_drop" in evidence:
+            if c.icon_after != 0 and c.icon_t >= c.blank_t - self.together_s - 1e-6:
+                return False
+        # With no icon to be read at all, a splash is worth more than next to an unchanged count.
+        contested = "icon_drop" in evidence or c.icon_stayed
+        if self.clock < c.blank_t + (self.return_s if contested else self.return_unseen_s) - 1e-6:
+            return True
+        # One picture with a number is not yet an answer; give the next ones a chance.
+        return s.returned > 0 and self.clock < s.returned_t + 0.5
+
     # ---- decisions
 
     def _confirm(self) -> list[StockLossEvent]:
@@ -682,7 +738,7 @@ class StockLossDetector:
             if s.candidate is None:
                 continue
             evidence = self._evidence(side)
-            if len(evidence) < 2:
+            if len(evidence) < 2 or self._awaits_return(side, evidence):
                 continue
             if not {"icon_drop", "respawn_zero"} & set(evidence):
                 # Only the blank names a side. Wait to see that the other side did not vanish
@@ -696,7 +752,7 @@ class StockLossDetector:
         events = []
         for side in SIDES:
             c = self._sides[side].candidate
-            if c and self.clock > c.onset + self.window_s:
+            if c and self.clock > c.onset + self.window_s and not self._awaits_return(side, self._evidence(side)):
                 event = self._close(side)
                 if event:
                     events.append(event)
@@ -709,6 +765,9 @@ class StockLossDetector:
             return None
         evidence = self._evidence(side, truncated)
         if len(evidence) >= 2:
+            # The stream ended before the number could come back: nothing speaks against it.
+            if self._awaits_return(side, evidence) and not s.returned:
+                return self._emit(side, evidence, "ok", truncated)
             # Held back only by the `together_s` check, so the stream ended inside it.
             return self._emit(side, evidence, "weak", truncated)
         reason = None
@@ -724,7 +783,7 @@ class StockLossDetector:
         elif c.unchanged_icons >= 2:
             reason = "icons show no loss"
         if reason:
-            self._reject(side, reason)
+            (self._disprove if c.damage_went_on >= 3 else self._reject)(side, reason)
             return None
         return self._emit(side, evidence, "weak", truncated)
 
@@ -732,6 +791,13 @@ class StockLossDetector:
         s = self._sides[side]
         self.rejected.append({"t": s.candidate.onset, "screen_side": side, "why": why, "decided_t": self.clock})
         s.candidate = None
+
+    def _disprove(self, side: Side, why: str) -> None:
+        """Drop a candidate whose number stayed, and stop believing the icons that went."""
+        s = self._sides[side]
+        if s.candidate.icon_t is not None:
+            s.uncounted -= s.candidate.icon_before - s.candidate.icon_after
+        self._reject(side, why)
 
     def _emit(self, side: Side, evidence: dict[str, float], strength: str, truncated: bool = False) -> StockLossEvent:
         s = self._sides[side]

@@ -13,8 +13,9 @@ are readable on both sides. It ends at the first of
 
 Unlike the readers this is an offline step: it may look ahead, because it only indexes
 rows that are already final. Nothing is dropped silently. Stretches shorter than
-`min_game_s` go to `meta["discarded"]` with their stock losses counted, and stock losses
-outside every stretch go to `meta["unassigned_kos"]`.
+`min_game_s` and instant replays go to `meta["discarded"]` with their stock losses counted
+(`reason` is `too_short` or `instant_replay`; replays are also in `meta["replays"]`), and
+stock losses outside every stretch go to `meta["unassigned_kos"]`.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from typing import Any, Iterable, Literal, NamedTuple
 
 from smash_vl.schema import Observation, StockLossEvent
 
-SEGMENT_VERSION = "game-segment-v1"
+SEGMENT_VERSION = "game-segment-v2"
 EndReason = Literal["game_end", "clock_reset", "gap", "eof"]
 SIDES = ("left", "right")
 
@@ -37,6 +38,14 @@ MEMORY_S = 10.0  # older readings say nothing about what is happening now
 AFTER_BANNER_S = 4.0  # the HUD may stay up this long after `GAME!`
 SETTLE_S = 3.0  # clock and stock counts of a new match appear within this time
 KO_SLACK_S = 1.0  # the last stock loss may be this much later than the end of its game
+
+# An instant replay shows the end of the last game again, soon after it and mostly in slow
+# motion, with the full HUD. Its clock gives it away; see `_is_replay`.
+REPLAY_WITHIN_S = 45.0  # it starts this soon after the game (or after another replay of it)
+REPLAY_MAX_S = 45.0  # and is no longer than this
+REPLAY_MID_CLOCK_S = 10  # its clock starts this far below that of a fresh match
+REPLAY_PAST_END_S = 5  # and gets this far past the end of the game at most (it may be cut early)
+REPLAY_MAX_KOS = 2  # the last KO, and a false one as its HUD is taken down
 
 
 @dataclass(slots=True)
@@ -357,28 +366,58 @@ class GameSegmenter:
                 home.end = max(home.end, event.t)
         return unassigned
 
+    def _is_replay(self, s: _Stretch, clock: list[_Reading], games: list[GameSegment], since: float) -> bool:
+        """The clock starts in mid-match, above where the last game stopped, and stays there.
+
+        `since` is the end of the last game or replay. Without an earlier game this is never
+        true: a broadcast that joins its first game late looks the same. A game that goes on
+        after a cutaway starts at or below the old clock, and a new one starts at the top.
+        """
+        ends = games[-1].timer_end_s if games else None
+        if not clock or ends is None:
+            return False
+        # A set keeps its time limit, so earlier games show what a fresh match starts from.
+        # Fixed limits would not do: many 7:00 games end, and are replayed, close to 5:00.
+        full = max(g.timer_start_s for g in games if g.timer_start_s is not None)
+        return (
+            s.start - since < REPLAY_WITHIN_S
+            and s.end - s.start < REPLAY_MAX_S
+            and len(s.kos) <= REPLAY_MAX_KOS
+            and ends < clock[0].value < full - REPLAY_MID_CLOCK_S
+            and clock[-1].value >= ends - REPLAY_PAST_END_S
+        )
+
     def finish(self) -> GameSegments:
         stretches, ignored = self._stretches()
         unassigned = self._assign(stretches)
         games = GameSegments()
         discarded: list[dict[str, Any]] = []
         since_last_game: list[dict[str, Any]] = []
+        replays: list[dict[str, Any]] = []
         previous_end: float | None = None
+        shown_until = float("-inf")  # end of the last game or of the last replay of it
         for s in stretches:
             duration = round(s.end - s.start, 3)
-            if duration < self.min_game_s:
+            clock = self._timer.between(s.start, s.end)
+            replay = self._is_replay(s, clock, games, shown_until)
+            if replay or duration < self.min_game_s:
                 entry = {
                     "start_t": round(s.start, 3),
                     "end_t": round(s.end, 3),
                     "duration_s": duration,
                     "end_reason": s.reason,
                     "ko_count": len(s.kos),
-                    "why": f"shorter than min_game_s={self.min_game_s:g}",
+                    "timer_start_s": clock[0].value if clock else None,
+                    "timer_end_s": clock[-1].value if clock else None,
+                    "reason": "instant_replay" if replay else "too_short",
+                    "why": f"instant replay of game {len(games)}" if replay else f"shorter than min_game_s={self.min_game_s:g}",
                 }
+                if replay:
+                    shown_until = s.end
+                    replays.append(entry)
                 discarded.append(entry)
                 since_last_game.append(entry)
                 continue
-            clock = self._timer.between(s.start, s.end)
             meta: dict[str, Any] = {
                 "end_signal": s.signal,
                 "weak_kos": sum(e.meta.get("strength") == "weak" for e in s.kos),
@@ -390,7 +429,7 @@ class GameSegmenter:
             ):
                 # A long cutaway inside one game looks like this; the user can join the two.
                 meta["clock_continues_previous"] = True
-            previous_end = s.end
+            previous_end = shown_until = s.end
             since_last_game = []
             games.append(
                 GameSegment(
@@ -417,6 +456,7 @@ class GameSegmenter:
             games[-1].meta["discarded"] = games[-1].meta["discarded"] + since_last_game
         games.meta = {
             "discarded": discarded,
+            "replays": replays,
             "unassigned_kos": [e.to_dict() for e in unassigned],
             "ignored_banners": [round(t, 3) for t in ignored],
             "gap_s": self.gap_s,
@@ -436,7 +476,8 @@ def segment_games(
 ) -> GameSegments:
     """Split time-ordered rows of one video into games.
 
-    Returns a list of `GameSegment`. Its `meta["discarded"]` lists every shorter stretch;
+    Returns a list of `GameSegment`. Its `meta["discarded"]` lists every shorter stretch and
+    every instant replay (the replays alone are in `meta["replays"]`);
     the same entries are in the `meta["discarded"]` of the game that follows them (or of
     the last game), so they survive in `games.jsonl`.
     """

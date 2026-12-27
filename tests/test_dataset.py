@@ -162,6 +162,67 @@ def test_cutaway_inside_one_game_is_split_but_marked():
     assert "clock_continues_previous" not in games[1].meta
 
 
+def slow(start, end, clock, speed=0.25, stocks=((0, 1, 1),)):
+    """An instant replay: the full HUD, with the clock running at `speed`."""
+    rows = play(start, end, clock=clock, stocks=stocks)
+    for r in rows:
+        if r.field == "timer":
+            r.value = int(clock - speed * (r.t - start))
+    return rows
+
+
+FIRST = [play(0, 130, clock=420), banner(130.2, 131), menu(130, 140)]  # ends at 290
+
+
+def test_slow_motion_replay_is_not_a_game():
+    rows = merge(*FIRST, slow(140, 165, 297), menu(165, 200), play(200, 300, clock=420), menu(300, 310))
+    games = segment_games(rows, [ko(129, "left", 1), ko(162, "left", 1), ko(250, "right")])
+    assert [(g.game_index, g.start_t, g.timer_start_s, g.ko_count) for g in games] == [(1, 0, 420, 1), (2, 200, 420, 1)]
+    (replay,) = games.meta["replays"]
+    assert (replay["reason"], replay["start_t"], replay["ko_count"]) == ("instant_replay", 140, 1)
+    assert (replay["timer_start_s"], replay["timer_end_s"]) == (297, 290) and "game 1" in replay["why"]
+    assert games.meta["discarded"] == [replay] == games[1].meta["discarded"]  # it survives in games.jsonl
+
+
+def test_replays_in_a_row_and_a_replay_cut_straight_into_the_next_game():
+    """297 is within 10 s of a 5:00 clock, but this set plays 7:00."""
+    rows = merge(
+        *FIRST, slow(140, 160, 297), menu(160, 170), slow(170, 178, 296), menu(178, 188), slow(188, 210, 299),
+        play(210, 300, clock=420),
+    )  # fmt: skip
+    games = segment_games(rows)
+    assert [(g.start_t, g.timer_start_s) for g in games] == [(0, 420), (210, 420)]
+    assert [r["start_t"] for r in games.meta["replays"]] == [140, 170, 188]
+
+
+def test_normal_best_of_three_has_no_replays():
+    parts = []
+    for n, length in enumerate((130, 100, 150)):
+        start = 170 * n + (n > 1) * 10
+        parts += [play(start, start + length, clock=420), banner(start + length + 0.2, start + length + 1)]
+    games = segment_games(merge(*parts))
+    assert len(games) == 3 and games.meta["replays"] == [] and {g.timer_start_s for g in games} == {420}
+
+
+def test_broadcast_joined_late_is_still_game_one():
+    for length in (40, 100):  # also when it is as short as a replay
+        rows = merge(play(0, length, clock=345), menu(length, 170), play(170, 230, clock=420))
+        games = segment_games(rows)
+        assert [g.timer_start_s for g in games] == [345, 420] and games.meta["replays"] == []
+
+
+def test_what_only_resembles_a_replay_stays_a_game():
+    # The game goes on after a cutaway.
+    assert len(segment_games(merge(play(0, 100, clock=420), menu(100, 110), play(110, 140, clock=310)))) == 2
+    late = merge(*FIRST, menu(140, 180), play(180, 220, clock=345))  # game 2, joined late after a normal break
+    assert len(segment_games(late)) == 2
+    full_length = merge(*FIRST, play(140, 230, clock=345))
+    assert len(segment_games(full_length)) == 2
+    # The clock runs past the point where the last game stopped.
+    past = merge(*FIRST, play(140, 180, clock=300))
+    assert len(segment_games(past)) == 2
+
+
 def test_a_stopped_clock_is_not_gameplay():
     assert segment_games([obs("timer", i * 0.1, 420) for i in range(400)]) == []
 
