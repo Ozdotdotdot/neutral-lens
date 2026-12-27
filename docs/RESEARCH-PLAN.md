@@ -35,10 +35,10 @@ We develop both video sources in tandem on a shared canonical `1280×720` game c
 
 ## Milestones
 
-| Milestone | Deliverable | Verification Gate |
+| Milestone | Deliverable | Status & Verification |
 |---|---|---|
-| **M0 (Done)** | Standalone repo scaffold + ported causal timer reader supporting `full`, `--crop`, and `--corners` | Synthetic test suite passes; zero telemetry imports in `readers/` |
-| **M1** | Auto HUD localization (clean 16:9 + tournament overlays) + Damage % reader (P1/P2, shaking & color-changing digits) | Held-out Switch clip (untouched, fixed exposure) + hand-labeled tournament VOD; report coverage, exact agreement, and worst errors by source |
-| **M2** | Stock count reader + 1-to-1 Stock-Loss event list (first player-useful deliverable) | 1-to-1 KO matching within 0.5 s vs. Switch truth & hand-labeled tournament set; beat repeat-last baseline |
-| **M3** | Fighter tracking through crossings/zoom/respawns + ledge-departure events + 2 s outcome window | Per-option error breakdown on unseen sets; player reviewable clips |
-| **M4** | Grounded VLM / LLM coaching layer over verified structured event rows | Every claim backed by verified clip timestamps + structured observations |
+| **M0** | Standalone repo scaffold + ported causal timer reader supporting `full`, `--crop`, and `--corners` | **Done.** Verified across 251 synthetic tests; zero telemetry imports in `readers/`. |
+| **M1** | Verified 1280×720 1v1 layout (`clean-1v1`), auto HUD localization (full + shrunk overlays), and causal Damage % reader | **Done (v1 verified).** `0.4 px` overlay error across 23 clips (`docs/LOCALIZATION.md`); **100.0% exact damage** (`97.3–98.4%` coverage, `0/35` blank false reads, beating repeat-last baseline) on 2 unseen held-out broadcasts (`docs/BENCHMARK-TOURNAMENT-V1.md`). |
+| **M2** | Self-templated stock counter, multi-signal Stock-Loss event list (`±0.5 s`), and resumable BO3/BO5 Tournament Dataset Builder | **Done (v1 verified).** **9/10 KOs** (`1.00` precision, `0` wrong-side, `0.019–0.026 s` median error) on unseen broadcasts; **9/9 KOs** pass `±0.5 s` vs. Switch `.mgc` truth (`docs/BENCHMARK-WEBCAM-V1.md`); streaming dataset builder runs in ~144 MB RAM. Remaining edge case: final-stock early broadcast cutaways (2-frame `GAME!`). |
+| **M3** | Fighter tracking through crossings/zoom/respawns + ledge-departure events + 2 s outcome window + unseen Switch `card-000249` eval | **Next.** Needs stage/fighter localization and labeled ledge-option test sets. |
+| **M4** | Grounded VLM / LLM coaching layer over verified structured event rows | **Planned.** Only summarize verified structured rows once M3 event rows are reliable. |
