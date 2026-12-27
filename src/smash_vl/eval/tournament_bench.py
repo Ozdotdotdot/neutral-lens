@@ -39,7 +39,17 @@ cv2.setNumThreads(1)
 
 FPS = 15.0  # enough for +-0.1 s labels, at a quarter of the work of 60 fps
 TIMER_MODEL, DAMAGE_MODEL, FROZEN = "timer_clean_v1.npz", "damage_clean_v1.npz", "frozen.json"
-READER_CODE = ("geometry.py", "schema.py", "readers", "layouts")
+READER_CODE = (
+    "geometry.py",
+    "schema.py",
+    "readers/__init__.py",
+    "readers/timer.py",
+    "readers/damage.py",
+    "readers/stocks.py",
+    "readers/stock_loss.py",
+    "readers/localize.py",
+    "layouts",
+)
 Clip = dict[str, Any]
 
 

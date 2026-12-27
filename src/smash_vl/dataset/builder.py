@@ -123,7 +123,7 @@ class DatasetConfig:
 
     timer_model: str | pathlib.Path | None = None
     damage_model: str | pathlib.Path | None = None
-    target_fps: float | None = 10.0  # None reads every frame
+    target_fps: float | None = 15.0  # None reads every frame
     use_stocks: bool = True
     use_signals: bool = True  # central stock splash and GAME! banner
     gap_s: float = 6.0
@@ -179,7 +179,7 @@ class FrameStats:
 
 
 def iter_sampled_frames(
-    path: str | pathlib.Path, target_fps: float | None = 10.0, stats: FrameStats | None = None
+    path: str | pathlib.Path, target_fps: float | None = 15.0, stats: FrameStats | None = None
 ) -> Iterator[tuple[int, float, np.ndarray]]:
     """`iter_frames`, thinned to at most about `target_fps` by timestamp.
 

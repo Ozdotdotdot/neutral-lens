@@ -420,7 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("out_dir", help="Output dataset directory (keep inside gitignored data/).")
     p_ds.add_argument("--timer-model", default=None, help="Optional calibrated TimerReader .npz path.")
     p_ds.add_argument("--damage-model", default=None, help="Optional calibrated DamageReader .npz path.")
-    p_ds.add_argument("--target-fps", type=float, default=10.0, help="Target sampling FPS (<=0 reads every frame).")
+    p_ds.add_argument("--target-fps", type=float, default=15.0, help="Target sampling FPS (<=0 reads every frame).")
     p_ds.add_argument("--no-stocks", action="store_true", help="Disable self-templated stock counter.")
     p_ds.add_argument("--no-signals", action="store_true", help="Disable splash and GAME! detectors.")
     p_ds.add_argument("--gap-s", type=float, default=6.0, help="Non-gameplay HUD gap that ends a game segment.")
