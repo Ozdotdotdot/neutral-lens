@@ -28,9 +28,9 @@ from smash_vl.schema import Observation, StockLossEvent
 
 cv2.setNumThreads(1)
 
-MODEL_VERSION = "stock-loss-multisignal-v1"
+MODEL_VERSION = "stock-loss-multisignal-v2"
 SPLASH_VERSION = "stock-splash-v2"
-GAME_END_VERSION = "game-end-banner-v2"
+GAME_END_VERSION = "game-end-banner-v3"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 
@@ -68,8 +68,12 @@ class _GlobalSignal:
 
     Emits one row per frame: `True` once the picture-level score has held for `need`
     distinct pictures, `False` when absent, and an explicit `None` while undecided.
+    `strong_need` pictures are enough if each of them reaches `strong_score`.
     `meta["onset_t"]` is the first picture of the current appearance.
     """
+
+    strong_score = float("inf")
+    strong_need = 2
 
     field_name = ""
     default_layout: dict = {}
@@ -95,6 +99,7 @@ class _GlobalSignal:
         self.dup_tol = dup_tol
         self.picture_id = -1
         self._pictures = 0
+        self._strong = 0
         self._onset: float | None = None
         self._matrix: np.ndarray | None = None
         self._shape: tuple[int, ...] | None = None
@@ -129,11 +134,13 @@ class _GlobalSignal:
             self.picture_id += 1
             self._prev_thumb, self._prev_roi = thumb, grey
             self._pictures = self._pictures + 1 if shown else 0
+            self._strong = self._strong + 1 if score >= self.strong_score else 0
         if not shown:
-            self._pictures, self._onset = 0, None
+            self._pictures, self._strong, self._onset = 0, 0, None
         elif self._onset is None:
             self._onset = t_round
-        value = None if shown and self._pictures < self.need else shown
+        enough = self._pictures >= self.need or self._strong >= self.strong_need
+        value = None if shown and not enough else shown
         row = Observation(
             frame=frame,
             t=t_round,
@@ -190,8 +197,12 @@ class GameEndDetector(_GlobalSignal):
     alone never makes a stock loss in `StockLossDetector`. Bright edges say nothing here:
     platforms and KO beams have those too. Black next to vivid yellow-green in nearly every
     part of the line, with hardly any other colour but white, is what stages do not show.
+
+    Broadcasts often cut to the players 0.15 s after the banner has settled. That leaves two
+    pictures at 10 to 15 per second, so two clear ones count whatever `need` says.
     """
 
+    strong_score = 0.75  # settled banners score 0.8 to 1; nothing else in DEV reached 0.5
     field_name = "game_end"
     default_layout = GAME_END_LAYOUT
     version = GAME_END_VERSION
@@ -263,6 +274,7 @@ class _Candidate:
     respawn_t: float | None = None
     unchanged_icons: int = 0
     damage_went_on: int = 0
+    icon_stayed: bool = False  # the old stock count was still read after the blank began
     numbers_inside: list[tuple[float, float]] = field(default_factory=list)  # (number, next blank)
 
     def skip_hit_flash(self) -> None:
@@ -326,6 +338,12 @@ class StockLossDetector:
     later second signal can still make it `ok`. Central signals carry no side: they only
     support a side that already has its own evidence, and support nothing if both sides do.
 
+    A game may end off screen: the last stock goes and the broadcast cuts to the players. If
+    a side on its last stock went blank alone, and `cut_after_s` later at most the whole HUD
+    went too and stayed away for `cut_hold_s`, the cut is evidence (`hud_cut_after_last_stock`).
+    A cut in mid-game is not: there both readouts vanish at once, or stocks are left, or the
+    HUD is soon back.
+
     `rejected` keeps the dropped candidates with the reason, for error analysis.
     """
 
@@ -342,6 +360,9 @@ class StockLossDetector:
         respawn_blank_low_s: float = 1.0,
         stock_memory_s: float = 10.0,
         rearm_after_game_s: float = 4.0,
+        cut_alone_s: float = 0.3,
+        cut_after_s: float = 1.2,
+        cut_hold_s: float = 2.5,
         model_version: str = MODEL_VERSION,
     ):
         self.window_s = window_s
@@ -354,12 +375,16 @@ class StockLossDetector:
         self.respawn_blank_low_s = respawn_blank_low_s
         self.stock_memory_s = stock_memory_s
         self.rearm_after_game_s = rearm_after_game_s
+        self.cut_alone_s = cut_alone_s
+        self.cut_after_s = cut_after_s
+        self.cut_hold_s = cut_hold_s
         self.model_version = model_version
         self.clock: float | None = None
         self.rejected: list[dict[str, Any]] = []
         self._sides: dict[Side, _Side] = {side: _Side() for side in SIDES}
         self._signals = {"stock_splash": _SignalTrack(), "game_end": _SignalTrack()}
         self._game_end: _Signal | None = None
+        self._hud_t: float | None = None  # last time any part of the HUD was read
 
     # ---- streaming interface
 
@@ -370,6 +395,8 @@ class StockLossDetector:
             )
         self.clock = obs.t
         events = self._close_windows()
+        if obs.status == "ok" and obs.value is not None and obs.field in ("timer", "damage_pct", "stocks"):
+            self._hud_t = obs.t
         if obs.field == "damage_pct" and obs.screen_side in SIDES:
             self._on_damage(obs.screen_side, obs)
         elif obs.field == "stocks" and obs.screen_side in SIDES:
@@ -461,6 +488,8 @@ class StockLossDetector:
                 s.uncounted = 0  # The icons never confirmed that event; do not hide the next one.
             if c and c.icon_t is None and t >= c.onset + 1.0:
                 c.unchanged_icons += 1
+            if c and c.icon_t is None and t > c.onset + self.together_s:
+                c.icon_stayed = True
             return
         if now > before:
             s.uncounted = 0
@@ -564,6 +593,27 @@ class StockLossDetector:
             and abs(other.last_run_t - c.blank_t) <= self.together_s
         )
 
+    def _outlived(self, side: Side) -> bool:
+        """The other side's number was read after this side's blank had begun."""
+        c, other = self._sides[side].candidate, self._sides[self._other(side)]
+        return other.damage_t is not None and other.damage_t > c.blank_t + self.together_s
+
+    def _cut_after_last_stock(self, side: Side, hold_s: float) -> bool:
+        """This side lost its number alone, on its last stock, and then the whole HUD went."""
+        s = self._sides[side]
+        c, theirs = s.candidate, self._sides[self._other(side)]
+        if c.blank_t is None or s.blank_run_t is None or s.returned or c.respawn_t is not None:
+            return False
+        # A count never rises within a game, so an old reading of 1 still holds.
+        if s.stocks is None or s.stocks - s.uncounted != 1 or c.icon_stayed:
+            return False
+        # KO effects may hide the winner's number until the cut. Then only counts can tell.
+        if not self._outlived(side) and (theirs.stocks is None or theirs.stocks - theirs.uncounted < 2):
+            return False
+        if self._hud_t is None or self.clock < self._hud_t + hold_s:
+            return False
+        return c.blank_t + self.cut_alone_s <= self._hud_t <= c.blank_t + self.cut_after_s
+
     def _find_signal(self, side: Side, name: str) -> _Signal | None:
         """The latest central signal that can only belong to this side's candidate."""
         c, other = self._sides[side].candidate, self._sides[self._other(side)]
@@ -592,7 +642,7 @@ class StockLossDetector:
                 return signal
         return None
 
-    def _evidence(self, side: Side) -> dict[str, float]:
+    def _evidence(self, side: Side, truncated: bool = False) -> dict[str, float]:
         c = self._sides[side].candidate
         out: dict[str, float] = {}
         shared = self._shared_blank(side)
@@ -601,8 +651,11 @@ class StockLossDetector:
         ending = self._find_signal(side, "game_end")
         theirs = self._stocks_before(self._other(side))
         last_stock = self._stocks_before(side) == 1 and theirs is not None and theirs > 1
+        # KO effects may cover the winner's number for a moment. If it is back while this one
+        # is still away, the HUD was not hidden after all.
+        alone = not shared or (self._sides[side].blank_run_t is not None and self._outlived(side))
         if c.blank_t is not None and (
-            not shared or c.icon_t is not None or respawned or (ending is not None and last_stock)
+            alone or c.icon_t is not None or respawned or (ending is not None and last_stock)
         ):
             out["damage_blank"] = 1.0
         if c.icon_t is not None:
@@ -616,6 +669,8 @@ class StockLossDetector:
             out["respawn_zero"] = 1.0
         if ending:
             out["game_end"] = ending.score
+        elif self._cut_after_last_stock(side, self.cut_alone_s if truncated else self.cut_hold_s):
+            out["hud_cut_after_last_stock"] = 0.7
         return out
 
     # ---- decisions
@@ -652,7 +707,7 @@ class StockLossDetector:
         c = s.candidate
         if c is None:
             return None
-        evidence = self._evidence(side)
+        evidence = self._evidence(side, truncated)
         if len(evidence) >= 2:
             # Held back only by the `together_s` check, so the stream ended inside it.
             return self._emit(side, evidence, "weak", truncated)

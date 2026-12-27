@@ -23,7 +23,7 @@ from smash_vl.schema import ObsStatus, Observation
 
 cv2.setNumThreads(1)
 
-MODEL_VERSION = "stocks-self-template-v2"
+MODEL_VERSION = "stocks-self-template-v3"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 
@@ -214,8 +214,13 @@ class StockTracker:
     can confirm themselves:
 
     - `k -> k-1` after `need` pictures over `hold_s` (`zero_hold_s` for the last stock);
+    - an *unsteady* icon needs longer to count as gone (`unsteady_hold_s`, and for the last
+      stock `unsteady_zero_hold_s`): it dropped out and came back twice in `unsteady_s`;
     - a larger fall (a cut in the video) after `resync_need` pictures over `reset_hold_s`;
     - a rise (a new match) after `resync_need` pictures over `reset_hold_s`.
+
+    The last icon is special: nothing left of it proves that the row is readable. So `doubt`
+    (a slot that might still hold the icon) ends a run of zeros, and the run starts again.
 
     `since` is when the current count was first seen and `before_since` when the previous
     count was last seen, so the loss happened in `(before_since, since]`.
@@ -229,6 +234,9 @@ class StockTracker:
         resync_need: int = 8,
         reset_hold_s: float = 1.0,
         max_gap_s: float = 1.0,
+        unsteady_s: float = 10.0,
+        unsteady_hold_s: float = 0.5,
+        unsteady_zero_hold_s: float = 1.2,
     ):
         self.need = need
         self.hold_s = hold_s
@@ -236,6 +244,9 @@ class StockTracker:
         self.resync_need = resync_need
         self.reset_hold_s = reset_hold_s
         self.max_gap_s = max_gap_s
+        self.unsteady_s = unsteady_s
+        self.unsteady_hold_s = unsteady_hold_s
+        self.unsteady_zero_hold_s = unsteady_zero_hold_s
         self.reset()
 
     def reset(self) -> None:
@@ -245,12 +256,25 @@ class StockTracker:
         self.before_since: float | None = None
         self.last_seen: float | None = None
         self._wait: dict | None = None
+        self._came_back: list[float] = []  # the last two times a missing icon was seen again
 
-    def push(self, t: float, count: int | None, picture_id: int | None = None) -> tuple[int | None, str]:
+    def _end_wait(self, t: float) -> None:
+        if self._wait and self.value is not None and self._wait["count"] < self.value:
+            self._came_back = [*self._came_back[-1:], t]
+        self._wait = None
+
+    def _unsteady(self, t: float) -> bool:
+        return len(self._came_back) == 2 and t - self._came_back[0] <= self.unsteady_s
+
+    def push(
+        self, t: float, count: int | None, picture_id: int | None = None, doubt: bool = False
+    ) -> tuple[int | None, str]:
         if count is None:
+            if doubt and self._wait and self._wait["count"] == 0:
+                self._end_wait(t)
             return None, "unreadable"
         if count == self.value:
-            self._wait = None
+            self._end_wait(t)
             self.last_seen = t
             return count, "ok"
         if self.value is None and count == 0:
@@ -269,6 +293,8 @@ class StockTracker:
             need, hold = self.need, 0.0
         elif count == self.value - 1:
             need, hold = self.need, self.zero_hold_s if count == 0 else self.hold_s
+            if self._unsteady(wait["first"]):
+                hold = max(hold, self.unsteady_zero_hold_s if count == 0 else self.unsteady_hold_s)
         else:
             need, hold = self.resync_need, self.reset_hold_s
         if wait["pictures"] < need or t - wait["first"] < hold - 1e-9:
@@ -279,7 +305,7 @@ class StockTracker:
         self.since = wait["first"]
         self.before_since = self.last_seen
         self.last_seen = t
-        self._wait = None
+        self._wait, self._came_back = None, []
         if before is None:
             self.initial_stocks = count
             return count, "ok"
@@ -314,6 +340,7 @@ class StockReader:
         min_init_stocks: int = 2,
         score: float = 0.75,
         empty_score: float = 0.6,
+        gone_score: float = 0.45,
         bright: float = 225.0,
         sample_every_s: float = 0.5,
         shift: int = 1,
@@ -332,6 +359,7 @@ class StockReader:
             raise ValueError("shift must not exceed the layout pad")
         self.score = score
         self.empty_score = empty_score
+        self.gone_score = gone_score
         self.bright = bright
         self.sample_every_s = sample_every_s
         self.shift = shift
@@ -363,14 +391,15 @@ class StockReader:
 
         `glare` says that slot 0 is almost white, where a camera may wash an icon out: then
         "no icons" is unknown. Later slots need no such care, because the icon left of the
-        first missing one was read in the very same picture.
+        first missing one was read in the very same picture. For the same reason slot 0 is
+        held to the stricter `gone_score`: a faint icon over busy scenery scores in between.
         """
         k = 0
         while k < len(scores) and scores[k] >= self.score:
             k += 1
         if not all(s < self.empty_score for s in scores[k:]):
             return None
-        return None if k == 0 and glare else k
+        return None if k == 0 and (glare or scores[0] >= self.gone_score) else k
 
     def push(self, frame: int, t: float, picture: np.ndarray) -> list[Observation]:
         if self._shape != picture.shape[:2]:
@@ -402,7 +431,8 @@ class StockReader:
             state, raw = self.sides[side], counts[side]
             tracker = state.tracker
             hidden = raw == 0 and not (tracker.value in (0, 1) and counts[other])
-            value, why = tracker.push(t_round, None if hidden else raw, picture_id=self.picture_id)
+            doubt = bool(scores[side]) and scores[side][0] >= self.gone_score
+            value, why = tracker.push(t_round, None if hidden else raw, picture_id=self.picture_id, doubt=doubt)
             if state.template is None:
                 why = "starting"
             elif hidden:

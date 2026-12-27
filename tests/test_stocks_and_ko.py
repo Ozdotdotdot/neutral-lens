@@ -274,6 +274,62 @@ def test_tracker_rules():
     assert rise[:10] == [None] * 10 and rise[-1] == 3 and trk.initial_stocks == 3
 
 
+def test_ambiguous_last_icon_is_unknown_and_restarts_the_zero_run():
+    """Seen on a real broadcast: a faint icon over busy scenery scored 0.2 to 0.6 in turns."""
+    reader = StockReader(GEOMETRIES["full"])
+    assert reader.count([0.5, 0.1, 0.0, 0.0, 0.0]) is None
+    assert reader.count([0.9, 0.5, 0.0, 0.0, 0.0]) == 1  # later slots keep the looser limit
+    trk = StockTracker()
+    for i in range(3):
+        trk.push(i * 0.1, 1)
+    for i in range(3, 40):  # three empty pictures, then one that might hold the icon
+        value, why = trk.push(i * 0.1, *((None, None, True) if i % 4 == 2 else (0, None, False)))
+        assert value is None and why in ("contradicts", "unreadable")
+    assert trk.value == 1
+
+
+@pytest.mark.parametrize("dt", [0.1, 1 / 15])
+def test_unsteady_last_icon_needs_longer_and_a_steady_one_does_not(dt):
+    def first_zero(plan):
+        trk, now = StockTracker(), 0.0
+        for count, seconds in plan:
+            for _ in range(int(round(seconds / dt))):
+                value, _ = trk.push(round(now, 3), count)
+                if value == 0:
+                    return round(now - trk.since, 2)
+                now += dt
+        return None
+
+    assert first_zero([(1, 2), (0, 3)]) <= 0.55
+    flicker = [(1, 2), (0, 0.4), (1, 1), (0, 0.4), (1, 1)]
+    assert first_zero([*flicker, (0, 0.9), (1, 1)]) is None
+    assert 1.2 <= first_zero([*flicker, (0, 3)]) <= 1.3
+    assert first_zero([*flicker, (1, 12), (0, 3)]) <= 0.55  # long steady again
+
+
+def test_faint_icon_over_busy_scenery_never_reads_zero_but_a_real_loss_does():
+    """The last icon fades in and out of the scenery, as in a real 118-picture failure."""
+
+    def picture(i, alpha):
+        out = background(34 + 4 * (i % 5))  # busy behind the icon in all five places
+        x0, y0 = DEFAULT_STOCK_LAYOUT["left"]
+        at = (slice(y0, y0 + 16), slice(x0, x0 + 16))
+        out[at] = (alpha * ICONS[0] + (1 - alpha) * out[at]).astype(np.uint8)
+        x0, y0 = DEFAULT_STOCK_LAYOUT["right"]
+        out[y0 : y0 + 16, x0 : x0 + 16] = ICONS[1]
+        return out
+
+    start = [draw_icons(background(i), 2, 2) for i in range(15)] + [draw_icons(background(i), 1, 1) for i in range(15, 30)]
+    cycle = [0.95] * 3 + [0.18] * 7  # clear, then a faint trace over the scenery
+    fade = [picture(i, cycle[i % 10]) for i in range(30, 110)]
+    gone = [draw_icons(background(i), 0, 1) for i in range(110, 130)]
+    rows = list(observe_stocks([(i, i * 0.1, p) for i, p in enumerate(start + fade + gone)], GEOMETRIES["full"]))
+    left = [r for r in rows if r.screen_side == "left"]
+    assert steps([r.value for r in left]) == [2, 1, 0]
+    assert next(r for r in left if r.value == 0).meta["since_t"] >= 10.9
+    assert "unknown" in {r.status for r in left[30:110]}
+
+
 # ------------------------------------------------------------------ central signals
 
 
@@ -287,7 +343,7 @@ def test_splash_and_banner_signals(mode, gain):
     rows = list(observe_stock_signals(frames, GEOMETRIES[mode]))
     by = {f: [r for r in rows if r.field == f] for f in ("stock_splash", "game_end")}
     assert [r.value for r in by["stock_splash"]] == [False] * 4 + [None] + [True] * 3 + [False] * 5
-    assert [r.value for r in by["game_end"]] == [False] * 8 + [None] * 2 + [True] * 3
+    assert [r.value for r in by["game_end"]] == [False] * 8 + [None] + [True] * 4
     assert by["stock_splash"][5].meta["onset_t"] == 0.4 and by["game_end"][-1].meta["onset_t"] == 0.8
     assert all(r.screen_side == "global" for r in rows)
 
@@ -353,6 +409,35 @@ def test_banner_family_is_told_apart():
         go = draw_word(stage.copy(), "GO!", 205, (YELLOW, RED))
         scores = [detector.push(4 * i + k, i + k / 4, p).meta["score"] for k, p in enumerate((game, game_set, go, stage))]
         assert min(scores[:2]) > 0.6 and max(scores[2:]) < 0.1
+
+
+@pytest.mark.parametrize("fps", [10, 15])
+def test_two_clear_banner_pictures_before_a_cut_are_enough(fps):
+    """`GAME SET` stayed 0.15 s before a real broadcast cut away: two pictures, need=3."""
+    word = draw_word(background(5), "GAME", 128, (YELLOW, GREEN), 290, 690)
+    players = np.full((720, 1280, 3), (40, 50, 60), np.uint8)
+    pictures = [background(4), word, np.roll(word, 1, axis=0), players, players]
+    rows = list(GameEndDetector(GEOMETRIES["full"], need=3).observe((i, i / fps, p) for i, p in enumerate(pictures)))
+    assert [r.value for r in rows] == [False, None, True, False, False]
+    # The same picture twice is still one picture, and one is not enough.
+    twice = [background(4), word, word, players]
+    rows = list(GameEndDetector(GEOMETRIES["full"], need=3).observe((i, i / fps, p) for i, p in enumerate(twice)))
+    assert not any(r.value for r in rows)
+
+
+def test_two_unclear_banner_pictures_are_not_enough():
+    class Middling(GameEndDetector):
+        def measure(self, roi, grey):
+            return 0.6
+
+    rows = list(Middling(GEOMETRIES["full"], need=3).observe((i, i * 0.1, background(i)) for i in range(4)))
+    assert [r.value for r in rows] == [None, None, True, True]
+
+
+def test_go_never_counts_however_long_it_stays():
+    go = [draw_word(background(i), "GO!", 205, (YELLOW, RED)) for i in range(8)]
+    rows = GameEndDetector(GEOMETRIES["full"], need=3).observe((i, i * 0.1, p) for i, p in enumerate(go))
+    assert not any(r.value for r in rows)
 
 
 def test_bright_platforms_and_beams_are_no_banner():
@@ -445,6 +530,68 @@ def test_final_stock_from_blank_and_game_banner():
     )
     assert [(e.screen_side, e.t, e.stocks_before, e.stocks_after) for e in events] == [("left", 9.0, 1, 0)]
     assert events[0].evidence == ["damage_blank", "game_end"] and events[0].meta["strength"] == "ok"
+
+
+def cut_streams(left, right, stocks, cut, back=None, end=20, dt=0.1):
+    """Rows around a broadcast cut at `cut`: no part of the HUD is read until `back`."""
+
+    def hidden(plan, status):
+        out = [x for x in plan if x[0] < cut] + [(cut, status)]
+        return out + ([(back, [v for s, v in plan if s <= back][-1])] if back else [])
+
+    return [
+        series("damage_pct", "left", hidden(left, "blank"), end, dt),
+        series("damage_pct", "right", hidden(right, "blank"), end, dt),
+        series("stocks", "left", hidden(stocks[0], "unknown"), end, dt),
+        series("stocks", "right", hidden(stocks[1], "unknown"), end, dt),
+        series("timer", "global", hidden([(0, 200)], "unknown"), end, dt),
+    ]
+
+
+GONE = [(0, 1), (9.0, "unknown")]  # icons of a side that loses its last stock at 9 s
+
+
+@pytest.mark.parametrize("dt", [0.1, 0.0667])
+@pytest.mark.parametrize("winner_stocks", [1, 2])
+def test_cut_to_the_players_confirms_the_last_stock(dt, winner_stocks):
+    """No banner was seen at all: blank at 9.0 s, everything gone from 9.7 s on."""
+    streams = cut_streams([(0, 148)], [(0, 130), (9.0, "blank")], ([(0, winner_stocks)], GONE), 9.7, dt=dt)
+    events, _ = run(*streams)
+    assert [(e.screen_side, e.stocks_before, e.stocks_after) for e in events] == [("right", 1, 0)]
+    assert events[0].t == pytest.approx(9.0, abs=dt) and events[0].decided_t < 13.1
+    assert events[0].evidence == ["damage_blank", "hud_cut_after_last_stock"]
+    assert events[0].meta["strength"] == "ok"
+    # The video may also end soon after the cut.
+    events, _ = run(*[[r for r in rows if r.t < 10.4] for rows in streams])
+    assert [e.evidence for e in events] == [["damage_blank", "hud_cut_after_last_stock"]]
+    assert events[0].meta["truncated"]
+
+
+def test_ordinary_cutaways_are_never_a_last_stock_loss():
+    lone = [(0, 130), (9.0, "blank")]
+    one = [(0, 1)]
+    cases = {
+        "both readouts vanish together": cut_streams([(0, 148)], [(0, 130)], (one, one), 9.7),
+        "stocks are left": cut_streams([(0, 148)], lone, (one, [(0, 2), (9.0, "unknown")]), 9.7),
+        "count unknown": cut_streams([(0, 148)], lone, (one, [(0, "unknown")]), 9.7),
+        "the icon was still there": cut_streams([(0, 148)], lone, (one, one), 9.7),
+        "a blip just before the cut": cut_streams([(0, 148)], [(0, 130), (9.5, "blank")], (one, GONE), 9.7),
+        "cut long after the blank": cut_streams([(0, 148)], lone, (one, GONE), 10.8),
+        "the HUD is soon back": cut_streams([(0, 148)], [*lone, (9.8, 130)], (one, [*GONE, (9.8, 1)]), 9.7, back=11.5),
+        "winner's number hidden, counts equal": cut_streams([(0, 148), (9.05, "unknown")], lone, (one, GONE), 9.7),
+    }
+    for name, streams in cases.items():
+        events, _ = run(*streams)
+        assert "hud_cut_after_last_stock" not in [x for e in events for x in e.evidence], name
+
+
+def test_winner_covered_by_ko_effects_does_not_hide_the_final_loss():
+    """At 10 fps both numbers went within 0.1 s on a real final KO; the winner's came back."""
+    events, _ = run(
+        damage("left", [(0, 126), (9, "blank")], 12), damage("right", [(0, 122), (9.1, "blank"), (9.3, 122)], 12),
+        icons("left", GONE, 12), icons("right", [(0, 1), (9, "unknown")], 12), shown("game_end", 9.5, 9.7),
+    )
+    assert [(e.screen_side, e.t, e.evidence) for e in events] == [("left", 9.0, ["damage_blank", "game_end"])]
 
 
 def test_final_stock_when_both_readouts_vanish_together():
