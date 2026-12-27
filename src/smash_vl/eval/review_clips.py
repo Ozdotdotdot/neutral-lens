@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
+import gzip
 import html
 import json
 import math
@@ -112,19 +114,112 @@ def cut_clip(video_path: pathlib.Path, start: float, end: float, out: pathlib.Pa
     return True
 
 
-def _template_row(event_id: str, event: ReviewEvent, video: pathlib.Path) -> dict[str, Any]:
+def format_game_clock(seconds: float) -> str:
+    """Format remaining match clock seconds as `M:SS`, e.g. `390 -> '6:30'`."""
+    whole = max(0, int(round(seconds)))
+    return f"{whole // 60}:{whole % 60:02d}"
+
+
+class GameClockIndex:
+    """Maps video seconds to on-screen match clock strings (`M:SS`) using timer observations."""
+
+    def __init__(self, samples: Sequence[tuple[float, float]]) -> None:
+        ordered = sorted(samples, key=lambda pair: pair[0])
+        self._times = [t for t, _ in ordered]
+        self._clocks = [c for _, c in ordered]
+
+    @classmethod
+    def from_observations(cls, source: str | pathlib.Path | Iterable[Any]) -> GameClockIndex:
+        rows: Iterable[Any]
+        if isinstance(source, (str, pathlib.Path)):
+            path = pathlib.Path(source)
+            opener = gzip.open if path.suffix == ".gz" else open
+            samples: list[tuple[float, float]] = []
+            with opener(path, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    if row.get("field") == "timer" and row.get("status") == "ok" and row.get("value") is not None:
+                        samples.append((float(row["t"]), float(row["value"])))
+            return cls(samples)
+        rows = source
+        samples = []
+        for item in rows:
+            if isinstance(item, dict):
+                field, status, value, t = item.get("field"), item.get("status"), item.get("value"), item.get("t")
+            else:
+                field, status, value, t = (
+                    getattr(item, "field", None),
+                    getattr(item, "status", None),
+                    getattr(item, "value", None),
+                    getattr(item, "t", None),
+                )
+            if field == "timer" and status == "ok" and value is not None and t is not None:
+                samples.append((float(t), float(value)))
+        return cls(samples)
+
+    def lookup(self, t: float, *, max_gap_s: float = 2.5) -> str | None:
+        if not self._times:
+            return None
+        pos = bisect.bisect_right(self._times, t)
+        prev_idx = pos - 1 if pos > 0 else None
+        next_idx = pos if pos < len(self._times) else None
+        if prev_idx is not None and t - self._times[prev_idx] <= 0.5:
+            return format_game_clock(self._clocks[prev_idx])
+        best_idx: int | None = None
+        best_dt = max_gap_s + 1e-9
+        for idx in (prev_idx, next_idx):
+            if idx is None:
+                continue
+            dt = abs(t - self._times[idx])
+            if dt <= best_dt and (best_idx is None or dt < best_dt):
+                best_dt = dt
+                best_idx = idx
+        return None if best_idx is None else format_game_clock(self._clocks[best_idx])
+
+
+def _event_clock(event: ReviewEvent, t: float, clock_index: GameClockIndex | None) -> str | None:
+    if clock_index is not None:
+        found = clock_index.lookup(t)
+        if found is not None:
+            return found
+    meta = getattr(event, "meta", None) or {}
+    if t == _anchor(event):
+        if isinstance(meta.get("game_clock"), str) and meta["game_clock"]:
+            return meta["game_clock"]
+        if isinstance(meta.get("timer_s"), (int, float)):
+            return format_game_clock(float(meta["timer_s"]))
+    return None
+
+
+def _template_row(
+    event_id: str,
+    event: ReviewEvent,
+    video: pathlib.Path,
+    *,
+    clock_index: GameClockIndex | None = None,
+) -> dict[str, Any]:
     ledge = isinstance(event, LedgeDepartureEvent)
+    anchor_t = _anchor(event)
     row: dict[str, Any] = {
         "event_id": event_id,
         "event_type": "ledge_departure" if ledge else "stock_loss",
         "video": video.name,
         "source_id": event.source_id,
         "screen_side": event.screen_side,
-        "t": _anchor(event),
+        "t": anchor_t,
         "model_version": event.model_version,
     }
+    clk = _event_clock(event, anchor_t, clock_index)
+    if clk is not None:
+        row["game_clock"] = clk
     if ledge:
         row |= {"t_grab": event.t_grab, "t_depart": event.t_depart, "ledge_side": event.ledge_side}
+        clk_grab = _event_clock(event, event.t_grab, clock_index)
+        if clk_grab is not None:
+            row["game_clock_grab"] = clk_grab
         row["predicted"] = {
             "observed_option": event.observed_option,
             "outcome_2s": event.outcome_2s,
@@ -151,9 +246,17 @@ def export_review(
     clips: bool = True,
     title: str = "Clip review",
     blind: bool = False,
+    observations: str | pathlib.Path | Iterable[Any] | GameClockIndex | None = None,
 ) -> dict[str, Any]:
     """Write the review folder and return the paths and counts that went into it."""
     video_path, out_dir = pathlib.Path(video_path), pathlib.Path(out_dir)
+    clock_index: GameClockIndex | None
+    if observations is None:
+        clock_index = None
+    elif isinstance(observations, GameClockIndex):
+        clock_index = observations
+    else:
+        clock_index = GameClockIndex.from_observations(observations)
     video = cv2.VideoCapture(str(video_path))
     if not video.isOpened():
         raise FileNotFoundError(f"cannot open video: {video_path}")
@@ -167,7 +270,11 @@ def export_review(
             event_id = f"{number:03d}_{kind}_{event.screen_side}_{round(1000 * _anchor(event)):08d}"
             moments = keyframe_times(event)
             frames = grab_frames(video, [t for _, t in moments])
-            strip = contact_strip(frames, [f"{name}   {t:.2f} s" for name, t in moments])
+            captions = []
+            for name, t in moments:
+                clk = _event_clock(event, t, clock_index)
+                captions.append(f"{name}   {clk}" if clk is not None else f"{name}   {t:.2f} s")
+            strip = contact_strip(frames, captions)
             path = out_dir / "strips" / f"{event_id}.png"
             if not cv2.imwrite(str(path), strip):
                 raise OSError(f"cannot write {path}")
@@ -179,7 +286,7 @@ def export_review(
                 if cut_clip(video_path, start, _anchor(event) + CLIP_POST_S, target):
                     clip = f"clips/{target.name}"
                     made.append(target)
-            row = _template_row(event_id, event, video_path)
+            row = _template_row(event_id, event, video_path, clock_index=clock_index)
             rows.append(row)
             jpeg = cv2.imencode(".jpg", strip, [cv2.IMWRITE_JPEG_QUALITY, 82])[1]
             cards.append(_card(number, row, base64.b64encode(jpeg.tobytes()).decode("ascii"), clip))
@@ -203,6 +310,13 @@ def _choice(row: dict[str, Any], name: str, question: str, options: Iterable[tup
     return f'<fieldset data-field="{name}"><legend>{question}</legend>{items}</fieldset>'
 
 
+def _display_time(row: dict[str, Any], clock_key: str, sec_key: str) -> str:
+    clk = row.get(clock_key)
+    if isinstance(clk, str) and clk:
+        return clk
+    return f"{row[sec_key]:.2f} s"
+
+
 def _prediction_sentence(row: dict[str, Any]) -> str:
     pred = row["predicted"]
     player = "P1 (left HUD, red)" if row["screen_side"] == "left" else "P2 (right HUD, blue)"
@@ -211,14 +325,19 @@ def _prediction_sentence(row: dict[str, Any]) -> str:
     if row["event_type"] == "ledge_departure":
         opt = str(pred.get("observed_option") or "unknown").replace("_", " ")
         out = str(pred.get("outcome_2s") or "unknown").replace("_", " ")
-        return (
-            f"Engine thinks: {player} grabbed {row['ledge_side']} ledge at {row['t_grab']:.2f} s, "
-            f"departed at {row['t_depart']:.2f} s via \"{opt}\" -> within 2 s: \"{out}\"{conf_txt}."
-        )
+        grab_txt = _display_time(row, "game_clock_grab", "t_grab")
+        depart_txt = _display_time(row, "game_clock", "t_depart")
+        if grab_txt == depart_txt:
+            held = max(0.0, float(row["t_depart"]) - float(row["t_grab"]))
+            when_txt = f"grabbed {row['ledge_side']} ledge at {grab_txt} (held {held:.1f} s), departed"
+        else:
+            when_txt = f"grabbed {row['ledge_side']} ledge at {grab_txt}, departed at {depart_txt}"
+        return f'Engine thinks: {player} {when_txt} via "{opt}" -> within 2 s: "{out}"{conf_txt}.'
     before = pred.get("stocks_before")
     after = pred.get("stocks_after")
     stocks_txt = f" ({before} -> {after})" if before is not None and after is not None else ""
-    return f"Engine thinks: {player} lost a stock{stocks_txt} at {row['t']:.2f} s{conf_txt}."
+    when_txt = _display_time(row, "game_clock", "t")
+    return f"Engine thinks: {player} lost a stock{stocks_txt} at {when_txt}{conf_txt}."
 
 
 def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str:
@@ -227,14 +346,15 @@ def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str
     player = "P1 (left HUD, red tag)" if row["screen_side"] == "left" else "P2 (right HUD, blue tag)"
     where = f" at {row['ledge_side']} ledge" if ledge else ""
     kind = "Ledge departure" if ledge else "Stock loss"
+    when = _display_time(row, "game_clock", "t")
     summary_text = _prediction_sentence(row)
     words = [(o, o.replace("_", " ")) for o in OPTIONS]
     media = (
         f'<video controls muted loop playsinline preload="none" src="{html.escape(clip)}"></video>' if clip else ""
     )
-    option = _choice(row, "observed_option", f"2. What did {player} visibly do at {row['t']:.2f} s?", words) if ledge else ""
+    option = _choice(row, "observed_option", f"2. What did {player} visibly do at {when}?", words) if ledge else ""
     return f"""<article data-id="{html.escape(row["event_id"])}">
-<h2>{number}. {kind} at {row["t"]:.2f} s <span class="badge {side_cls}">{player}{where}</span></h2>
+<h2>{number}. {kind} at {html.escape(when)} <span class="badge {side_cls}">{player}{where}</span></h2>
 <div class="pred-box">
   <span class="pred-text">{html.escape(summary_text)}</span>
   <span class="pred-actions">
@@ -247,7 +367,7 @@ def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str
 <div class="answers">
 {_choice(row, "clip_valid", f"1. Does the clip actually show {player} doing this event{where}?", [("true", "yes"), ("false", "no")])}
 {option}
-{_choice(row, "outcome_2s", f"{3 if ledge else 2}. What happened to {player} within 2 s after {row['t']:.2f} s?", [(o, o.replace("_", " ")) for o in OUTCOMES])}
+{_choice(row, "outcome_2s", f"{3 if ledge else 2}. What happened to {player} within 2 s after {when}?", [(o, o.replace("_", " ")) for o in OUTCOMES])}
 </div>
 <label class="notes">Notes (optional — e.g. "two-frame spike", "wrong player", "missed second hang") <input type="text" data-notes></label>
 </article>"""
@@ -397,8 +517,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="gitignored output folder, e.g. data/review/v1")
     parser.add_argument("--no-clips", action="store_true", help="only strips, no MP4 clips")
     parser.add_argument("--blind", action="store_true", help="hide engine predictions by default")
+    parser.add_argument(
+        "--observations",
+        help="observations JSONL or JSONL.gz with timer rows, to display game clock (e.g. 6:30) instead of elapsed seconds",
+    )
     args = parser.parse_args(argv)
-    done = export_review(args.video, load_events(args.events), args.out, clips=not args.no_clips, blind=args.blind)
+    done = export_review(
+        args.video,
+        load_events(args.events),
+        args.out,
+        clips=not args.no_clips,
+        blind=args.blind,
+        observations=args.observations,
+    )
     print(f"{done['events']} events, {len(done['clips'])} clips: {done['html']}")
     return 0
 

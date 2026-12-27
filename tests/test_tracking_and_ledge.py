@@ -806,6 +806,23 @@ def test_review_works_without_ffmpeg_and_from_the_command_line(video, tmp_path, 
         review_clips.export_review(tmp_path / "missing.mp4", [], tmp_path / "r")
 
 
+def test_review_uses_game_clock_from_timer_observations(video, tmp_path):
+    timer_rows = [
+        obs(1.5, "global", "timer", 391),
+        obs(2.0, "global", "timer", 390),
+        obs(2.5, "global", "timer", 390),
+        obs(3.0, "global", "timer", 389),
+    ]
+    out = tmp_path / "review_clock"
+    done = review_clips.export_review(video, [_event(2.0)], out, clips=False, observations=timer_rows)
+    page = done["html"].read_text(encoding="utf-8")
+    rows = read_jsonl(done["annotations"])
+    assert rows[0]["game_clock"] == "6:30" and rows[0]["game_clock_grab"] == "6:31"
+    assert "Ledge departure at 6:30 " in page
+    assert "grabbed right ledge at 6:31, departed at 6:30" in page
+    assert "at 2.00 s" not in page
+
+
 # ------------------------------------------------------------------------- isolation
 
 
