@@ -150,6 +150,7 @@ def export_review(
     *,
     clips: bool = True,
     title: str = "Clip review",
+    blind: bool = False,
 ) -> dict[str, Any]:
     """Write the review folder and return the paths and counts that went into it."""
     video_path, out_dir = pathlib.Path(video_path), pathlib.Path(out_dir)
@@ -186,7 +187,7 @@ def export_review(
         video.release()
     template, page = out_dir / "annotations_template.jsonl", out_dir / "review.html"
     write_jsonl(template, rows)
-    page.write_text(_page(title, cards, rows), encoding="utf-8")
+    page.write_text(_page(title, cards, rows, blind=blind), encoding="utf-8")
     return {"html": page, "annotations": template, "strips": strips, "clips": made, "events": len(rows)}
 
 
@@ -202,58 +203,105 @@ def _choice(row: dict[str, Any], name: str, question: str, options: Iterable[tup
     return f'<fieldset data-field="{name}"><legend>{question}</legend>{items}</fieldset>'
 
 
+def _prediction_sentence(row: dict[str, Any]) -> str:
+    pred = row["predicted"]
+    player = "P1 (left HUD, red)" if row["screen_side"] == "left" else "P2 (right HUD, blue)"
+    conf = pred.get("confidence")
+    conf_txt = f" (conf {conf:.2f})" if isinstance(conf, (int, float)) else ""
+    if row["event_type"] == "ledge_departure":
+        opt = str(pred.get("observed_option") or "unknown").replace("_", " ")
+        out = str(pred.get("outcome_2s") or "unknown").replace("_", " ")
+        return (
+            f"Engine thinks: {player} grabbed {row['ledge_side']} ledge at {row['t_grab']:.2f} s, "
+            f"departed at {row['t_depart']:.2f} s via \"{opt}\" -> within 2 s: \"{out}\"{conf_txt}."
+        )
+    before = pred.get("stocks_before")
+    after = pred.get("stocks_after")
+    stocks_txt = f" ({before} -> {after})" if before is not None and after is not None else ""
+    return f"Engine thinks: {player} lost a stock{stocks_txt} at {row['t']:.2f} s{conf_txt}."
+
+
 def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str:
     ledge = row["event_type"] == "ledge_departure"
-    player = "P1, left HUD, red tag" if row["screen_side"] == "left" else "P2, right HUD, blue tag"
-    where = f", {row['ledge_side']} ledge" if ledge else ""
+    side_cls = "side-left" if row["screen_side"] == "left" else "side-right"
+    player = "P1 (left HUD, red tag)" if row["screen_side"] == "left" else "P2 (right HUD, blue tag)"
+    where = f" at {row['ledge_side']} ledge" if ledge else ""
     kind = "Ledge departure" if ledge else "Stock loss"
-    guess = ", ".join(f"{key}: {value}" for key, value in row["predicted"].items() if value is not None)
+    summary_text = _prediction_sentence(row)
     words = [(o, o.replace("_", " ")) for o in OPTIONS]
     media = (
         f'<video controls muted loop playsinline preload="none" src="{html.escape(clip)}"></video>' if clip else ""
     )
-    option = _choice(row, "observed_option", "2. What did the player visibly do?", words) if ledge else ""
+    option = _choice(row, "observed_option", f"2. What did {player} visibly do at {row['t']:.2f} s?", words) if ledge else ""
     return f"""<article data-id="{html.escape(row["event_id"])}">
-<h2>{number}. {kind} at {row["t"]:.2f} s <small>{player}{where}</small></h2>
+<h2>{number}. {kind} at {row["t"]:.2f} s <span class="badge {side_cls}">{player}{where}</span></h2>
+<div class="pred-box">
+  <span class="pred-text">{html.escape(summary_text)}</span>
+  <span class="pred-actions">
+    <button type="button" class="btn-confirm" data-confirm>✓ Confirm engine's read</button>
+    <button type="button" class="btn-reject" data-reject>✕ Not a real event</button>
+  </span>
+</div>
 <img alt="Five frames around the event" src="data:image/jpeg;base64,{strip}">
 {media}
 <div class="answers">
-{_choice(row, "clip_valid", "1. Does the clip show such an event?", [("true", "yes"), ("false", "no")])}
+{_choice(row, "clip_valid", f"1. Does the clip actually show {player} doing this event{where}?", [("true", "yes"), ("false", "no")])}
 {option}
-{_choice(row, "outcome_2s", f"{3 if ledge else 2}. What came of it within 2 s?", [(o, o.replace("_", " ")) for o in OUTCOMES])}
+{_choice(row, "outcome_2s", f"{3 if ledge else 2}. What happened to {player} within 2 s after {row['t']:.2f} s?", [(o, o.replace("_", " ")) for o in OUTCOMES])}
 </div>
-<label class="notes">Notes <input type="text" data-notes></label>
-<details><summary>Show the reader's answer</summary><p>{html.escape(guess)}</p></details>
+<label class="notes">Notes (optional — e.g. "two-frame spike", "wrong player", "missed second hang") <input type="text" data-notes></label>
 </article>"""
 
 
 _STYLE = """
 :root { color-scheme: light dark; --line: #8886; --soft: #8881; }
 body { font: 15px/1.45 system-ui, sans-serif; margin: 0 auto; padding: 0 16px 80px; max-width: 1240px; }
-header { position: sticky; top: 0; z-index: 1; padding: 10px 0; background: Canvas; border-bottom: 1px solid var(--line);
+header { position: sticky; top: 0; z-index: 2; padding: 10px 0; background: Canvas; border-bottom: 1px solid var(--line);
   display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
-h1 { font-size: 20px; margin: 0; } h2 { font-size: 17px; margin: 0 0 8px; } small { font-weight: 400; opacity: .75; }
+h1 { font-size: 20px; margin: 0; } h2 { font-size: 17px; margin: 0 0 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.badge { font-size: 13px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.side-left { background: #d9383822; border: 1px solid #d9383888; }
+.side-right { background: #2f6fe422; border: 1px solid #2f6fe488; }
 article { margin: 20px 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
-article.done { border-color: #2a9d5c; }
+article.done { border-color: #2a9d5c; border-width: 2px; }
+.pred-box { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  padding: 10px 12px; margin-bottom: 10px; border-radius: 6px; background: var(--soft); border: 1px solid var(--line); }
+.pred-text { font-weight: 500; }
+.pred-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+body.blind .pred-box { display: none; }
+.btn-confirm { background: #2a9d5c22; border: 1px solid #2a9d5c99; border-radius: 6px; cursor: pointer; }
+.btn-reject { background: #d9383822; border: 1px solid #d9383888; border-radius: 6px; cursor: pointer; }
 img { display: block; width: 100%; height: auto; border-radius: 4px; }
 video { display: block; width: min(100%, 720px); margin-top: 10px; border-radius: 4px; background: #000; }
 fieldset { border: 0; padding: 0; margin: 12px 0 0; } legend { font-weight: 600; padding: 0; margin-bottom: 4px; }
 fieldset label { display: inline-block; margin: 0 6px 6px 0; padding: 5px 10px; border: 1px solid var(--line);
   border-radius: 6px; background: var(--soft); cursor: pointer; }
-.notes { display: block; margin-top: 10px; } .notes input { width: min(100%, 480px); }
-details { margin-top: 10px; } input, button { font: inherit; } button { padding: 5px 12px; }
+fieldset label:has(input:checked) { border-color: #2a9d5c; background: #2a9d5c22; font-weight: 600; }
+.notes { display: block; margin-top: 10px; } .notes input { width: min(100%, 540px); }
+input, button { font: inherit; } button { padding: 5px 12px; }
 """
 
 _SCRIPT = """
 const rows = JSON.parse(document.getElementById('rows').textContent);
+const byId = Object.fromEntries(rows.map(r => [r.event_id, r]));
 const key = 'smash-vl-review:' + rows.map(r => r.event_id + r.video + r.model_version).join('|');
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem(key) || '{}'); } catch (e) { saved = {}; }
 const reviewer = document.getElementById('reviewer');
 reviewer.value = saved.reviewer || '';
+const blindToggle = document.getElementById('blind');
+if (saved.blind !== undefined) blindToggle.checked = !!saved.blind;
+document.body.classList.toggle('blind', blindToggle.checked);
 const answers = saved.answers || {};
 const parse = v => v === 'true' ? true : v === 'false' ? false : v;
 function fields(card) { return [...card.querySelectorAll('fieldset')].map(f => f.dataset.field); }
+function syncCardInputs(card) {
+  const a = answers[card.dataset.id] || {};
+  for (const input of card.querySelectorAll('input[type=radio]')) {
+    const field = input.closest('fieldset').dataset.field;
+    input.checked = a[field] !== undefined && String(a[field]) === input.value;
+  }
+}
 function refresh() {
   let done = 0;
   for (const card of document.querySelectorAll('article')) {
@@ -263,20 +311,44 @@ function refresh() {
     done += full;
   }
   document.getElementById('count').textContent = done + ' of ' + rows.length + ' reviewed';
-  try { localStorage.setItem(key, JSON.stringify({ reviewer: reviewer.value, answers })); } catch (e) { /* private mode */ }
+  try { localStorage.setItem(key, JSON.stringify({ reviewer: reviewer.value, blind: blindToggle.checked, answers })); } catch (e) { /* private mode */ }
 }
 for (const card of document.querySelectorAll('article')) {
-  const a = answers[card.dataset.id] = answers[card.dataset.id] || {};
+  const id = card.dataset.id;
+  const a = answers[id] = answers[id] || {};
+  const row = byId[id];
+  syncCardInputs(card);
   for (const input of card.querySelectorAll('input[type=radio]')) {
     const field = input.closest('fieldset').dataset.field;
-    input.checked = a[field] !== undefined && String(a[field]) === input.value;
     input.addEventListener('change', () => { a[field] = parse(input.value); refresh(); });
+  }
+  const confirmBtn = card.querySelector('[data-confirm]');
+  if (confirmBtn) {
+    confirmBtn.addEventListener('click', () => {
+      a.clip_valid = true;
+      if (row.predicted.observed_option != null) a.observed_option = row.predicted.observed_option;
+      if (row.predicted.outcome_2s != null) a.outcome_2s = row.predicted.outcome_2s;
+      syncCardInputs(card);
+      refresh();
+    });
+  }
+  const rejectBtn = card.querySelector('[data-reject]');
+  if (rejectBtn) {
+    rejectBtn.addEventListener('click', () => {
+      a.clip_valid = false;
+      syncCardInputs(card);
+      refresh();
+    });
   }
   const notes = card.querySelector('[data-notes]');
   notes.value = a.notes || '';
   notes.addEventListener('input', () => { a.notes = notes.value; refresh(); });
 }
 reviewer.addEventListener('input', refresh);
+blindToggle.addEventListener('change', () => {
+  document.body.classList.toggle('blind', blindToggle.checked);
+  refresh();
+});
 document.getElementById('save').addEventListener('click', () => {
   const text = rows.map(r => JSON.stringify({ ...r, ...answers[r.event_id], reviewer: reviewer.value || null })).join('\\n') + '\\n';
   const link = document.createElement('a');
@@ -289,9 +361,11 @@ refresh();
 """
 
 
-def _page(title: str, cards: list[str], rows: list[dict[str, Any]]) -> str:
+def _page(title: str, cards: list[str], rows: list[dict[str, Any]], *, blind: bool = False) -> str:
     data = json.dumps(rows).replace("<", "\\u003c")
     body = "\n".join(cards) or "<p>No events to review.</p>"
+    checked = " checked" if blind else ""
+    body_cls = ' class="blind"' if blind else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -300,12 +374,14 @@ def _page(title: str, cards: list[str], rows: list[dict[str, Any]]) -> str:
 <title>{html.escape(title)}</title>
 <style>{_STYLE}</style>
 </head>
-<body>
+<body{body_cls}>
 <header><h1>{html.escape(title)}</h1><span id="count"></span>
+<label><input id="blind" type="checkbox"{checked}> Blind mode (hide engine's read)</label>
 <label>Reviewer <input id="reviewer" type="text" size="12"></label>
 <button id="save" type="button">Save annotations.jsonl</button></header>
-<p>Answer each question on its own, from what the clip shows. Leave out what you cannot tell.
-Answers are kept in this browser until you save them.</p>
+<p>Each card shows what the engine thinks happened for <strong>one specific player</strong> at the exact timestamp.
+Click <strong>✓ Confirm engine's read</strong> if it got all three right, click <strong>✕ Not a real event</strong> if it hallucinated an event,
+or click the individual buttons below to correct only what was wrong. When done, click <strong>Save annotations.jsonl</strong>.</p>
 {body}
 <script type="application/json" id="rows">{data}</script>
 <script>{_SCRIPT}</script>
@@ -320,8 +396,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--events", required=True, help="JSONL of ledge departures or stock losses")
     parser.add_argument("--out", required=True, help="gitignored output folder, e.g. data/review/v1")
     parser.add_argument("--no-clips", action="store_true", help="only strips, no MP4 clips")
+    parser.add_argument("--blind", action="store_true", help="hide engine predictions by default")
     args = parser.parse_args(argv)
-    done = export_review(args.video, load_events(args.events), args.out, clips=not args.no_clips)
+    done = export_review(args.video, load_events(args.events), args.out, clips=not args.no_clips, blind=args.blind)
     print(f"{done['events']} events, {len(done['clips'])} clips: {done['html']}")
     return 0
 
