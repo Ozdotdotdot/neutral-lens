@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Iterable, Literal
 
 ScreenSide = Literal["global", "left", "right"]
-ObsStatus = Literal["ok", "weak", "unknown", "contradicts", "starting"]
+ObsStatus = Literal["ok", "weak", "blank", "unknown", "contradicts", "starting"]
 
 
 @dataclass(slots=True)

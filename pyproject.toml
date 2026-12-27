@@ -7,6 +7,7 @@ name = "smash-visual-language"
 version = "0.1.0"
 description = "Video-only Smash Bros. Ultimate HUD, state, and coaching observation pipeline."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",
