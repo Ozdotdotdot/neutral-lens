@@ -1,0 +1,14 @@
+{
+  "version": "ssbu_timer_webcam_v1",
+  "source_kind": "webcam",
+  "screen": [1280, 720],
+  "roi": [1080, 0, 200, 55],
+  "scale": 2,
+  "blur": 10,
+  "cells": {
+    "minutes": [29, 5, 56, 82],
+    "colon": [85, 20, 30, 62],
+    "tens": [117, 5, 56, 82],
+    "ones": [171, 5, 56, 82]
+  }
+}

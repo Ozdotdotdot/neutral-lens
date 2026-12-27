@@ -1,0 +1,43 @@
+{
+  "version": "ssbu_1v1_clean_v1",
+  "source_kind": "clean",
+  "screen": [1280, 720],
+  "timer": {
+    "roi": [1090, 20, 130, 60],
+    "scale": 2,
+    "blur": 10,
+    "cells": {
+      "minutes": [34, 22, 52, 74],
+      "colon": [88, 42, 24, 48],
+      "tens": [116, 22, 52, 74],
+      "ones": [168, 22, 52, 74]
+    }
+  },
+  "damage": {
+    "left": [338, 610, 96, 54],
+    "right": [831, 610, 96, 54],
+    "decimal_point": {
+      "left": [427, 651, 6, 6],
+      "right": [920, 651, 6, 6]
+    },
+    "percent_anchor": {
+      "left": [447, 642, 19, 19],
+      "right": [941, 642, 19, 19]
+    }
+  },
+  "stocks": {
+    "left": [317, 691],
+    "right": [811, 691],
+    "icon_size": [16, 17],
+    "pitch": 17.333,
+    "max_stocks": 5
+  },
+  "splash": {
+    "roi": [300, 225, 680, 170],
+    "dash": [602, 294, 76, 34]
+  },
+  "game_banner": {
+    "roi": [230, 185, 820, 200],
+    "roi_game_set": [255, 100, 775, 375]
+  }
+}
