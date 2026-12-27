@@ -21,6 +21,7 @@ artifacts/
 *.mgc
 *.npz
 *.jsonl
+*.jsonl.gz
 *.csv
 *.png
 *.jpg

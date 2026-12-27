@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 
+from smash_vl.dataset import DatasetConfig, build_dataset
 from smash_vl.eval.damage_metrics import DamageTruth, report_damage
 from smash_vl.eval.metrics import match_stock_losses, report_timer
 from smash_vl.eval.truth import TimerTruth, about_offset, fit_offset, parse_clock
@@ -20,6 +21,7 @@ from smash_vl.readers.damage import (
     PaddleOcrDamageBackend,
     observe_damage,
 )
+from smash_vl.readers.localize import localize_video
 from smash_vl.readers.stock_loss import (
     GameEndDetector,
     SplashSignalDetector,
@@ -296,6 +298,44 @@ def cmd_eval_kos(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def cmd_localize(args: argparse.Namespace) -> None:
+    res = localize_video(args.video, samples=args.samples)
+    box = res.meta.get("box")
+    crop_flag = ",".join(f"{v:.2f}" for v in box) if box is not None else None
+    payload = {
+        "mode": res.mode,
+        "crop_box": list(res.crop_box) if res.crop_box is not None else None,
+        "crop_arg": crop_flag,
+        "scale": res.scale,
+        "confidence": res.confidence,
+        "frames_sampled": res.frames_sampled,
+        "frames_agreed": res.frames_agreed,
+        "why": res.why,
+        "model_version": res.model_version,
+    }
+    print(json.dumps(payload, indent=2))
+    if res.mode == "unknown":
+        raise SystemExit(1)
+
+
+def cmd_build_dataset(args: argparse.Namespace) -> None:
+    cfg = DatasetConfig(
+        timer_model=args.timer_model,
+        damage_model=args.damage_model,
+        target_fps=None if args.target_fps <= 0 else args.target_fps,
+        use_stocks=not args.no_stocks,
+        use_signals=not args.no_signals,
+        gap_s=args.gap_s,
+        min_game_s=args.min_game_s,
+        localize_samples=args.localize_samples,
+        min_free_gb=args.min_free_gb,
+        delete_video_after=args.delete_video_after,
+    )
+    manifest = build_dataset(args.manifest, args.out_dir, cfg, overwrite=args.overwrite)
+    summary = {k: manifest[k] for k in ("total_vods", "succeeded", "failed", "skipped_unlocalized", "total_games", "total_kos", "total_gameplay_hours", "errors") if k in manifest}
+    print(json.dumps(summary, indent=2))
+
+
 def _add_geometry_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corners", help="Switch webcam 4-corner file (ffmpeg perspective format).")
     parser.add_argument("--crop", help="Tournament overlay gameplay box: 'x,y,w,h'.")
@@ -332,14 +372,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--test", type=float, nargs=2, required=True, metavar=("START", "END"))
     p_eval.add_argument("--gone", type=float, help="Video second after which no timer is shown.")
 
-    p_rdmg = sub.add_parser("read-damage", help="Run causal video-only damage % reader -> JSONL.")
+    p_rdmg = sub.add_parser("read-damage", help="Run causal video-only damage %% reader -> JSONL.")
     p_rdmg.add_argument("video", help="Input video path.")
     p_rdmg.add_argument("out", help="Output observations .jsonl path.")
     p_rdmg.add_argument("--model", help="Calibrated DamageReader .npz path.")
     p_rdmg.add_argument("--backend", choices=("template", "paddleocr"), default="template")
     _add_geometry_args(p_rdmg)
 
-    p_edmg = sub.add_parser("eval-damage", help="Evaluate damage % JSONL against a ground-truth CSV.")
+    p_edmg = sub.add_parser("eval-damage", help="Evaluate damage %% JSONL against a ground-truth CSV.")
     p_edmg.add_argument("rows", help="Observations .jsonl path.")
     p_edmg.add_argument("truth", help="Ground-truth CSV path.")
     p_edmg.add_argument("--offset", type=float, default=0.0, help="Video offset in seconds.")
@@ -371,6 +411,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_eko.add_argument("--offset", type=float, default=0.0)
     p_eko.add_argument("--tol", type=float, nargs="+", default=[0.5, 1.0, 5.0])
 
+    p_loc = sub.add_parser("localize", help="Automatically locate 1v1 gameplay box (full, overlay crop, or unknown).")
+    p_loc.add_argument("video", help="Input video path.")
+    p_loc.add_argument("--samples", type=int, default=40, help="Evenly spaced frames to vote across.")
+
+    p_ds = sub.add_parser("build-dataset", help="Build a resumable structured tournament match dataset from a manifest.")
+    p_ds.add_argument("manifest", help="Manifest JSON or JSONL listing VodEntry rows.")
+    p_ds.add_argument("out_dir", help="Output dataset directory (keep inside gitignored data/).")
+    p_ds.add_argument("--timer-model", default=None, help="Optional calibrated TimerReader .npz path.")
+    p_ds.add_argument("--damage-model", default=None, help="Optional calibrated DamageReader .npz path.")
+    p_ds.add_argument("--target-fps", type=float, default=10.0, help="Target sampling FPS (<=0 reads every frame).")
+    p_ds.add_argument("--no-stocks", action="store_true", help="Disable self-templated stock counter.")
+    p_ds.add_argument("--no-signals", action="store_true", help="Disable splash and GAME! detectors.")
+    p_ds.add_argument("--gap-s", type=float, default=6.0, help="Non-gameplay HUD gap that ends a game segment.")
+    p_ds.add_argument("--min-game-s", type=float, default=15.0, help="Minimum game duration; shorter blips go to discarded.")
+    p_ds.add_argument("--localize-samples", type=int, default=40)
+    p_ds.add_argument("--min-free-gb", type=float, default=10.0, help="Disk-space guard before downloading URLs.")
+    p_ds.add_argument("--delete-video-after", action="store_true", help="Delete downloaded videos after extraction.")
+    p_ds.add_argument("--overwrite", action="store_true", help="Reprocess already-completed VODs.")
+
     return ap
 
 
@@ -385,6 +444,8 @@ def main(argv: list[str] | None = None) -> None:
         "read-stocks": cmd_read_stocks,
         "detect-kos": cmd_detect_kos,
         "eval-kos": cmd_eval_kos,
+        "localize": cmd_localize,
+        "build-dataset": cmd_build_dataset,
     }[args.cmd](args)
 
 
