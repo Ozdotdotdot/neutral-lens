@@ -1,0 +1,633 @@
+"""Synthetic tests for stage and fighter tracking, ledge departures, and review sheets."""
+
+import ast
+import json
+import pathlib
+
+import cv2
+import numpy as np
+import pytest
+
+from smash_vl.eval import review_clips
+from smash_vl.geometry import ScreenGeometry
+from smash_vl.readers import ledge, tracking
+from smash_vl.readers.ledge import (
+    OPTIONS,
+    OUTCOMES,
+    LedgeDepartureDetector,
+    LedgeDepartureEvent,
+    merge_ledge_streams,
+)
+from smash_vl.readers.tracking import (
+    FighterTracker,
+    MarkerDetection,
+    StageGeometry,
+    assign_pair,
+    detect_bubbles,
+    detect_tags,
+    observe_tracking,
+)
+from smash_vl.schema import Observation, StockLossEvent, read_jsonl, write_jsonl
+
+FPS = 30.0
+RED, BLUE = (40, 20, 225), (235, 140, 40)  # BGR, as on broadcast tags
+LEFT, RIGHT, DECK = 240.0, 1040.0, 430.0  # stage at zoom 1, canonical pixels
+
+
+# --------------------------------------------------------------------------- drawing
+
+
+def _world() -> np.ndarray:
+    """A big static scene: soft noise behind, and a textured deck with sharp ends."""
+    rng = np.random.default_rng(3)
+    noise = cv2.resize(rng.integers(60, 100, (45, 80, 3), dtype=np.uint8), (2560, 1440), interpolation=cv2.INTER_CUBIC)
+    x0, x1, y = int(LEFT) + 640, int(RIGHT) + 640, int(DECK) + 360
+    noise[y : y + 16, x0:x1] = (90, 190, 230)
+    noise[y + 16 : y + 90, x0:x1] = (30, 35, 70)
+    for _ in range(170):
+        cx, cy = int(rng.integers(x0 + 8, x1 - 8)), int(rng.integers(y + 26, y + 80))
+        cv2.circle(noise, (cx, cy), int(rng.integers(2, 6)), [int(rng.integers(80, 230))] * 3, -1)
+    return noise
+
+
+WORLD = _world()
+
+
+class Camera:
+    """Zoom about the picture centre, then shift."""
+
+    def __init__(self, zoom=1.0, dx=0.0, dy=0.0):
+        self.zoom, self.dx, self.dy = zoom, dx, dy
+
+    def __call__(self, x, y):
+        return 640 + self.zoom * (x - 640) + self.dx, 360 + self.zoom * (y - 360) + self.dy
+
+    def view(self):
+        a, b = 640 - self.zoom * 1280 + self.dx, 360 - self.zoom * 720 + self.dy
+        matrix = np.float32([[self.zoom, 0, a], [0, self.zoom, b]])
+        return cv2.warpAffine(WORLD, matrix, (1280, 720), flags=cv2.INTER_AREA)
+
+
+def draw_tag(img, x, y, colour, name="P1"):
+    """A dark name bar with white letters, and the triangle whose tip is at `(x, y)`."""
+    x, y = int(round(x)), int(round(y))
+    x0, x1, y0, y1 = max(0, x - 40), min(1280, x + 40), max(0, y - 42), max(0, y - 14)
+    img[y0:y1, x0:x1] = (0.45 * img[y0:y1, x0:x1]).astype(np.uint8)
+    (w, _), _ = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+    cv2.putText(img, name, (x - w // 2, y - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1, cv2.LINE_AA)
+    cv2.fillPoly(img, [np.int32([[x - 7, y - 8], [x + 7, y - 8], [x, y]])], colour)
+
+
+def draw_bubble(img, x, y, colour, radius=45):
+    cv2.circle(img, (x, y), radius, (150, 150, 150), -1)
+    cv2.circle(img, (x, y), radius, colour, 3)
+
+
+def scene(camera, p1=None, p2=None):
+    """`p1`, `p2` are world positions of the triangle tips; the first drawn may be covered."""
+    img = camera.view()
+    for world, colour, name in ((p1, RED, "Ana"), (p2, BLUE, "Bo7")):
+        if world is not None:
+            draw_tag(img, *camera(*world), colour, name)
+    return img
+
+
+def track(pictures, **options):
+    frames = ((n, n / FPS, picture) for n, picture in enumerate(pictures))
+    rows = list(observe_tracking(frames, ScreenGeometry.full(), **options))
+    assert [r.field for r in rows[:3]] == ["stage_ledges", "fighter_pos", "fighter_pos"]
+    return {"stage": rows[0::3], "left": rows[1::3], "right": rows[2::3]}
+
+
+def check_side(rows, truth, *, coverage, tol=6.0):
+    """Every answer must be right; `truth[n]` is the tip on screen, or None when not drawn."""
+    drawn = answered = 0
+    for row, want in zip(rows, truth, strict=True):
+        drawn += want is not None
+        if row.value is None:
+            assert row.status in ("unknown", "starting") and row.confidence is None
+            continue
+        assert want is not None, f"answer at {row.t} without a marker"
+        assert np.hypot(row.value["x"] - want[0], row.value["y"] - want[1]) <= tol, (row.t, row.value, want)
+        answered += 1
+    assert answered >= coverage * drawn, (answered, drawn)
+
+
+# ------------------------------------------------------------------------- detection
+
+
+def test_tags_are_told_from_look_alikes():
+    img = Camera().view()
+    draw_tag(img, 400, 300, RED)
+    draw_tag(img, 700, 250, BLUE)
+    cv2.circle(img, (200, 200), 8, RED, -1)  # an apple
+    cv2.fillPoly(img, [np.int32([[900, 210], [914, 210], [907, 202]])], RED)  # points up
+    img[560:575, 100:500] = BLUE  # a river
+    found = [d for d in detect_tags(img) if d.label >= 0.35]
+    found.sort(key=lambda d: d.x)
+    assert [d.side for d in found] == ["left", "right"]
+    for d, (x, y) in zip(found, [(400, 300), (700, 250)]):
+        assert abs(d.x - x) <= 2 and abs(d.y - y) <= 2
+
+
+def test_tags_at_the_picture_border():
+    for x, y in ((60, 9), (60, 40), (3, 300), (1277, 300), (100, 719)):
+        img = Camera().view()
+        draw_tag(img, x, y, RED)
+        assert all(0.0 <= d.label <= 1.0 for d in detect_tags(img))
+
+
+def test_bare_triangle_never_starts_a_track():
+    img = Camera().view()
+    cv2.fillPoly(img, [np.int32([[393, 292], [407, 292], [400, 300]])], RED)
+    # White sparks around it, but not where a name would be.
+    for x, y in ((385, 262), (398, 283), (408, 281), (415, 255), (391, 258)):
+        cv2.circle(img, (x, y), 2, (250, 250, 250), -1)
+    assert all(r.value is None for r in track([np.roll(img, n, axis=1) for n in range(8)])["left"])
+
+
+@pytest.mark.parametrize(("colour", "side"), [(RED, "left"), (BLUE, "right")])
+def test_offscreen_bubble(colour, side):
+    img = Camera().view()
+    draw_bubble(img, 600, 650, colour)
+    found = detect_bubbles(img)
+    assert [d.side for d in found] == [side]
+    assert abs(found[0].x - 600) <= 5 and abs(found[0].y - 650) <= 5
+    solid = Camera().view()
+    cv2.circle(solid, (600, 650), 45, colour, -1)
+    assert detect_bubbles(solid) == []
+
+
+def test_assignment_is_the_joint_optimum():
+    # Greedy would give track 0 its best detection and leave track 1 the terrible one.
+    assert assign_pair(np.array([[1.0, 2.0], [1.5, 50.0]]), skip=20.0) == [1, 0]
+    assert assign_pair(np.array([[1.0], [2.0]]), skip=20.0) == [0, None]
+    assert assign_pair(np.full((2, 2), np.inf), skip=20.0) == [None, None]
+    assert assign_pair(np.empty((2, 0)), skip=20.0) == [None, None]
+
+
+# -------------------------------------------------------------------------- tracking
+
+
+def test_identities_survive_crossings():
+    camera, pictures, truth = Camera(), [], {"left": [], "right": []}
+    for n in range(80):
+        # Two crossings, the second within a few pixels of height.
+        swing = 260 * np.cos(2 * np.pi * n / 80)
+        p1, p2 = (640 - swing, 330.0), (640 + swing, 318.0 + 0.1 * n)
+        pictures.append(scene(camera, p1, p2))
+        truth["left"].append(None if np.hypot(p1[0] - p2[0], p1[1] - p2[1]) < 45 else camera(*p1))
+        truth["right"].append(camera(*p2))
+    out = track(pictures)
+    check_side(out["right"], truth["right"], coverage=0.9)
+    for row, want, n in zip(out["left"], truth["left"], range(80)):
+        true_x = 640 - 260 * np.cos(2 * np.pi * n / 80)
+        if row.value is not None:  # Even while covered, an answer must be P1 and not P2.
+            assert abs(row.value["x"] - true_x) <= 7 and abs(row.value["y"] - 330) <= 7
+        elif want is not None:
+            assert n < 3 or abs(n - 20) < 12 or abs(n - 60) < 12
+    assert {r.meta["segment"] for r in out["left"] if r.value} == {1}
+    assert {r.meta["segment"] for r in out["right"] if r.value} == {1}
+
+
+def test_camera_zoom_keeps_fighters_and_ledges():
+    zooms = np.interp(np.arange(90), [0, 10, 40, 85, 90], [1.0, 1.0, 1.4, 0.85, 0.85])
+    pictures, truth, ledges = [], {"left": [], "right": []}, []
+    for n, zoom in enumerate(zooms):
+        camera = Camera(float(zoom))
+        p1, p2 = (480 + 1.5 * n, 350.0), (820 - 1.2 * n, 340.0)
+        pictures.append(scene(camera, p1, p2))
+        truth["left"].append(camera(*p1))
+        truth["right"].append(camera(*p2))
+        ledges.append((camera(LEFT, DECK), camera(RIGHT, DECK)))
+    out = track(pictures)
+    for side in ("left", "right"):
+        check_side(out[side], truth[side], coverage=0.95)
+        assert {r.meta["segment"] for r in out[side] if r.value} == {1}
+    good = [(r.value, want) for r, want in zip(out["stage"], ledges) if r.value]
+    assert len(good) >= 85
+    for value, (want_left, want_right) in good:
+        assert abs(value["left_ledge"][0] - want_left[0]) <= 10 and abs(value["right_ledge"][0] - want_right[0]) <= 10
+        assert abs(value["deck_y"] - want_left[1]) <= 24  # any edge of the 16 px front strip
+    # The place on the stage does not depend on the zoom.
+    for n in (8, 40, 80):
+        assert out["left"][n].value["stage_rel_x"] == pytest.approx((480 + 1.5 * n - 640) / 400, abs=0.03)
+
+
+def test_ko_and_respawn_start_a_new_segment_for_that_side_only():
+    camera, pictures, truth = Camera(), [], {"left": [], "right": []}
+    for n in range(100):
+        p1 = (500 + n, 340.0)
+        if n < 30:
+            p2 = (700 + 14.0 * n, 330.0 - 4 * n)
+        else:
+            p2 = None if n < 70 else (640.0, 180.0 + (n - 70))
+        pictures.append(scene(camera, p1, p2))
+        truth["left"].append(camera(*p1))
+        truth["right"].append(None if p2 is None else camera(*p2))
+    out = track(pictures)
+    check_side(out["left"], truth["left"], coverage=0.95)
+    check_side(out["right"], truth["right"], coverage=0.9)
+    assert [out["right"][n].meta["segment"] for n in (20, 99)] == [1, 2]
+    assert {r.meta["segment"] for r in out["left"] if r.value} == {1}
+    lost = out["right"][34]
+    assert lost.value is None and lost.status == "unknown" and "predicted" in lost.meta
+
+
+def test_fighter_leaving_the_screen_is_marked_offscreen():
+    pictures = []
+    for n in range(36):
+        img = scene(Camera(), (500, 340), (1100 + 9 * n, 300) if n < 15 else None)
+        if n >= 17:
+            draw_bubble(img, 1222, 300 + n, BLUE)
+        pictures.append(img)
+    out = track(pictures)["right"]
+    assert out[10].value["offscreen"] is False
+    last = out[-1].value
+    assert last["offscreen"] is True and last["near_ledge"] is None and last["stage_rel_x"] is None
+    assert abs(last["x"] - 1222) <= 6
+
+
+def test_ledge_out_of_view_is_extrapolated_and_said_so():
+    pictures, wants = [], []
+    for n in range(70):
+        dx = n % 2 - 420 * np.sin(np.pi * np.clip(n - 8, 0, 60) / 60)
+        camera = Camera(1.0, float(dx))
+        pictures.append(camera.view())
+        wants.append((camera(LEFT, DECK), camera(RIGHT, DECK)))
+    rows = track(pictures)["stage"]
+    away = [(r, w) for r, w in zip(rows, wants) if r.value and w[0][0] < -20]
+    assert len(away) > 25
+    for row, want in away:
+        assert row.value["visible"] == {"left": False, "right": True}
+        assert abs(row.value["left_ledge"][0] - want[0][0]) <= 24
+        assert row.confidence < rows[7].confidence
+    assert rows[-1].value["visible"] == {"left": True, "right": True}
+    assert abs(rows[-1].value["left_ledge"][0] - wants[-1][0][0]) <= 8
+
+
+def test_stage_is_unknown_without_a_stage_and_after_a_cut():
+    rng = np.random.default_rng(0)
+    menu = cv2.resize(rng.integers(150, 250, (9, 16, 3), dtype=np.uint8), (1280, 720), interpolation=cv2.INTER_CUBIC)
+    rows = track([np.roll(menu, 5 * n, axis=1) for n in range(3)] + [scene(Camera())])["stage"]
+    assert all(r.value is None and r.status == "unknown" for r in rows)
+    game = [Camera(1.0, float(n % 3)).view() for n in range(12)]
+    shots = [np.roll(menu, 5 * n, axis=1) for n in range(6)]
+    rows = track(game + shots)["stage"]
+    assert rows[11].value is not None
+    assert all(r.value is None for r in rows[12:])
+    nothing = StageGeometry.unknown()
+    assert nothing.status == "unknown" and nothing.confidence == 0.0 and nothing.to_value() is None
+
+
+def test_tracking_is_causal_and_ignores_repeated_pictures():
+    pictures = [scene(Camera(), (450 + 6 * n, 330), (800 - 6 * n, 300)) for n in range(24)]
+    full, part = track(pictures), track(pictures[:14])
+    for name, rows in part.items():
+        assert [r.to_dict() for r in rows] == [r.to_dict() for r in full[name][:14]]
+    # The same picture ten times is one piece of evidence: nothing may be confirmed by it.
+    rows = track([pictures[0]] * 10)
+    assert all(r.value is None for name in rows for r in rows[name])
+    assert {r.picture_id for r in rows["left"]} == {0} and rows["left"][5].meta["duplicate_frame"]
+
+
+def test_crop_geometry_gives_canonical_coordinates():
+    wide = []
+    for n in range(8):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[100:820, 300:1580] = scene(Camera(), (500 + 3 * n, 340), (800, 300 + n))
+        wide.append((n, n / FPS, frame))
+    rows = list(observe_tracking(wide, ScreenGeometry.from_crop("300,100,1280,720"), source_id="s"))
+    left = rows[-2]
+    assert left.screen_side == "left" and left.source_id == "s" and left.geometry_id == "crop"
+    assert abs(left.value["x"] - 521) <= 3 and abs(left.value["y"] - 340) <= 3
+
+
+def test_colour_decides_between_fighters_at_the_same_place():
+    tracker = FighterTracker()
+    for n in range(5):
+        found = [
+            MarkerDetection(600, 300, "left", "tag", 0.9, 0.9, 14),
+            MarkerDetection(602, 300, "right", "tag", 0.9, 0.9, 14),
+        ]
+        out = tracker.update(n / FPS, found)
+    assert out["left"][0].x == 600 and out["right"][0].x == 602
+    out = tracker.update(5 / FPS, found[1:])
+    assert out["left"][0] is None and out["right"][0].x == 602
+
+
+# ------------------------------------------------------------------- ledge departures
+
+GRAB, LEAVE = 1.0, 1.5
+HANG = (0.012, -0.045)  # beyond the corner, below the deck; as measured on real hangs
+
+
+def obs(t, side, field, value, *, status="ok", confidence=0.9, meta=None):
+    return Observation(
+        frame=round(t * FPS), t=round(t, 4), seen_since=None, screen_side=side, field=field, value=value,
+        confidence=confidence, status=status, why="synthetic", model_version="test", source_id="syn", meta=meta or {},
+    )  # fmt: skip
+
+
+def position(t, side, place, ledge_side="right", confidence=0.9):
+    if place is None:
+        return obs(t, side, "fighter_pos", None, status="unknown", confidence=None)
+    out, y = place
+    rel_x = (1 if ledge_side == "right" else -1) * (1 + 2 * out)
+    value = {"x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0, "offscreen": False, "near_ledge": None}
+    return obs(t, side, "fighter_pos", value | {"stage_rel_x": rel_x, "stage_rel_y": y}, confidence=confidence)
+
+
+def ramp(end_out, end_y, seconds):
+    """Straight from the hang to a place, then rest there."""
+
+    def path(dt):
+        share = min(1.0, dt / seconds)
+        return HANG[0] + share * (end_out - HANG[0]), HANG[1] + share * (end_y - HANG[1])
+
+    return path
+
+
+PATHS = {
+    "normal_getup": ramp(-0.07, -0.12, 0.4),
+    "roll": ramp(-0.21, -0.10, 0.5),
+    "jump": ramp(-0.03, -0.36, 0.35),
+    "getup_attack": ramp(-0.05, -0.11, 0.4),
+    "drop_aerial_or_regrab": lambda dt: (0.03 + 0.05 * dt, -0.045 + 0.5 * dt if dt < 0.3 else 0.105 - 1.2 * (dt - 0.3)),
+    "hit_on_ledge": ramp(0.5, -0.4, 0.3),
+    "unknown": lambda dt: None,
+}
+
+
+def ledge_rows(path, *, side="left", ledge_side="right", end=6.0, taken=(), dealt=(), blank=None, confidence=0.9):
+    """All rows of a scene: arrive, hang, leave along `path`. Hits are `(t, amount)`."""
+    rows, other = [], "right" if side == "left" else "left"
+    for n in range(int(end * FPS) + 1):
+        t = n / FPS
+        if t < GRAB:
+            place = (0.012 + 0.6 * (GRAB - t), -0.045 - 0.3 * (GRAB - t))
+        else:
+            place = HANG if t < LEAVE else path(t - LEAVE)
+        rows.append(obs(t, "global", "stage_ledges", {"deck_y": 430.0}))
+        rows.append(position(t, side, place, ledge_side, confidence))
+        rows.append(position(t, other, (-0.4, -0.12)))
+        for who, hits, start in ((side, taken, 40.0), (other, dealt, 60.0)):
+            if blank and who == side and blank[0] <= t < blank[1]:
+                rows.append(obs(t, who, "damage_pct", None, status="blank"))
+                continue
+            value = start + sum(a for at, a in hits if at <= t)
+            if blank and who == side and t >= blank[1]:
+                value = 0.0
+            rows.append(obs(t, who, "damage_pct", value))
+    return rows
+
+
+def stock_loss(t, side, decided_t):
+    return StockLossEvent(
+        t=t, seen_since=None, screen_side=side, stocks_before=3, stocks_after=2, confidence=0.9,
+        model_version="test", decided_t=decided_t,
+    )  # fmt: skip
+
+
+def decide(rows, *others):
+    events = list(LedgeDepartureDetector().process_stream(merge_ledge_streams(rows, *others)))
+    for e in events:
+        assert e.t_grab <= e.t_depart <= e.decided_t
+        assert e.observed_option in OPTIONS and e.outcome_2s in OUTCOMES
+    return events
+
+
+@pytest.mark.parametrize("option", OPTIONS)
+@pytest.mark.parametrize(("side", "ledge_side"), [("left", "right"), ("right", "left"), ("left", "left")])
+def test_every_option(option, side, ledge_side):
+    hits = {"getup_attack": {"dealt": [(LEAVE + 0.3, 9.0)]}, "hit_on_ledge": {"taken": [(LEAVE, 14.0)]}}
+    (e,) = decide(ledge_rows(PATHS[option], side=side, ledge_side=ledge_side, **hits.get(option, {})))
+    assert (e.observed_option, e.screen_side, e.ledge_side) == (option, side, ledge_side)
+    assert e.t_grab == pytest.approx(GRAB, abs=0.12)
+    assert e.t_depart == pytest.approx(LEAVE, abs=0.12)
+    assert e.hang_duration_s == pytest.approx(e.t_depart - e.t_grab, abs=2e-3)
+    assert e.decided_t >= e.t_depart + 2.0
+    assert e.outcome_2s == {"getup_attack": "hit_dealt", "hit_on_ledge": "hit_taken"}.get(option, "escaped_no_hit")
+    assert e.source_id == "syn" and (e.confidence <= 0.2) == (option == "unknown")
+
+
+def test_a_low_hop_that_comes_down_is_a_jump_but_standing_up_tall_is_not():
+    hop = ramp(-0.05, -0.18, 0.25)
+    (e,) = decide(ledge_rows(lambda dt: hop(dt) if dt < 0.4 else (-0.06, min(-0.09, -0.18 + 0.5 * (dt - 0.4)))))
+    assert e.observed_option == "jump"
+    (e,) = decide(ledge_rows(ramp(-0.05, -0.20, 0.4)))
+    assert e.observed_option == "normal_getup"
+
+
+def test_every_outcome():
+    getup = PATHS["normal_getup"]
+    late = LEAVE + 1.2
+    (e,) = decide(ledge_rows(getup, taken=[(late, 11.0)], dealt=[(late + 0.3, 5.0)]))
+    assert (e.outcome_2s, e.damage_taken_2s, e.damage_dealt_2s) == ("hit_taken", 11.0, 5.0)
+    (e,) = decide(ledge_rows(getup, taken=[(late + 0.3, 11.0)], dealt=[(late, 5.0), (late + 0.1, 4.0)]))
+    assert (e.outcome_2s, e.damage_taken_2s, e.damage_dealt_2s) == ("hit_dealt", 11.0, 9.0)
+    (e,) = decide(ledge_rows(getup, taken=[(LEAVE + 2.6, 11.0)]))
+    assert (e.outcome_2s, e.damage_taken_2s, e.damage_dealt_2s) == ("escaped_no_hit", 0.0, 0.0)
+    (e,) = decide(ledge_rows(getup, end=LEAVE + 1.3, dealt=[(late, 5.0)]))
+    assert e.outcome_2s == "interrupted_clip" and e.decided_t == pytest.approx(LEAVE + 1.3, abs=0.05)
+    assert e.damage_dealt_2s == 5.0 and e.observed_option == "normal_getup"
+
+
+def test_ko_is_waited_for_and_needs_no_reported_stock_loss():
+    fall = PATHS["drop_aerial_or_regrab"]
+    rows = ledge_rows(fall, end=9.0, blank=(LEAVE + 1.5, LEAVE + 5.0))
+    (e,) = decide(rows, [stock_loss(LEAVE + 1.5, "left", LEAVE + 3.0)])
+    # The loss was only known a second after the window closed: so was this event.
+    assert e.outcome_2s == "ko" and e.decided_t == pytest.approx(LEAVE + 3.0, abs=0.05)
+    assert e.meta["ko_evidence"] == "stock_loss"
+    (e,) = decide(rows)
+    assert e.outcome_2s == "ko" and e.meta["ko_evidence"] == "damage_reset"
+    assert e.decided_t == pytest.approx(LEAVE + 5.0, abs=0.05)
+    (e,) = decide(ledge_rows(PATHS["roll"]), [stock_loss(LEAVE + 1.0, "right", LEAVE + 1.4)])
+    assert e.outcome_2s == "escaped_no_hit" and e.meta["opponent_ko_t"] == LEAVE + 1.0
+
+
+def test_unreadable_damage_is_not_an_escape():
+    rows = [r for r in ledge_rows(PATHS["roll"]) if r.field != "damage_pct"]
+    (e,) = decide(rows)
+    assert e.outcome_2s == "interrupted_clip" and e.damage_taken_2s is None and e.damage_dealt_2s is None
+    assert e.meta["interrupted"] == "damage not readable" and e.observed_option == "roll"
+
+
+def test_a_gap_in_the_footage_closes_the_window():
+    rows = [r for r in ledge_rows(PATHS["roll"], end=9.0) if not LEAVE + 1.0 < r.t < LEAVE + 4.0]
+    (e,) = decide(rows)
+    assert e.outcome_2s == "interrupted_clip" and e.observed_option == "roll"
+
+
+def test_no_event_without_a_hang():
+    assert decide(ledge_rows(lambda dt: HANG)) == []  # Never leaves.
+    run = [position(n / FPS, "left", (0.3 - 0.02 * n, -0.05)) for n in range(40)]  # Flies through the zone.
+    stand = [position(n / FPS, "left", (-0.03, -0.12)) for n in range(40)]  # Stands at the edge.
+    assert decide(run) == [] and decide(stand) == []
+
+
+def test_uncertain_marker_gives_unknown():
+    (e,) = decide(ledge_rows(PATHS["roll"], confidence=0.2))
+    assert e.observed_option == "unknown"
+    # Tag hidden for most of the way: a roll and a getup would look the same.
+    (e,) = decide(ledge_rows(lambda dt: PATHS["roll"](dt) if dt < 0.1 or dt > 0.5 else None))
+    assert e.observed_option == "unknown" and e.meta["departure_seen"]
+    (e,) = decide(ledge_rows(PATHS["unknown"]))
+    assert not e.meta["departure_seen"]
+
+
+def test_short_hole_in_a_hang_is_one_hang_and_regrab_is_recorded():
+    rows = [r for r in ledge_rows(PATHS["jump"]) if r.field != "fighter_pos" or not 1.2 < r.t < 1.35]
+    (e,) = decide(rows)
+    assert e.t_grab == pytest.approx(GRAB, abs=0.12)
+
+    def regrab(dt):
+        return PATHS["drop_aerial_or_regrab"](dt) if dt < 0.42 else (HANG if dt < 1.0 else PATHS["roll"](dt - 1.0))
+
+    first, second = decide(ledge_rows(regrab, end=8.0))
+    assert first.observed_option == "drop_aerial_or_regrab" and first.meta["regrab_t"] == second.t_grab
+    assert second.observed_option == "roll"
+
+
+def test_a_wobble_of_the_estimate_does_not_split_a_hang():
+    rows = ledge_rows(PATHS["jump"])
+    wobbly = [
+        position(r.t, "left", (HANG[0] + 0.05, HANG[1])) if r.field == "fighter_pos" and r.screen_side == "left"
+        and 1.28 < r.t < 1.32 else r
+        for r in rows
+    ]  # fmt: skip
+    assert wobbly != rows
+    (e,) = decide(wobbly)
+    assert (e.t_grab, e.t_depart, e.observed_option) == ((whole := decide(rows)[0]).t_grab, whole.t_depart, "jump")
+
+
+def test_ledge_detector_is_causal():
+    rows = ledge_rows(PATHS["getup_attack"], dealt=[(LEAVE + 0.3, 9.0)])
+    detector, seen = LedgeDepartureDetector(), []
+    for row in rows:
+        for e in detector.push(row):
+            assert e.decided_t == pytest.approx(row.t, abs=1e-3)
+            seen.append(e)
+    assert len(seen) == 1 and detector.flush() == []
+    # What comes after the decision cannot have changed it.
+    known = [r for r in rows if r.t <= seen[0].decided_t + 1e-3]
+    again = LedgeDepartureDetector()
+    assert [e for r in known for e in again.push(r)] == seen
+    with pytest.raises(ValueError, match="merge_ledge_streams"):
+        detector.push(rows[0])
+
+
+def test_event_jsonl_round_trip(tmp_path):
+    events = decide(ledge_rows(PATHS["getup_attack"], dealt=[(LEAVE + 0.3, 9.0)]))
+    assert write_jsonl(tmp_path / "e.jsonl", events) == 1
+    assert [LedgeDepartureEvent.from_dict(r) for r in read_jsonl(tmp_path / "e.jsonl")] == events
+    with pytest.raises(ValueError, match="unknown option"):
+        LedgeDepartureEvent.from_dict({**events[0].to_dict(), "observed_option": "pressed_shield"})
+
+
+def test_from_pictures_to_a_ledge_event():
+    """The whole way: drawn frames, tracking, then the ledge detector."""
+
+    def tip(t):
+        out, y = (0.012 + 0.5 * max(0.0, 0.4 - t), -0.04) if t < 0.9 else PATHS["roll"](t - 0.9)
+        return RIGHT + 800 * out, DECK + 800 * y
+
+    pictures = [scene(Camera(1.0 + 0.002 * n), tip(n / FPS), (600.0, 330.0)) for n in range(95)]
+    out = track(pictures)
+    assert out["left"][20].value["near_ledge"] == "right" and out["right"][20].value["near_ledge"] is None
+    rows = [r for n in range(95) for r in (out["stage"][n], out["left"][n], out["right"][n])]
+    damage = [obs(n / FPS, side, "damage_pct", 30.0) for n in range(95) for side in ("left", "right")]
+    (e,) = decide(rows, damage)
+    assert (e.screen_side, e.ledge_side, e.observed_option, e.outcome_2s) == ("left", "right", "roll", "escaped_no_hit")
+    assert e.t_depart == pytest.approx(0.9, abs=0.12)
+
+
+# ---------------------------------------------------------------------------- review
+
+
+@pytest.fixture
+def video(tmp_path):
+    path = tmp_path / "set.avi"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 20.0, (320, 180))
+    assert writer.isOpened()
+    for n in range(100):  # Five seconds; brightness tells the time.
+        writer.write(np.full((180, 320, 3), 20 + 2 * n, np.uint8))
+    writer.release()
+    return path
+
+
+def _event(t, **changes):
+    base = dict(
+        t_grab=t - 0.5, t_depart=t, decided_t=t + 2, screen_side="left", ledge_side="right", hang_duration_s=0.5,
+        observed_option="roll", outcome_2s="escaped_no_hit", damage_taken_2s=0.0, damage_dealt_2s=0.0,
+        confidence=0.8, model_version="v", source_id="<b>x</b>",
+    )  # fmt: skip
+    return LedgeDepartureEvent(**{**base, **changes})
+
+
+def test_review_export(video, tmp_path):
+    events = [_event(4.0, screen_side="right"), stock_loss(1.5, "left", 2.0), _event(2.0)]
+    out = tmp_path / "review"
+    done = review_clips.export_review(video, events, out, clips=False, title="A & <B>")
+    assert done["events"] == 3 and len(done["strips"]) == 3 and done["clips"] == []
+
+    strip = cv2.imread(str(done["strips"][1]))  # the event at 2.0 s
+    w, h = review_clips.TILE
+    assert strip.shape == (h + review_clips.CAPTION_H, 5 * w, 3)
+    for n, t in enumerate((1.5, 2.0, 2.3, 2.8, 3.8)):
+        assert float(strip[h // 2, n * w + w // 2].mean()) == pytest.approx(20 + 2 * 20 * t, abs=5)
+    assert strip[h // 2 - 40 : h // 2 - 30, 4 * w + 5 : 5 * w - 5].min() > 100
+    past_end = cv2.imread(str(done["strips"][2]))  # 4.0 + 1.8 s lies after the end
+    assert past_end[20:60, 4 * w + 5 : 5 * w - 5].max() == 0
+
+    rows = read_jsonl(done["annotations"])
+    assert [r["event_type"] for r in rows] == ["stock_loss", "ledge_departure", "ledge_departure"]
+    for row in rows:
+        assert row["clip_valid"] is None and row["observed_option"] is None and row["outcome_2s"] is None
+    assert rows[1]["predicted"] == {"observed_option": "roll", "outcome_2s": "escaped_no_hit", "confidence": 0.8}
+    assert len({r["event_id"] for r in rows}) == 3
+
+    page = done["html"].read_text(encoding="utf-8")
+    assert page.count("<article") == 3 and page.count("data:image/jpeg;base64,") == 3
+    assert "http://" not in page and "https://" not in page and "<b>x</b>" not in page and "A &amp; &lt;B&gt;" in page
+    for name in ("clip_valid", "observed_option", "outcome_2s"):
+        assert f'data-field="{name}"' in page
+    assert all(f'value="{x}"' in page for x in (*OPTIONS, *OUTCOMES))
+    embedded = page.split('id="rows">')[1].split("</script>")[0]
+    assert json.loads(embedded) == rows
+
+
+@pytest.mark.skipif(review_clips.shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_review_clip_covers_the_event(video, tmp_path):
+    done = review_clips.export_review(video, [_event(2.0)], tmp_path / "r")
+    (clip,) = done["clips"]
+    reader = cv2.VideoCapture(str(clip))
+    seconds = reader.get(cv2.CAP_PROP_FRAME_COUNT) / reader.get(cv2.CAP_PROP_FPS)
+    ok, first = reader.read()
+    reader.release()
+    assert ok and seconds == pytest.approx(4.0, abs=0.15)
+    assert float(first.mean()) == pytest.approx(20 + 2 * 20 * 0.5, abs=6)
+    assert f"clips/{clip.name}" in done["html"].read_text(encoding="utf-8")
+
+
+def test_review_works_without_ffmpeg_and_from_the_command_line(video, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(review_clips.shutil, "which", lambda name: None)
+    write_jsonl(tmp_path / "events.jsonl", [_event(2.0), stock_loss(3.0, "right", 3.5)])
+    args = ["--video", str(video), "--events", str(tmp_path / "events.jsonl"), "--out", str(tmp_path / "r")]
+    assert review_clips.main(args) == 0
+    assert "2 events, 0 clips" in capsys.readouterr().out
+    assert "<video" not in (tmp_path / "r" / "review.html").read_text(encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        review_clips.export_review(tmp_path / "missing.mp4", [], tmp_path / "r")
+
+
+# ------------------------------------------------------------------------- isolation
+
+
+def test_m3_readers_import_no_telemetry():
+    for module in (tracking, ledge):
+        tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
+        names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+        names += [f"{n.module}.{a.name}" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names]
+        assert not {p for name in names for p in name.split(".")} & {"eval", "truth", "card", "fight"}
