@@ -10,6 +10,13 @@ import time
 
 import numpy as np
 
+from smash_vl.coach import (
+    answer_question,
+    format_coaching_json,
+    format_coaching_markdown,
+    summarize_vod,
+    to_dict as coach_to_dict,
+)
 from smash_vl.dataset import DatasetConfig, build_dataset
 from smash_vl.eval.damage_metrics import DamageTruth, report_damage
 from smash_vl.eval.metrics import match_stock_losses, report_timer
@@ -336,6 +343,30 @@ def cmd_build_dataset(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2))
 
 
+def cmd_coach(args: argparse.Namespace) -> None:
+    summary = summarize_vod(args.vod_dir)
+    if args.ask:
+        ans = answer_question(summary, args.ask)
+        if args.fmt == "json":
+            text = json.dumps(coach_to_dict(ans), indent=2) + "\n"
+        else:
+            lines = [f"# {ans.intent}: {ans.question}", ""]
+            for st in ans.statements:
+                cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
+                lines.append(f"- {st.text}" + (f" ({cites})" if cites else ""))
+            if ans.notes:
+                lines.append("")
+                lines.extend(f"> {n}" for n in ans.notes)
+            text = "\n".join(lines) + "\n"
+    else:
+        text = format_coaching_json(summary) if args.fmt == "json" else format_coaching_markdown(summary)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        print(text, end="")
+
+
 def _add_geometry_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corners", help="Switch webcam 4-corner file (ffmpeg perspective format).")
     parser.add_argument("--crop", help="Tournament overlay gameplay box: 'x,y,w,h'.")
@@ -430,6 +461,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--delete-video-after", action="store_true", help="Delete downloaded videos after extraction.")
     p_ds.add_argument("--overwrite", action="store_true", help="Reprocess already-completed VODs.")
 
+    p_coach = sub.add_parser("coach", help="Generate a grounded coaching brief or answer a cited question on a processed VOD folder.")
+    p_coach.add_argument("vod_dir", help="Processed VOD directory (e.g. data/tournament_dataset_v2/out/vods/bobc8_001).")
+    p_coach.add_argument("--ask", default=None, help="Optional coaching question (e.g. 'biggest runs', 'early KOs', 'won vs lost').")
+    p_coach.add_argument("--fmt", choices=("markdown", "json"), default="markdown")
+    p_coach.add_argument("--out", default=None, help="Optional output file path (defaults to stdout).")
+
     return ap
 
 
@@ -446,6 +483,7 @@ def main(argv: list[str] | None = None) -> None:
         "eval-kos": cmd_eval_kos,
         "localize": cmd_localize,
         "build-dataset": cmd_build_dataset,
+        "coach": cmd_coach,
     }[args.cmd](args)
 
 
