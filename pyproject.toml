@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "smash-visual-language"
+version = "0.1.0"
+description = "Video-only Smash Bros. Ultimate HUD, state, and coaching observation pipeline."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "opencv-python-headless>=4.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+smash-vl = "smash_vl.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/smash_vl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,29 @@
+# Python / environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Private media, game telemetry, calibration weights, and extracted frames
+# Rule: keep source footage, player names, private Switch telemetry, and game assets out of Git.
+data/
+private/
+artifacts/
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.webm
+*.mgc
+*.npz
+*.jsonl
+*.csv
+*.png
+*.jpg
+*.jpeg
+!assets/*.svg
+!assets/*.png
