@@ -209,7 +209,7 @@ python -m smash_vl.eval.review_clips --video V.mp4 --events events.jsonl --out d
 
 The first sheet from real footage holds the eight events above, the false one included:
 
-`/home/ozair/.t3/projects/smash-visual-language/data/review_dev_evo/review.html`
+`data/review_dev_evo/review.html`
 
 `data/` is gitignored, and the output must stay there because it holds footage. Each event gets a strip (grab, departure, +0.3, +0.8, +1.8 s), a clip from 1.5 s before to 2.5 s after the departure, and three separate answers: `clip_valid`, `observed_option`, `outcome_2s`. Predictions stay folded away until opened. "Save annotations.jsonl" exports the answers.
 

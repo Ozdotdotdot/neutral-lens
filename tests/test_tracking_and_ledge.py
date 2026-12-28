@@ -943,7 +943,7 @@ def test_review_server_serves_media_and_autosaves_annotations(video, tmp_path):
         updated = [{**rows[0], "clip_valid": True, "observed_option": "drop_double_jump", "outcome_2s": "hit_dealt", "notes": "spiked"}]
         post = urllib.request.Request(
             f"{base}/api/annotations",
-            data=json.dumps({"reviewer": "ozair", "rows": updated}).encode("utf-8"),
+            data=json.dumps({"reviewer": "reviewer1", "rows": updated}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )

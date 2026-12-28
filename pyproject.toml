@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "smash-visual-language"
+name = "neutral-lens"
 version = "0.1.0"
-description = "Video-only Smash Bros. Ultimate HUD, state, and coaching observation pipeline."
+description = "Watch the match. See who won neutral and why. Video-only Smash Bros. Ultimate HUD, tracking, and grounded coaching pipeline."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -20,6 +20,7 @@ dev = [
 ]
 
 [project.scripts]
+neutral-lens = "smash_vl.cli:main"
 smash-vl = "smash_vl.cli:main"
 
 [tool.hatch.build.targets.wheel]
