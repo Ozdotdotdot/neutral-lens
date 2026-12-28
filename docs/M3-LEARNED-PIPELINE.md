@@ -1,28 +1,41 @@
 # M3 v3: a Learned Fighter and Ledge Detector
 
-*Written 2026-12-27. **No model has been trained yet.** This describes the exporter and the evaluation harness that exist now, what they showed on the three DEV clips, and the plan for training. Yields and speeds are measured. Training settings and gates are proposals.*
+*Written 2026-12-27, updated the same day with the export modes, the trainer, and the ONNX reader. **No model has been trained on real footage yet.** Training and reading were tried from end to end on drawn scenes only. Yields and speeds are measured. Training settings and gates are proposals.*
 
 ## Verdict
 
-- **The strict auto-labels are clean but far too few.** The three DEV clips (about 7 minutes) give 24, 0 and 2 pictures. The clip with none is `dev_ceo`, the stage we most need.
+- **The strict auto-labels are far too few, and not quite clean.** The three DEV clips (about 7 minutes) give 24, 0 and 2 pictures. The clip with none is `dev_ceo`, the stage we most need.
 - **The stage is the bottleneck, not the fighters.** Both tags are clearly read in 947, 392 and 1,014 pictures of the same clips, but the stage is mostly unknown there.
 - **So auto-labels alone will not fix the hard stages.** M3 v2 cannot label what it cannot see. About 300 to 500 pictures labelled by hand, chosen from stages where v2 fails, are needed for ledges.
 - **Hiding the tags teaches where a fighter is, not which one.** Player identity has to come from the last readable tag and from tracking.
-- **Speed on `debian` is just enough:** YOLO11n-pose at 640×384 takes 26 to 32 ms with 4 threads and 81 to 91 ms with one.
+- **So fighters and ledges get a model each.** `--mode fighters` ignores the stage and gives 72, 27 and 71 pictures from the same clips instead of 24, 0 and 2. `--mode stage` ignores the fighters.
+- **`--mode stage` does not fix the hard stages.** It gives 43, 0 and 1. On `dev_ceo` and `dev_kag` most stage locks of M3 v2 were wrong, and are now left out. Ledges there need labels by hand.
+- **No AGPL code.** The trainer uses PyTorch and Torchvision (BSD-3-Clause), and the ONNX file runs in OpenCV. Nothing is added to what this project installs.
+- **Speed on `debian`:** 23 ms per picture with 4 threads, 47 ms with one, from picture to detections. The network runs only while a tag is missing.
 
 ## 1. What exists now
 
 | File | Role |
 |---|---|
 | `src/smash_vl/m3/pseudo_label.py` | Exports pictures and labels where M3 v2 is sure, with tag-free close-zoom copies |
+| `src/smash_vl/m3/train_detector.py` | Trains the detector and exports it to ONNX. Needs PyTorch only when it runs |
+| `src/smash_vl/readers/learned_tracking.py` | Runs the ONNX file, and joins its bodies and ledges with the tags of M3 v2 |
 | `src/smash_vl/m3/eval_m3.py` | Scores any tracker's rows and ledge events against truth |
-| `tests/test_m3_pipeline.py` | Synthetic tests of both |
+| `tests/test_m3_pipeline.py`, `tests/test_m3_learned_detector.py` | Synthetic tests. They need neither PyTorch nor weights |
 
-Nothing here changes M3 v2, and no ML package was added to the project.
+Nothing here changes what M3 v2 answers, and no ML package was added to the project.
 
 ### Which pictures are exported
 
-All of these must hold, also in the pictures just before and after:
+| `--mode` | Must be sure | Classes | Files |
+|---|---|---|---|
+| `joint` (default) | both fighters and the stage | `p1_fighter`, `p2_fighter`, `left_ledge`, `right_ledge` | `coco/{train,val,val_zoom}.json` |
+| `fighters` | both fighters | `fighter` (`--no-merge-fighters` for two) | `coco/instances_{train,val,val_zoom,test,test_zoom}.json` |
+| `stage` | the stage | `ledge_left`, `ledge_right` | the same |
+
+All modes also write YOLO text files. Do not use a `fighters` export to train ledges: a visible ledge has no label in it.
+
+In `joint` mode all of these must hold, also in the pictures just before and after. The other modes drop the rules about what they ignore:
 
 - both name tags are read (`label` ≥ 0.6, confidence ≥ 0.75). Followed bodies and off-screen bubbles never count;
 - the stage is locked with at least one ledge in view. A ledge that is not in view must lie **outside** the picture, and both must have been seen within 2 s. It then gets no label, and nothing visible is left unlabelled;
@@ -40,7 +53,26 @@ All of these must hold, also in the pictures just before and after:
 | Passed | 299 | 4 | 22 |
 | **Kept, at least 0.5 s apart** | **24** | **0** | **2** |
 
-I looked at 13 exported pictures (12 from `dev_evo`, one from `dev_kag`) and their zoomed copies. The labels were on the right fighters and ledges. In one, the fighter was hidden behind the HUD; the HUD rule was added for it. This is a small check on tuned clips, not a measured label accuracy.
+**With `--mode fighters`**, the stage rows of this table fall away:
+
+| `--mode fighters` | `dev_evo` | `dev_ceo` | `dev_kag` |
+|---|---:|---:|---:|
+| Single pictures with both tags clear, at least 0.5 s apart | 112 | 69 | 93 |
+| The same, and also clear in the pictures before and after | 78 | 32 | 78 |
+| **Kept: each tag also proved not to be scenery** | **72** | **27** | **71** |
+
+These are about 6.5 times as many as in `joint` mode. The factor of 11 given earlier counted single pictures.
+
+Two things are weaker without a stage:
+
+- **The size of the box is a guess**, because the zoom is unknown. Such annotations carry `"attributes": {"size_known": false}`. The trainer then learns the place and leaves the size out. The place is as exact as ever, since it is the tip of the tag.
+- **Scenery that looks like a tag** has no stage to be fixed to. The first version of this mode labelled the blue crystals of `dev_ceo` twice, and the song title above a house in `dev_evo` once: 3 wrong labels among 374 that I looked at one by one. So in this mode each tag must now have moved by itself, by 0.01 stage widths since its track began, and its triangle must once have been 12 px wide. That removes all three and 9 % of the pictures. **The two limits were set on these same errors**, so other stages may still slip through: look at a sample of every new broadcast.
+
+**With `--mode stage`** the first version gave 90, 6 and 9 pictures. All that I looked at from `dev_evo` were right. Of the 15 from the other two clips, most were wrong: M3 v2 had locked on to lines inside the deck or along the HUD, mostly with a confidence of 0.86 to 1.0. No such lock lasted longer than 1.0 s. So the lock must now have held for 1.2 s. That leaves **43, 0 and 1**. I looked at all 44, reduced in size, and saw no wrong corner. This limit, too, was set on the clips it was checked on.
+
+**`joint` mode has the same weakness and was left as it is.** One of its two pictures from `dev_kag` has both ledges in the wrong place. Look through a joint export before training on it.
+
+In an earlier check of `joint` mode I looked at 13 exported pictures (12 from `dev_evo`, one from `dev_kag`) and their zoomed copies. The labels were on the right fighters and ledges. In one, the fighter was hidden behind the HUD; the HUD rule was added for it. This is a small check on tuned clips, not a measured label accuracy.
 
 **What to expect from the full dataset:** v1 and v2 now hold 95 segments and 4.6 h of gameplay. At the DEV rate that is on the order of 1,000 pictures, nearly all from stages with a plain deck edge. The rate differs too much between three clips for a better estimate.
 
@@ -52,6 +84,14 @@ I looked at 13 exported pictures (12 from `dev_evo`, one from `dev_kag`) and the
 | `left_ledge`, `right_ledge` | 0.10 stage widths square, centred on the point | end of the deck's front edge |
 
 The points are the ones M3 v2 reports, so both can be scored against the same truth. The fighter box has a fixed size: it is not a tight outline of the character.
+
+### Splits
+
+A whole set goes to one split and never moves. `fighters` and `stage` also hold out 10 % of the sets as `test` (`--test-fraction`).
+
+- Give videos of one set or one broadcast the same `"group"` in the manifest. They then share a split. The exporter cannot see by itself that two videos belong together.
+- `"split": "test"` in the manifest puts a video there. `held...` and `gold...` still stop the export.
+- The labels of `test` are M3 v2's own. It can compare two models. It is **not** the gold set of section 5.
 
 ### The close-zoom trick
 
@@ -84,7 +124,17 @@ nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv
 df -h ~ ; free -h ; uv --version
 ```
 
-**Measured inference on `debian`** (YOLO11n-pose, 4 classes, 1 point, 2.65 M parameters; median of 30 runs, network only):
+**Measured on `debian`**: this network at 640×384 in OpenCV 5.1, one class, untrained weights, median of 30 runs, network only:
+
+| Maps | 1 thread | 4 threads |
+|---|---:|---:|
+| **stride 8, 64 channels (default)** | 44 ms | **17.5 ms** |
+| stride 4, 48 channels | 71 ms | 24.5 ms |
+| stride 4, 64 channels | 98 ms | 32 ms |
+
+Scaling the picture and finding the peaks adds 3 to 5 ms. ResNet-18 at stride 4 took about 510 and 165 ms while other work was running.
+
+Before that, YOLO11n-pose (AGPL-3.0, no longer used here; 4 classes, 1 point, 2.65 M parameters) was measured the same way:
 
 | Input | Threads | OpenCV DNN | ONNX Runtime | OpenVINO |
 |---|---:|---:|---:|---:|
@@ -93,22 +143,57 @@ df -h ~ ; free -h ; uv --version
 | 960×544 | 1 | 195 ms | 173 ms | 176 ms |
 | 960×544 | 4 | 65 ms | 63 ms | 54 ms |
 
-The weights were untrained, which does not affect speed. Decoding the video and M3 v2 itself (about 50 ms per picture) come on top. **30 pictures per second therefore needs 4 threads and leaves no room.** Run the network on every second or third picture and let the tracker fill in between. OpenCV can run the ONNX file, so no new runtime dependency is needed.
+The weights were untrained, which does not affect speed. Decoding the video and M3 v2 itself (about 50 ms per picture) come on top. **30 pictures per second is therefore not reached while the network runs on every picture.** The hybrid tracker runs it only while a tag is missing. Running it on every second picture is not built.
 
 ## 3. Architecture
 
 ```text
-picture ─┬─ detector, every 2nd or 3rd picture ─ fighters without a name, ledge corners
-         ├─ tag reader of M3 v2 ─ P1 / P2 where a tag is readable
-         └─ optical flow of M3 v2 ─ camera motion
-                    └─ two-fighter tracker ─ fighter_pos, stage_ledges ─ LedgeDepartureDetector (unchanged)
+picture ─┬─ tag reader of M3 v2 ─ P1 / P2 where a tag is readable ──────────┐
+         ├─ fighters.onnx, only while a tag is missing ─ bodies, no names ──┤
+         │                                              HybridFighterTracker ─ fighter_pos
+         ├─ deck finder of M3 v2 ─ stage, camera motion ────────────────────┤
+         └─ stage.onnx, only while the deck is unknown ─ both ledges ───────┘
+                                              HybridStageTracker ─ stage_ledges
+                       both rows ─ LedgeDepartureDetector (unchanged)
 ```
 
-**Detector:** YOLO11n-pose, one point per object, 640×384. YOLOv8n-pose is an equal choice.
+### The network
 
-**Train with `--merge-fighters` first**, which writes one class `fighter`. With its tag hidden, P1 looks like P2: in a mirror match nothing in the picture tells them apart, and in other matches the network could only learn which character was P1 in our few sets. Identity then comes from tags (49 of 50 right in the hand check of v2), carried through gaps by position, motion and colour. The default four classes are kept as the comparison. Prefer them only if they swap less in crossings without tags.
+A CenterNet: MobileNetV3-Small, two upsampling steps with skip connections (three for stride 4), and one 3×3 and one 1×1 convolution for each of two outputs. About 1.03 M parameters.
 
-**Licence.** Ultralytics is AGPL-3.0, and its authors apply that to trained weights too. This repository is MIT. Private experiments are unaffected, but decide before publishing weights or shipping code that imports it. The COCO files let the same data train an Apache-2.0 model such as YOLOX-Nano or RTMPose instead.
+- **One output**, `1 × (classes + 4) × 48 × 80`: a score map per class, log width, log height, and the offset inside the cell.
+- **The peak lies on the point M3 reports**: the tip of the tag, or the ledge corner. It is not the middle of the box as in the original CenterNet, so a guessed box size cannot shift it.
+- **No NMS in the graph.** A peak is the highest of its 3×3 cells, found in NumPy.
+- **Opset 13, standard operators only**: Conv, Relu, HardSigmoid, GlobalAveragePool, Mul, Add, Resize, Sigmoid, Concat. HardSigmoid, GlobalAveragePool, and Mul come from MobileNetV3 itself. The exporter runs the file in OpenCV and stops if it differs from PyTorch by 0.001 or more. In trials the difference was below 0.00001.
+- The picture is *stretched* to 640×384. `<model>_meta.json` holds this, the normalization, the classes, the hashes of the splits, and the hash of the ONNX file. The reader refuses a file whose hash does not match.
+- `--stride 4` gives maps twice as fine, and `--backbone resnet18` a larger network that is too slow for `debian`.
+
+### Who is who
+
+The network finds bodies without names. With its tag hidden, P1 looks like P2, and in a mirror match nothing in the picture tells them apart. So `HybridFighterTracker` does it:
+
+1. **A readable tag always wins.** Under it, the colours of the body are learned.
+2. **When the tag goes**, the body that continues the track keeps the name: by distance, overlap, and colours. These rows have status `weak` and `meta["source"] = "learned_body"`.
+3. **After two bodies touch**, colours must confirm the names. Until they do, both are `unknown`. If they say the names are the wrong way round, the tracks are swapped back.
+4. **In a mirror match with the same costume** the colours never decide. Both stay `unknown` until one tag is back.
+5. **A lost body** is picked up again only by its colours, three pictures in a row, and at most 15 s after its last tag.
+6. **When the tag returns** next to the body, it takes over in the same picture and on the same segment.
+
+The confidence of these rows is the score of the network, **not** a calibrated chance of being right. The colour margin (0.15) was set on drawn scenes. Both need real footage.
+
+With only one ledge detected the stage stays `unknown`, because its width is not known.
+
+### Licence
+
+| Part | Licence |
+|---|---|
+| This repository | MIT |
+| PyTorch, Torchvision (training only) | BSD-3-Clause |
+| OpenCV 5 (running) | Apache-2.0 |
+| ONNX package (export only) | Apache-2.0 |
+| Ultralytics | AGPL-3.0: **not used**, and a test checks that it is not imported |
+
+**One thing to decide before publishing weights.** By default training starts from Torchvision's ImageNet weights. Torchvision says that such weights may carry terms from their data, and ImageNet is offered for non-commercial research. `--weights none` avoids the question, but needs more pictures. `model_meta.json` records which was used in `pretrained`. The footage itself is not ours either.
 
 ## 4. Training recipe
 
@@ -122,45 +207,62 @@ picture ─┬─ detector, every 2nd or 3rd picture ─ fighters without a name
 | Reviewed ledge events (`review_clips`) | scoring events | position labels: they contain none |
 | Switch recordings with `m3_truth.csv` | final check of positions and ledge events | training |
 
-1. **Download the sets again.** The dataset builder deleted the videos. 32 sets need about 6 GB.
-2. Point a manifest at the files. Set `split` to `train` or `val`, or leave it to be assigned. A `split` with `test`, `held` or `gold` in it stops the export.
+1. **Use the archive on `/srv`**, or download the sets again. The dataset builder deletes its videos.
+2. Point a manifest at the files. Set `split`, or leave it to be assigned, and set `group` for videos that belong together:
+
+```json
+[{"vod_id": "major1_03", "path_or_url": "/srv/.../a.mp4", "group": "major1"}]
+```
 
 ```bash
-OPENBLAS_NUM_THREADS=1 uv run python -m smash_vl.m3.pseudo_label \
-  --manifest data/m3_sources.json --dataset data/tournament_dataset_v1/out \
-  --out data/m3_train --merge-fighters
+export OPENBLAS_NUM_THREADS=1
+uv run python -m smash_vl.m3.pseudo_label --mode fighters \
+  --manifest data/m3_sources.json --dataset data/tournament_dataset_v1/out --out data/m3_fighters
+uv run python -m smash_vl.m3.pseudo_label --mode stage \
+  --manifest data/m3_sources.json --dataset data/tournament_dataset_v1/out --out data/m3_stage
 ```
 
 `--dataset` limits the export to games and reuses the crop that was found. The export takes about twice the length of the video (measured with four running side by side). It can be interrupted and repeated, but use one process per output folder. A set never changes its split. The same set under two `vod_id`s would leak, and the exporter cannot see that.
 
-3. **Label 300 to 500 pictures by hand** from stages where v2 finds no deck. Use CVAT or Label Studio with the same classes. Fixed box sizes matter less here than exact points.
-4. **Decide on a fighters-only set.** Pictures with both tags read but no stage are about 11 times as frequent (288 against 26 at least 0.5 s apart), on every DEV clip. They cannot be used now: the box size comes from the stage, and an unlabelled ledge would be learned as background. Training them needs a separate fighter network, or a loss that ignores the ledge classes.
+3. **Label 300 to 500 pictures by hand** from stages where v2 finds no deck. Use CVAT or Label Studio with the same classes. Fixed box sizes matter less here than exact points. The trainer reads only `coco/instances_*.json` and `images/`: add the pictures and labels there, each with its `vod_id` and `group`.
 
 ### Step 2: train, on `workstation`
 
-In an environment of its own, outside this repository:
+In an environment of its own. Copy the two export folders and this repository there first. Pick the PyTorch build for the installed CUDA version.
 
 ```bash
-uv venv ~/m3-train && source ~/m3-train/bin/activate && uv pip install ultralytics onnx
-yolo pose train model=yolo11n-pose.pt data=data/m3_train/dataset.yaml imgsz=640 \
-  epochs=150 patience=30 batch=32 fliplr=0 hsv_h=0.005 degrees=0 scale=0.3 close_mosaic=20 seed=0
-yolo pose val model=best.pt data=data/m3_train/dataset.yaml split=val     # wide camera, tags on
-yolo pose val model=best.pt data=data/m3_train/dataset.yaml split=test    # the same, zoomed, tags off
-yolo export model=best.pt format=onnx imgsz=384,640
+uv venv ~/m3-train && source ~/m3-train/bin/activate
+uv pip install torch torchvision onnx -e .
+python -m smash_vl.m3.train_detector --dataset data/m3_fighters --out data/runs/fighters \
+  --epochs 60 --batch 16 --seed 0 --export-onnx data/models/fighters.onnx
+python -m smash_vl.m3.train_detector --dataset data/m3_stage --out data/runs/stage \
+  --epochs 60 --batch 16 --seed 0 --export-onnx data/models/stage.onnx
 ```
 
-- **`fliplr=0` is required.** YOLO mirrors the picture but does not turn a left ledge into a right one.
-- **`hsv_h` stays small**, because red and blue mean something with four classes.
-- **`kpt_oks_sigmas: [0.07]`** is written into `dataset.yaml`. Without it this Ultralytics version uses 1.0 for a single point. An error of 15 px then costs 0.2 % of the maximum, and the point is hardly learned. The version you install must know this key.
-- `split=test` is only the close-zoom copy of `val`. Its labels are v2's own, so it can compare two models but says nothing about the truth.
+Copy each `.onnx` file to `debian` together with its `_meta.json`.
 
-**Runs worth comparing**, each scored on the hand-labelled `val` pictures: without close-zoom copies; with copies but `decoys=(0, 0)`; one fighter class against two; with and without the hand-labelled hard stages.
+- **What is logged**, per epoch in `metrics.jsonl`: the losses, and for `val` and `val_zoom` the average precision by place (within 30 px) and by box (IoU 0.5), and PCK at 15 and 30 px. The epoch with the best mean AP by place is exported. `test` is scored once, at the end.
+- **These scores are against v2's own labels.** They compare two runs, and say nothing about the truth.
+- **Mirrored pictures are fine here.** The trainer turns a mirrored left ledge into a right one. YOLO does not: use `fliplr=0` if one is ever trained.
+- **Reproducible:** the changes to a picture depend only on the seed, the epoch, and its number, so not on `--workers`. On a GPU, PyTorch may still differ in the last digits between versions and cards.
+- **BatchNorm momentum is 0.1**, not the 0.01 of Torchvision's MobileNetV3. With 0.01 a trial run learned well and still scored 0 outside training mode, for its averages lagged behind.
+
+**Runs worth comparing**, each scored on hand-labelled pictures: without close-zoom copies; with copies but `decoys=(0, 0)`; one fighter class against two; stride 8 against 4; with and without the hand-labelled hard stages.
 
 ### Step 3: improve
 
 Run the model over new sets. Take pictures where it disagrees with v2 or loses a fighter, correct them by hand, and train again. Do not train on its own unchecked answers.
 
 ## 5. Evaluation
+
+Run the models over a video, then score the rows:
+
+```bash
+uv run python -m smash_vl.readers.learned_tracking data/gold/gold_01.mp4 --source-id gold_01 \
+  --fighters data/models/fighters.onnx --stage data/models/stage.onnx --threads 4 --out rows.jsonl
+```
+
+`--crop` or `--corners` give the place of the game in the picture. In code, pass `HybridTrackingReader(...).fighter_tracker` and `.stage_tracker` to `observe_tracking`, or call its `observe`.
 
 ```bash
 python -m smash_vl.m3.eval_m3 fighters   --truth gold.jsonl --pred rows.jsonl
@@ -238,5 +340,5 @@ Provisional. Fix them before the gold set is scored, and score a frozen model on
 1. A person answers `data/review_dev_evo/review.html`. All 8 events in it are still unreviewed.
 2. Build the gold set and score M3 v2 on it. Without that, no improvement can be shown.
 3. Check the GPU on `workstation`.
-4. Download the sets again, export, and hand-label the hard stages.
-5. Decide on the fighters-only set, then train the first model.
+4. Export both modes from the archive, and hand-label the hard stages.
+5. Train the first two models, and set the colour margin and the confidence on real footage.

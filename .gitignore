@@ -20,6 +20,10 @@ artifacts/
 *.webm
 *.mgc
 *.npz
+*.onnx
+*.pt
+*.pth
+*_meta.json
 *.jsonl
 *.jsonl.gz
 *.csv
