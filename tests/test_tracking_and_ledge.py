@@ -824,6 +824,45 @@ def test_review_uses_game_clock_from_timer_observations(video, tmp_path):
     assert "at 2.00 s" not in page
 
 
+def test_review_server_serves_media_and_autosaves_annotations(video, tmp_path):
+    import threading
+    import urllib.request
+
+    out = tmp_path / "review_srv"
+    done = review_clips.export_review(video, [_event(2.0)], out, clips=False)
+    rows = read_jsonl(done["annotations"])
+    server = review_clips.make_review_server(out, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        html_text = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+        assert "Save annotations.jsonl" in html_text
+        # Range request on a strip image works cleanly (same path used for MP4 clips).
+        strip_name = done["strips"][0].name
+        req = urllib.request.Request(f"{base}/strips/{strip_name}", headers={"Range": "bytes=0-15"})
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 206 and len(resp.read()) == 16
+        # POST saves to annotations.jsonl and GET reads it back.
+        updated = [{**rows[0], "clip_valid": True, "observed_option": "drop_double_jump", "outcome_2s": "hit_dealt", "notes": "spiked"}]
+        post = urllib.request.Request(
+            f"{base}/api/annotations",
+            data=json.dumps({"reviewer": "ozair", "rows": updated}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(post) as resp:
+            assert json.loads(resp.read())["saved"] == 1
+        saved = read_jsonl(out / "annotations.jsonl")
+        assert saved[0]["observed_option"] == "drop_double_jump" and saved[0]["notes"] == "spiked"
+        loaded = json.loads(urllib.request.urlopen(f"{base}/api/annotations").read())
+        assert loaded["answers"][rows[0]["event_id"]]["observed_option"] == "drop_double_jump"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # ------------------------------------------------------------------------- isolation
 
 

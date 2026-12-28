@@ -19,10 +19,16 @@ import gzip
 import html
 import json
 import math
+import mimetypes
+import os
 import pathlib
+import re
 import shutil
 import subprocess
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterable, Sequence
+from urllib.parse import unquote, urlparse
 
 import cv2
 import numpy as np
@@ -405,6 +411,8 @@ fieldset label { display: inline-block; margin: 0 6px 6px 0; padding: 5px 10px; 
   border-radius: 6px; background: var(--soft); cursor: pointer; }
 fieldset label:has(input:checked) { border-color: #2a9d5c; background: #2a9d5c22; font-weight: 600; }
 .notes { display: block; margin-top: 10px; } .notes input { width: min(100%, 540px); }
+.save-status { font-size: 13px; color: #2a9d5c; font-weight: 600; }
+.save-status.err { color: #d93838; }
 input, button { font: inherit; } button { padding: 5px 12px; }
 """
 
@@ -412,6 +420,7 @@ _SCRIPT = """
 const rows = JSON.parse(document.getElementById('rows').textContent);
 const byId = Object.fromEntries(rows.map(r => [r.event_id, r]));
 const key = 'smash-vl-review:' + rows.map(r => r.event_id + r.video + r.model_version).join('|');
+const isServer = location.protocol === 'http:' || location.protocol === 'https:';
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem(key) || '{}'); } catch (e) { saved = {}; }
 const reviewer = document.getElementById('reviewer');
@@ -419,6 +428,7 @@ reviewer.value = saved.reviewer || '';
 const blindToggle = document.getElementById('blind');
 if (saved.blind !== undefined) blindToggle.checked = !!saved.blind;
 document.body.classList.toggle('blind', blindToggle.checked);
+const statusEl = document.getElementById('save-status');
 const answers = saved.answers || {};
 const parse = v => v === 'true' ? true : v === 'false' ? false : v;
 function fields(card) { return [...card.querySelectorAll('fieldset')].map(f => f.dataset.field); }
@@ -426,19 +436,59 @@ function syncCardInputs(card) {
   const a = answers[card.dataset.id] || {};
   for (const input of card.querySelectorAll('input[type=radio]')) {
     const field = input.closest('fieldset').dataset.field;
-    input.checked = a[field] !== undefined && String(a[field]) === input.value;
+    input.checked = a[field] !== undefined && a[field] !== null && String(a[field]) === input.value;
+  }
+  const notes = card.querySelector('[data-notes]');
+  if (notes && notes !== document.activeElement) notes.value = a.notes || '';
+}
+function buildRows() {
+  return rows.map(r => {
+    const a = answers[r.event_id] || {};
+    return {
+      ...r,
+      clip_valid: a.clip_valid !== undefined ? a.clip_valid : r.clip_valid,
+      observed_option: a.observed_option !== undefined ? a.observed_option : r.observed_option,
+      outcome_2s: a.outcome_2s !== undefined ? a.outcome_2s : r.outcome_2s,
+      notes: a.notes !== undefined ? a.notes : r.notes,
+      reviewer: reviewer.value || null,
+    };
+  });
+}
+let saveTimer = null;
+async function saveToServer() {
+  if (!isServer) return;
+  statusEl.textContent = 'Saving...';
+  statusEl.classList.remove('err');
+  try {
+    const resp = await fetch('/api/annotations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewer: reviewer.value || null, rows: buildRows() }),
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    statusEl.textContent = 'Saved ✓';
+  } catch (err) {
+    statusEl.textContent = 'Save failed (check connection)';
+    statusEl.classList.add('err');
   }
 }
-function refresh() {
+function scheduleSave(immediate = false) {
+  if (!isServer) return;
+  clearTimeout(saveTimer);
+  if (immediate) { saveToServer(); return; }
+  saveTimer = setTimeout(saveToServer, 300);
+}
+function refresh(shouldSave = true, immediate = false) {
   let done = 0;
   for (const card of document.querySelectorAll('article')) {
     const a = answers[card.dataset.id] || {};
-    const full = a.clip_valid === false || fields(card).every(f => a[f] !== undefined);
+    const full = a.clip_valid === false || fields(card).every(f => a[f] !== undefined && a[f] !== null);
     card.classList.toggle('done', full);
     done += full;
   }
   document.getElementById('count').textContent = done + ' of ' + rows.length + ' reviewed';
   try { localStorage.setItem(key, JSON.stringify({ reviewer: reviewer.value, blind: blindToggle.checked, answers })); } catch (e) { /* private mode */ }
+  if (shouldSave) scheduleSave(immediate);
 }
 for (const card of document.querySelectorAll('article')) {
   const id = card.dataset.id;
@@ -447,7 +497,7 @@ for (const card of document.querySelectorAll('article')) {
   syncCardInputs(card);
   for (const input of card.querySelectorAll('input[type=radio]')) {
     const field = input.closest('fieldset').dataset.field;
-    input.addEventListener('change', () => { a[field] = parse(input.value); refresh(); });
+    input.addEventListener('change', () => { a[field] = parse(input.value); refresh(true, true); });
   }
   const confirmBtn = card.querySelector('[data-confirm]');
   if (confirmBtn) {
@@ -456,7 +506,7 @@ for (const card of document.querySelectorAll('article')) {
       if (row.predicted.observed_option != null) a.observed_option = row.predicted.observed_option;
       if (row.predicted.outcome_2s != null) a.outcome_2s = row.predicted.outcome_2s;
       syncCardInputs(card);
-      refresh();
+      refresh(true, true);
     });
   }
   const rejectBtn = card.querySelector('[data-reject]');
@@ -464,27 +514,53 @@ for (const card of document.querySelectorAll('article')) {
     rejectBtn.addEventListener('click', () => {
       a.clip_valid = false;
       syncCardInputs(card);
-      refresh();
+      refresh(true, true);
     });
   }
   const notes = card.querySelector('[data-notes]');
   notes.value = a.notes || '';
-  notes.addEventListener('input', () => { a.notes = notes.value; refresh(); });
+  notes.addEventListener('input', () => { a.notes = notes.value; refresh(true, false); });
 }
-reviewer.addEventListener('input', refresh);
+reviewer.addEventListener('input', () => refresh(true, false));
 blindToggle.addEventListener('change', () => {
   document.body.classList.toggle('blind', blindToggle.checked);
-  refresh();
+  refresh(false);
 });
-document.getElementById('save').addEventListener('click', () => {
-  const text = rows.map(r => JSON.stringify({ ...r, ...answers[r.event_id], reviewer: reviewer.value || null })).join('\\n') + '\\n';
+document.getElementById('save').addEventListener('click', async () => {
+  if (isServer) {
+    await saveToServer();
+    return;
+  }
+  const text = buildRows().map(r => JSON.stringify(r)).join('\\n') + '\\n';
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([text], { type: 'application/x-ndjson' }));
   link.download = 'annotations.jsonl';
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 });
-refresh();
+async function loadFromServer() {
+  if (!isServer) return;
+  try {
+    const resp = await fetch('/api/annotations', { cache: 'no-store' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.reviewer && !reviewer.value) reviewer.value = data.reviewer;
+    if (data.answers) {
+      for (const [id, srv] of Object.entries(data.answers)) {
+        if (!byId[id]) continue;
+        const a = answers[id] = answers[id] || {};
+        for (const k of ['clip_valid', 'observed_option', 'outcome_2s', 'notes']) {
+          if (srv[k] !== undefined && srv[k] !== null && srv[k] !== '') a[k] = srv[k];
+        }
+      }
+      for (const card of document.querySelectorAll('article')) syncCardInputs(card);
+      refresh(false);
+      statusEl.textContent = 'Loaded from server ✓';
+    }
+  } catch (err) { /* ignore */ }
+}
+refresh(false);
+loadFromServer();
 """
 
 
@@ -505,10 +581,11 @@ def _page(title: str, cards: list[str], rows: list[dict[str, Any]], *, blind: bo
 <header><h1>{html.escape(title)}</h1><span id="count"></span>
 <label><input id="blind" type="checkbox"{checked}> Blind mode (hide engine's read)</label>
 <label>Reviewer <input id="reviewer" type="text" size="12"></label>
-<button id="save" type="button">Save annotations.jsonl</button></header>
-<p>Each card shows what the engine thinks happened for <strong>one specific player</strong> at the exact timestamp.
+<button id="save" type="button">Save annotations.jsonl</button>
+<span id="save-status" class="save-status"></span></header>
+<p>Each card shows what the engine thinks happened for <strong>one specific player</strong> at the exact match clock.
 Click <strong>✓ Confirm engine's read</strong> if it got all three right, click <strong>✕ Not a real event</strong> if it hallucinated an event,
-or click the individual buttons below to correct only what was wrong. When done, click <strong>Save annotations.jsonl</strong>.</p>
+or click the individual buttons below to correct only what was wrong. Answers auto-save when served over HTTP.</p>
 {body}
 <script type="application/json" id="rows">{data}</script>
 <script>{_SCRIPT}</script>
@@ -517,10 +594,162 @@ or click the individual buttons below to correct only what was wrong. When done,
 """
 
 
+# ------------------------------------------------------------------------------ server
+
+
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _load_saved_annotations(path: pathlib.Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"reviewer": None, "answers": {}}
+    answers: dict[str, dict[str, Any]] = {}
+    reviewer: str | None = None
+    for row in read_jsonl(path):
+        eid = row.get("event_id")
+        if not isinstance(eid, str):
+            continue
+        if row.get("reviewer") and not reviewer:
+            reviewer = str(row["reviewer"])
+        answers[eid] = {
+            "clip_valid": row.get("clip_valid"),
+            "observed_option": row.get("observed_option"),
+            "outcome_2s": row.get("outcome_2s"),
+            "notes": row.get("notes") or "",
+        }
+    return {"reviewer": reviewer, "answers": answers}
+
+
+def make_review_server(out_dir: str | pathlib.Path, *, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    """Create a ThreadingHTTPServer serving `out_dir/review.html`, media with Range support, and live JSONL saving."""
+    root = pathlib.Path(out_dir).resolve()
+    if not (root / "review.html").is_file():
+        raise FileNotFoundError(f"missing review.html in {root}")
+    annotations_path = root / "annotations.jsonl"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # keep background logs clean
+
+        def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _serve_file(self, target: pathlib.Path) -> None:
+            try:
+                resolved = target.resolve()
+                resolved.relative_to(root)
+            except ValueError:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            if not resolved.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            ctype, _ = mimetypes.guess_type(str(resolved))
+            if resolved.suffix == ".html":
+                ctype = "text/html; charset=utf-8"
+            elif resolved.suffix == ".mp4":
+                ctype = "video/mp4"
+            ctype = ctype or "application/octet-stream"
+            size = resolved.stat().st_size
+            range_hdr = self.headers.get("Range")
+            if range_hdr:
+                match = _RANGE_RE.match(range_hdr.strip())
+                if not match:
+                    self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    return
+                start_s, end_s = match.groups()
+                if start_s == "" and end_s == "":
+                    self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    return
+                if start_s == "":
+                    length = int(end_s)
+                    start = max(0, size - length)
+                    end = size - 1
+                else:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else size - 1
+                if start >= size or end < start:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                chunk_len = end - start + 1
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(chunk_len))
+                self.end_headers()
+                with open(resolved, "rb") as fh:
+                    fh.seek(start)
+                    remaining = chunk_len
+                    while remaining > 0:
+                        buf = fh.read(min(65536, remaining))
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                        remaining -= len(buf)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            if resolved.suffix == ".html":
+                self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(resolved, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile)
+
+        def do_GET(self) -> None:
+            path = unquote(urlparse(self.path).path)
+            if path in ("/", "/review.html"):
+                self._serve_file(root / "review.html")
+                return
+            if path == "/api/annotations":
+                self._send_json(_load_saved_annotations(annotations_path))
+                return
+            if path.startswith(("/clips/", "/strips/")):
+                self._serve_file(root / path.lstrip("/"))
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            path = unquote(urlparse(self.path).path)
+            if path != "/api/annotations":
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 2_000_000:
+                    self.send_error(HTTPStatus.BAD_REQUEST, "invalid body size")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                rows = payload.get("rows")
+                if not isinstance(rows, list):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "missing rows list")
+                    return
+            except (ValueError, json.JSONDecodeError):
+                self.send_error(HTTPStatus.BAD_REQUEST, "invalid json")
+                return
+            tmp = annotations_path.with_suffix(".jsonl.tmp")
+            write_jsonl(tmp, rows)
+            os.replace(tmp, annotations_path)
+            self._send_json({"ok": True, "saved": len(rows), "path": annotations_path.name})
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export a human review sheet for ledge or stock-loss events.")
-    parser.add_argument("--video", required=True)
-    parser.add_argument("--events", required=True, help="JSONL of ledge departures or stock losses")
+    parser = argparse.ArgumentParser(description="Export or serve a human review sheet for ledge or stock-loss events.")
+    parser.add_argument("--video", help="source video (required unless --serve is used on an existing folder)")
+    parser.add_argument("--events", help="JSONL of ledge departures or stock losses")
     parser.add_argument("--out", required=True, help="gitignored output folder, e.g. data/review/v1")
     parser.add_argument("--no-clips", action="store_true", help="only strips, no MP4 clips")
     parser.add_argument("--blind", action="store_true", help="hide engine predictions by default")
@@ -528,16 +757,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--observations",
         help="observations JSONL or JSONL.gz with timer rows, to display game clock (e.g. 6:30) instead of elapsed seconds",
     )
+    parser.add_argument("--serve", action="store_true", help="serve the review sheet over HTTP with auto-save to annotations.jsonl")
+    parser.add_argument("--host", default="127.0.0.1", help="bind host for --serve (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="bind port for --serve (default: 8765)")
     args = parser.parse_args(argv)
-    done = export_review(
-        args.video,
-        load_events(args.events),
-        args.out,
-        clips=not args.no_clips,
-        blind=args.blind,
-        observations=args.observations,
-    )
-    print(f"{done['events']} events, {len(done['clips'])} clips: {done['html']}")
+    if args.video or args.events:
+        if not (args.video and args.events):
+            parser.error("--video and --events must be passed together")
+        done = export_review(
+            args.video,
+            load_events(args.events),
+            args.out,
+            clips=not args.no_clips,
+            blind=args.blind,
+            observations=args.observations,
+        )
+        print(f"{done['events']} events, {len(done['clips'])} clips: {done['html']}")
+    elif not args.serve:
+        parser.error("pass --video and --events to export, or --serve on an existing --out folder")
+    if args.serve:
+        server = make_review_server(args.out, host=args.host, port=args.port)
+        actual_host, actual_port = server.server_address[:2]
+        print(f"Serving {args.out} at http://{actual_host}:{actual_port}/ (auto-saving to annotations.jsonl)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
     return 0
 
 
