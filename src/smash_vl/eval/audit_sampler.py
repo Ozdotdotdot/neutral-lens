@@ -426,11 +426,26 @@ def _audit_card(number: int, row: dict[str, Any], strip_b64: str, clip: str | No
     bucket = row["bucket"]
     is_det = bucket == "detected_event"
     game_lbl = f"G{row['game_index']}" if row["game_index"] is not None else "outside game"
-    verdict_opts = (
-        [("true_event", "✓ True stock loss"), ("false_positive", "✕ False positive (no stock loss)")]
-        if is_det
-        else [("clean_non_event", "✓ Confirmed non-event (no KO here)"), ("missed_event", "! Missed stock loss here")]
+    side = row.get("screen_side", "global")
+    who = (
+        "P1 (left HUD)"
+        if side == "left"
+        else "P2 (right HUD)"
+        if side == "right"
+        else "either player"
     )
+    if is_det:
+        prompt = f"Engine thinks: {who} lost a stock around {when} ({row['reason']}). Did {who} actually lose a stock here?"
+        verdict_opts = [
+            ("true_event", f"✓ Yes — {who} really lost a stock"),
+            ("false_positive", f"✕ No — false positive (no stock loss by {who})"),
+        ]
+    else:
+        prompt = f"Engine detected NO stock loss here ({bucket.replace('_', ' ')}: {row['reason']}). Did EITHER player lose a stock in this clip?"
+        verdict_opts = [
+            ("clean_non_event", "✓ Confirmed — no stock loss happened here"),
+            ("missed_event", "! Missed KO — someone actually lost a stock here"),
+        ]
     items = "".join(
         f'<label><input type="radio" name="{html.escape(row["event_id"])}:verdict" value="{val}"> {html.escape(lbl)}</label>'
         for val, lbl in verdict_opts
@@ -439,12 +454,12 @@ def _audit_card(number: int, row: dict[str, Any], strip_b64: str, clip: str | No
         f'<video controls muted loop playsinline preload="none" src="{html.escape(clip)}"></video>' if clip else ""
     )
     return f"""<article data-id="{html.escape(row["event_id"])}">
-<h2>{number}. [{html.escape(bucket)}] {html.escape(game_lbl)} at {html.escape(when)}</h2>
-<p class="reason">{html.escape(row["reason"])}</p>
+<h2>{number}. {html.escape(game_lbl)} at {html.escape(when)} <span class="badge">{html.escape(bucket.replace('_', ' '))}</span></h2>
+<p class="reason"><strong>{html.escape(prompt)}</strong></p>
 <img alt="Five frames around the sampled moment" src="data:image/jpeg;base64,{strip_b64}">
 {media}
-<fieldset data-field="verdict"><legend>What actually happened in this clip?</legend>{items}</fieldset>
-<label class="notes">Notes (optional) <input type="text" data-notes></label>
+<fieldset data-field="verdict"><legend>Your verdict</legend>{items}</fieldset>
+<label class="notes">Notes (optional — e.g. which player died if missed) <input type="text" data-notes></label>
 </article>"""
 
 
@@ -464,7 +479,8 @@ header {{ position: sticky; top: 0; z-index: 2; padding: 10px 0; background: Can
   display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }}
 article {{ margin: 20px 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }}
 article.done {{ border-color: #2a9d5c; border-width: 2px; }}
-.reason {{ margin: 4px 0 10px; opacity: 0.85; }}
+.badge {{ font-size: 13px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); }}
+.reason {{ margin: 6px 0 10px; }}
 img {{ display: block; width: 100%; height: auto; border-radius: 4px; }}
 video {{ display: block; width: min(100%, 720px); margin-top: 10px; border-radius: 4px; background: #000; }}
 fieldset {{ border: 0; padding: 0; margin: 12px 0 0; }}
@@ -527,7 +543,33 @@ document.getElementById('save').addEventListener('click', () => {{
   a.href = URL.createObjectURL(new Blob([text], {{ type: 'application/x-ndjson' }}));
   a.download = 'annotations.jsonl'; a.click();
 }});
+async function loadFromServer() {{
+  if (!isServer) return;
+  try {{
+    const resp = await fetch('/api/annotations', {{ cache: 'no-store' }});
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.reviewer) reviewer.value = data.reviewer;
+    if (data.answers) {{
+      for (const [id, srv] of Object.entries(data.answers)) {{
+        const a = answers[id] = answers[id] || {{}};
+        if (srv.verdict) a.verdict = srv.verdict;
+        if (srv.notes) a.notes = srv.notes;
+      }}
+      for (const card of document.querySelectorAll('article')) {{
+        const a = answers[card.dataset.id] || {{}};
+        for (const inp of card.querySelectorAll('input[type=radio]')) {{
+          inp.checked = a.verdict === inp.value;
+        }}
+        const notes = card.querySelector('[data-notes]');
+        if (notes) notes.value = a.notes || '';
+      }}
+      refresh(false);
+    }}
+  }} catch (e) {{}}
+}}
 refresh(false);
+loadFromServer();
 </script>
 </body>
 </html>

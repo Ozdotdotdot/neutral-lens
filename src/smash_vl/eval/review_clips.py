@@ -559,6 +559,7 @@ def _load_saved_annotations(path: pathlib.Path) -> dict[str, Any]:
             "clip_valid": row.get("clip_valid"),
             "observed_option": row.get("observed_option"),
             "outcome_2s": row.get("outcome_2s"),
+            "verdict": row.get("verdict"),
             "notes": row.get("notes") or "",
         }
     return {"reviewer": reviewer, "answers": answers}
