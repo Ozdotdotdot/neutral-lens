@@ -409,8 +409,9 @@ PATHS = {
     "normal_getup": ramp(-0.07, -0.12, 0.4),
     "roll": ramp(-0.21, -0.10, 0.5),
     "jump": ramp(-0.03, -0.36, 0.35),
+    "drop_double_jump": lambda dt: (0.03 + 0.05 * dt, -0.045 + 0.5 * dt if dt < 0.3 else 0.105 - 1.2 * (dt - 0.3)),
     "getup_attack": ramp(-0.05, -0.11, 0.4),
-    "drop_aerial_or_regrab": lambda dt: (0.03 + 0.05 * dt, -0.045 + 0.5 * dt if dt < 0.3 else 0.105 - 1.2 * (dt - 0.3)),
+    "drop_aerial_or_regrab": lambda dt: (0.03 + 0.05 * dt, -0.045 + 0.5 * dt if dt < 0.3 else 0.105 - 0.35 * (dt - 0.3)),
     "hit_on_ledge": ramp(0.5, -0.4, 0.3),
     "unknown": lambda dt: None,
 }

@@ -23,7 +23,14 @@ MODEL_VERSION = "ledge-departure-v1"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 LedgeOption = Literal[
-    "normal_getup", "roll", "jump", "getup_attack", "drop_aerial_or_regrab", "hit_on_ledge", "unknown"
+    "normal_getup",
+    "roll",
+    "jump",
+    "drop_double_jump",
+    "getup_attack",
+    "drop_aerial_or_regrab",
+    "hit_on_ledge",
+    "unknown",
 ]
 LedgeOutcome = Literal["hit_taken", "hit_dealt", "escaped_no_hit", "ko", "interrupted_clip"]
 OPTIONS: tuple[str, ...] = get_args(LedgeOption)
@@ -429,13 +436,22 @@ class LedgeDepartureDetector:
         gap = 0.0
         in_far = peak = 0.0
         landed: _Sample | None = None
-        for before, s in zip(times, path):
+        for idx, (before, s) in enumerate(zip(times, path)):
             gap = max(gap, s.t - before)
             if gap > k.max_gap_s:
                 break
             if s.ledge != e.ledge:
                 break  # Crossed the whole stage half: far beyond any ledge option.
             if s.y - e.level >= k.drop or s.out >= k.outward:
+                prev_t = s.t
+                for later in path[idx + 1 :]:
+                    if later.t - prev_t > k.max_gap_s or later.ledge != e.ledge:
+                        break
+                    prev_t = later.t
+                    if e.level - later.y >= k.jump_rise:
+                        return self._sure(
+                            "drop_double_jump", confidence, "dropped off the ledge, then jumped above the deck"
+                        )
                 return self._sure("drop_aerial_or_regrab", confidence, "went down or away from the stage first")
             if e.level - s.y >= k.jump_rise:
                 return self._sure("jump", confidence, "rose far above the deck")

@@ -310,6 +310,13 @@ def _choice(row: dict[str, Any], name: str, question: str, options: Iterable[tup
     return f'<fieldset data-field="{name}"><legend>{question}</legend>{items}</fieldset>'
 
 
+_OPTION_LABELS = {"drop_double_jump": "drop-down double jump"}
+
+
+def _option_label(option: str) -> str:
+    return _OPTION_LABELS.get(option, option.replace("_", " "))
+
+
 def _display_time(row: dict[str, Any], clock_key: str, sec_key: str) -> str:
     clk = row.get(clock_key)
     if isinstance(clk, str) and clk:
@@ -323,7 +330,7 @@ def _prediction_sentence(row: dict[str, Any]) -> str:
     conf = pred.get("confidence")
     conf_txt = f" (conf {conf:.2f})" if isinstance(conf, (int, float)) else ""
     if row["event_type"] == "ledge_departure":
-        opt = str(pred.get("observed_option") or "unknown").replace("_", " ")
+        opt = _option_label(str(pred.get("observed_option") or "unknown"))
         out = str(pred.get("outcome_2s") or "unknown").replace("_", " ")
         grab_txt = _display_time(row, "game_clock_grab", "t_grab")
         depart_txt = _display_time(row, "game_clock", "t_depart")
@@ -348,7 +355,7 @@ def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str
     kind = "Ledge departure" if ledge else "Stock loss"
     when = _display_time(row, "game_clock", "t")
     summary_text = _prediction_sentence(row)
-    words = [(o, o.replace("_", " ")) for o in OPTIONS]
+    words = [(o, _option_label(o)) for o in OPTIONS]
     media = (
         f'<video controls muted loop playsinline preload="none" src="{html.escape(clip)}"></video>' if clip else ""
     )

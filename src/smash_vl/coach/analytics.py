@@ -1204,6 +1204,7 @@ _LEFT = re.compile(r"(?<!\bi )(?<!\bwe )(?<!\bthey )(?<!\bwho )(?<!\byou )(?<!\b
 _RIGHT = re.compile(r"(?<!\bam i )(?<!\bthat )\bright\b(?! (?:before|after|now|away|when|as|at|ledges?)\b)")
 _OPTION_WORDS = (
     ("getup_attack", r"\bget-?up attacks?\b|\bledge attacks?\b"),
+    ("drop_double_jump", r"\bdrop[- ]?(?:down )?double[- ]?jump\w*\b|\bledge[- ]?drop (?:double[- ]?jump|dj)\b"),
     ("roll", r"\broll\w*\b"),
     ("jump", r"\bjump\w*\b"),
     ("drop_aerial_or_regrab", r"\bdrop\w*\b|\bregrab\w*\b"),
