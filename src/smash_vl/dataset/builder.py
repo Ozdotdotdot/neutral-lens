@@ -68,7 +68,8 @@ class VodEntry:
     """One video to process. `vod_id` is the only name that reaches the outputs.
 
     `crop` is `"x,y,w,h"` or four numbers. `corners` is a corner file (see `load_corners`)
-    or four `[x, y]` points. With neither, the HUD is located automatically.
+    or four `[x, y]` points. With neither, the HUD is located automatically. Videos of one set or
+    broadcast can share a `group`; the M3 exporter then keeps them in one split.
     """
 
     vod_id: str
@@ -78,10 +79,13 @@ class VodEntry:
     corners: str | Sequence[Sequence[float]] | None = None
     layout: str = "clean-1v1"
     split: str = "unassigned"
+    group: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.vod_id, str) or not _VOD_ID.fullmatch(self.vod_id):
             raise ValueError(f"vod_id must be letters, digits, '.', '_' or '-', got {self.vod_id!r}")
+        if self.group is not None and not (isinstance(self.group, str) and _VOD_ID.fullmatch(self.group)):
+            raise ValueError(f"{self.vod_id}: group must be letters, digits, '.', '_' or '-'")
         if not self.path_or_url:
             raise ValueError(f"{self.vod_id}: path_or_url is empty")
         if self.crop is not None and self.corners is not None:

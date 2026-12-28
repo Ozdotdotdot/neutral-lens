@@ -802,15 +802,20 @@ class StageLedgeTracker:
 
 @dataclass(slots=True)
 class MarkerDetection:
-    """One player-coloured marker in one picture."""
+    """One player-coloured marker in one picture, or a body found by a learned detector.
+
+    A body (`learned_tracking`) has no `side` unless its model names players, and `size` is then the
+    width of its box. `x, y` is the tip of the triangle in either case, or where it would be.
+    """
 
     x: float
     y: float
-    side: Side
-    kind: Literal["tag", "bubble"]
+    side: Side | None
+    kind: Literal["tag", "bubble", "body"]
     quality: float
     label: float = 0.0  # evidence for a name right above the triangle, 0..1
     size: float = 0.0
+    source: str = "marker"
 
 
 def _colour_mask(hsv: np.ndarray, ranges: list) -> np.ndarray:
@@ -1208,6 +1213,14 @@ class FighterTracker:
         return out
 
     # ---- bodies
+
+    def note_body(self, t: float, side: Side, x: float, y: float, width_px: float) -> None:
+        """A body reported by somebody else (`learned_tracking`), while `follow_bodies` is off.
+
+        A readable tag next to it then takes over in the same picture, on the same segment.
+        """
+        body = self._bodies[side]
+        body.pos, body.shown_t, self._width = np.array([x, y], float), t, width_px
 
     def _follow_bodies(
         self,
@@ -1733,6 +1746,9 @@ def observe_tracking(
 
     A repeated picture repeats its rows (`meta["duplicate_frame"]`) without counting as new
     evidence, so stretched webcam footage cannot confirm itself.
+
+    Other trackers fit in if they have the same `push`, as those in `learned_tracking` do. Their
+    rows carry their own `version`.
     """
     stage_tracker = stage_tracker or StageLedgeTracker()
     fighter_tracker = fighter_tracker or FighterTracker()
@@ -1790,7 +1806,7 @@ def observe_tracking(
             confidence=stage.confidence if value else None,
             status="ok" if value else "unknown",
             why=stage.why,
-            model_version=STAGE_VERSION,
+            model_version=getattr(stage_tracker, "version", STAGE_VERSION),
             meta={"duplicate_frame": duplicate, "extrapolated_s": stage.extrapolated_s},
             **common,
         )
@@ -1801,6 +1817,8 @@ def observe_tracking(
             status, why = "ok", "tag seen"
             if meta.get("source") == "body_track":
                 status, why = "weak", "body followed, tag not in view"
+            elif meta.get("source") == "learned_body":
+                status, why = "weak", "body detected, tag not in view"
             elif fighter and fighter.offscreen:
                 why = "off screen, seen in the bubble"
             yield Observation(
@@ -1811,7 +1829,7 @@ def observe_tracking(
                 confidence=fighter.confidence if fighter else None,
                 status=status if fighter else ("starting" if meta.get("why") == "starting" else "unknown"),
                 why=why if fighter else meta.get("why", "no marker of this colour"),
-                model_version=FIGHTER_VERSION,
+                model_version=getattr(fighter_tracker, "version", FIGHTER_VERSION),
                 meta={"duplicate_frame": duplicate, **meta},
                 **common,
             )
