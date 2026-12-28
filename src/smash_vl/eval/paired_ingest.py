@@ -127,20 +127,35 @@ def _fight(match_id: str) -> str:
     return re.sub(r"(?<!\d)0+(?=\d)", "", match_id.lower())
 
 
+DEV_ONLY_CARDS = (249, 250, 253)
+
+
 def is_pair_253(spec: PairedMatchSpec) -> bool:
     """Named by its ids or by its files, so that a new id does not free it."""
     names = (spec.match_id, spec.render_id, spec.video_path.stem, spec.telemetry_path.stem)
     return any(re.search(r"(?<!\d)0*253(?!\d)", name) for name in names)
 
 
+def dev_only_card_number(spec: PairedMatchSpec) -> int | None:
+    """Return the locked card number if `spec` is one of the spent/dev Switch cards (249, 250, 253)."""
+    names = (spec.match_id, spec.render_id, spec.video_path.stem, spec.telemetry_path.stem)
+    for card in DEV_ONLY_CARDS:
+        pat = rf"(?<!\d)0*{card}(?!\d)"
+        if any(re.search(pat, name) for name in names):
+            return card
+    return None
+
+
 def validate_paired_splits(specs: Iterable[PairedMatchSpec]) -> None:
-    """Raise `ValueError` if a fight is in two splits, or Pair 253 is anywhere but in `dev`."""
+    """Raise `ValueError` if a fight is in two splits, or a locked Switch card (249/250/253) leaves `dev`."""
     fights: dict[str, PairedMatchSpec] = {}
     files: dict[pathlib.Path, PairedMatchSpec] = {}
     renders: set[str] = set()
     for spec in specs:
-        if is_pair_253(spec) and spec.split != "dev":
-            raise ValueError(f"{spec.render_id}: Pair 253 is DEV ONLY and cannot be in {spec.split!r}")
+        locked = dev_only_card_number(spec)
+        if locked is not None and spec.split != "dev":
+            label = "Pair 253" if locked == 253 else f"Card {locked}"
+            raise ValueError(f"{spec.render_id}: {label} is DEV ONLY and cannot be in {spec.split!r}")
         if spec.render_id in renders:
             raise ValueError(f"render_id {spec.render_id!r} is used twice")
         renders.add(spec.render_id)

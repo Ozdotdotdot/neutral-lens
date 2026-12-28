@@ -367,8 +367,7 @@ def test_ledge_cases_cover_every_option_and_agree_with_eval_m3(tmp_path):
     mine, _ = extract_ledge_options(load_telemetry(path, SIDES)[0])
     truth = load_m3_truth(path, SIDES, damage_status=paired_ingest.DAMAGE_STATUS).departures.events
     assert [e.t_exit for e in mine] == [e.t_depart for e in truth]
-    coarse = [e.option.replace("drop_double_jump", "drop_aerial_or_regrab") for e in mine]
-    assert coarse == [e.observed_option for e in truth]
+    assert [e.option for e in mine] == [e.observed_option for e in truth]
 
 
 def test_a_ledge_option_that_telemetry_does_not_show_is_unknown(tmp_path):

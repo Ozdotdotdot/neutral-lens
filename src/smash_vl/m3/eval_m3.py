@@ -488,6 +488,8 @@ M3_TRUTH_COLUMNS = (
     "situation", "status", "hitlag", "ledge_x", "ledge_y", "ledge_event",
 )  # fmt: skip
 HOLD_STATUS = frozenset((0x75, 0x76, 0x77))
+FALL_STATUS = frozenset((0x0E, 0x0F))
+JUMP_AERIAL_STATUS = 0x0C
 DEAD_STATUS = 0xB5
 # Ways off the ledge that are no option of ours (trumped, tether) stay `unknown`, with their raw name.
 _STATUS_OPTION: dict[int, tuple[str, str]] = {
@@ -621,6 +623,17 @@ def _find_departures(truth: M3Truth, side: Side, damage: frozenset[int], cut_s: 
                 raise ValueError(f"hold at {rows[start].t} s has no ledge position")
             else:
                 option, raw = _option_of(rows[k], rows[k - 1], damage)
+                if option == "drop_aerial_or_regrab" and rows[k].status in FALL_STATUS:
+                    prev_t = rows[k].t
+                    for nxt in rows[k + 1 :]:
+                        if nxt.t - prev_t > cut_s or nxt.t - rows[k].t > 0.4 or not nxt.in_play:
+                            break
+                        prev_t = nxt.t
+                        if nxt.status == JUMP_AERIAL_STATUS:
+                            option, raw = "drop_double_jump", "drop_jump_aerial"
+                            break
+                        if nxt.status not in FALL_STATUS:
+                            break
                 truth.departures.events.append(
                     TrueDeparture(
                         t_depart=rows[k].t,
