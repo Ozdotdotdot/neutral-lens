@@ -652,6 +652,64 @@ def test_unstored_as_neutral_is_opt_in_preserves_provenance_and_keeps_state_even
     assert s_sens["frames"]["action_provenance"]["inferred_neutral"] > 0
 
 
+def test_group_stitched_cards_and_bot_exclusion(tmp_path):
+    # Stitched Ganondorf fight (cards 429-430-431) cannot cross splits with any constituent card.
+    s_all = PairedMatchSpec(
+        match_id="card-000429-430-431",
+        render_id="ganon_full",
+        source_kind="hdmi",
+        video_path=tmp_path / "a.mp4",
+        telemetry_path=tmp_path / "a.csv",
+        seat_to_side={0: "left", 1: "right"},
+        time_offset_s=0.0,
+        split="dev",
+        group="ganon-429-431",
+    )
+    s_part = PairedMatchSpec(
+        match_id="card-000430",
+        render_id="ganon_mid",
+        source_kind="webcam",
+        video_path=tmp_path / "b.mp4",
+        telemetry_path=tmp_path / "b.csv",
+        seat_to_side={0: "left", 1: "right"},
+        time_offset_s=0.0,
+        split="val",
+    )
+    with pytest.raises(ValueError, match="card 430 is in two splits"):
+        validate_paired_splits([s_all, s_part])
+
+    # Explicit group also prevents cross-split leakage across distinct match_ids.
+    s_g2 = PairedMatchSpec(
+        match_id="card-000432",
+        render_id="other_in_group",
+        source_kind="hdmi",
+        video_path=tmp_path / "c.mp4",
+        telemetry_path=tmp_path / "c.csv",
+        seat_to_side={0: "left", 1: "right"},
+        time_offset_s=0.0,
+        split="val",
+        group="ganon-429-431",
+    )
+    with pytest.raises(ValueError, match="group 'ganon-429-431' is in two splits"):
+        validate_paired_splits([s_all, s_g2])
+
+    # Bot check match 258 is refused when human_only=True.
+    bot = PairedMatchSpec(
+        match_id="card-000258",
+        render_id="bot_258",
+        source_kind="pc_replay",
+        video_path=tmp_path / "bot.mp4",
+        telemetry_path=tmp_path / "bot.csv",
+        seat_to_side={0: "left", 1: "right"},
+        time_offset_s=0.0,
+        split="dev",
+        is_human=False,
+    )
+    validate_paired_splits([bot], human_only=False)
+    with pytest.raises(ValueError, match="non-human/bot"):
+        validate_paired_splits([bot], human_only=True)
+
+
 # --------------------------------------------------------------------------- isolation
 
 

@@ -116,11 +116,15 @@ class PairedMatchSpec:
     time_offset_s: float
     split: Split
     labels_path: pathlib.Path | None = None  # commands per seat, where they have a file of their own
+    group: str | None = None  # session/set group that must never cross splits (e.g. "ganon-429-431")
+    is_human: bool = True  # False for local bot/random-pad checks (e.g. card-000258)
 
     def __post_init__(self) -> None:
         for name in ("match_id", "render_id"):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", getattr(self, name)):
                 raise ValueError(f"{name} must be a plain id of letters, digits, '.', '_' and '-'")
+        if self.group is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", self.group):
+            raise ValueError("group must be a plain id of letters, digits, '.', '_' and '-'")
         if self.source_kind not in SOURCE_KINDS:
             raise ValueError(f"source_kind must be one of {SOURCE_KINDS}, got {self.source_kind!r}")
         if self.split not in SPLITS:
@@ -144,6 +148,18 @@ def _fight(match_id: str) -> str:
 
 
 DEV_ONLY_CARDS = (249, 250, 253)
+BOT_CHECK_CARDS = (258,)
+_MULTI_CARD_RE = re.compile(r"(?:^|[^a-z0-9])card-0*(\d+(?:-0*\d+)*)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def _card_numbers(spec: PairedMatchSpec) -> frozenset[int]:
+    """Card numbers named by a spec (handles stitched fights like `card-000429-430-431`)."""
+    found: set[int] = set()
+    for name in (spec.match_id, spec.render_id, *(p.stem for p in spec.files())):
+        for m in _MULTI_CARD_RE.finditer(name):
+            for tok in m.group(1).split("-"):
+                found.add(int(tok))
+    return frozenset(found)
 
 
 def is_pair_253(spec: PairedMatchSpec) -> bool:
@@ -162,12 +178,24 @@ def dev_only_card_number(spec: PairedMatchSpec) -> int | None:
     return None
 
 
-def validate_paired_splits(specs: Iterable[PairedMatchSpec]) -> None:
-    """Raise `ValueError` if a fight is in two splits, or a locked Switch card (249/250/253) leaves `dev`."""
+def is_bot_check_match(spec: PairedMatchSpec) -> bool:
+    """True when the spec is a non-human/bot check recording (e.g. local pad match 258)."""
+    if not spec.is_human:
+        return True
+    names = (spec.match_id, spec.render_id, *(p.stem for p in spec.files()))
+    return any(re.search(rf"(?<!\d)0*{card}(?!\d)", name) for card in BOT_CHECK_CARDS for name in names)
+
+
+def validate_paired_splits(specs: Iterable[PairedMatchSpec], *, human_only: bool = False) -> None:
+    """Raise `ValueError` on split leakage (by fight, card number, or group), locked DEV cards, or bot matches."""
     fights: dict[str, PairedMatchSpec] = {}
+    groups: dict[str, PairedMatchSpec] = {}
+    cards: dict[int, PairedMatchSpec] = {}
     files: dict[pathlib.Path, PairedMatchSpec] = {}
     renders: set[str] = set()
     for spec in specs:
+        if human_only and is_bot_check_match(spec):
+            raise ValueError(f"{spec.render_id}: non-human/bot check match cannot enter a human-only dataset")
         locked = dev_only_card_number(spec)
         if locked is not None and spec.split != "dev":
             label = "Pair 253" if locked == 253 else f"Card {locked}"
@@ -187,6 +215,20 @@ def validate_paired_splits(specs: Iterable[PairedMatchSpec]) -> None:
             other = files.setdefault(path, spec)
             if _fight(other.match_id) != _fight(spec.match_id):
                 raise ValueError(f"{other.render_id} and {spec.render_id} share a file but not a match_id")
+        if spec.group is not None:
+            gfirst = groups.setdefault(spec.group, spec)
+            if gfirst.split != spec.split:
+                raise ValueError(
+                    f"group {spec.group!r} is in two splits: "
+                    f"{gfirst.render_id} in {gfirst.split!r}, {spec.render_id} in {spec.split!r}"
+                )
+        for card in sorted(_card_numbers(spec)):
+            cfirst = cards.setdefault(card, spec)
+            if cfirst.split != spec.split:
+                raise ValueError(
+                    f"card {card} is in two splits: "
+                    f"{cfirst.render_id} in {cfirst.split!r}, {spec.render_id} in {spec.split!r}"
+                )
 
 
 # -------------------------------------------------------------------------- telemetry
@@ -874,6 +916,7 @@ def export_paired_pilot(
     columns: Mapping[str, str] | None = None,
     pictures: Mapping[str, Sequence[float]] | None = None,
     unstored_as_neutral: bool = False,
+    human_only: bool = False,
 ) -> dict[str, Any]:
     """Write `manifest.jsonl`, `records.jsonl`, and `timing_audit.json`, and return the report.
 
@@ -881,9 +924,10 @@ def export_paired_pilot(
     labels at the wrong time are worse than none. Write under `data/`, which Git ignores.
     `pictures` holds each video's picture times, see `ingest_render`.
     `unstored_as_neutral` defaults to `False` (masked); set `True` only for opt-in sensitivity runs.
+    Set `human_only=True` to refuse non-human/bot check matches such as `card-000258`.
     """
     specs = list(specs)
-    validate_paired_splits(specs)
+    validate_paired_splits(specs, human_only=human_only)
     hidden = hidden or {}
     names = {s.render_id for s in specs}
     if names != set(audits):
