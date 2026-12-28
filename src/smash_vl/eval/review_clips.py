@@ -640,7 +640,7 @@ def make_review_server(out_dir: str | pathlib.Path, *, host: str = "127.0.0.1", 
             self.end_headers()
             self.wfile.write(raw)
 
-        def _serve_file(self, target: pathlib.Path) -> None:
+        def _serve_file(self, target: pathlib.Path, *, head_only: bool = False) -> None:
             try:
                 resolved = target.resolve()
                 resolved.relative_to(root)
@@ -687,15 +687,16 @@ def make_review_server(out_dir: str | pathlib.Path, *, host: str = "127.0.0.1", 
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                 self.send_header("Content-Length", str(chunk_len))
                 self.end_headers()
-                with open(resolved, "rb") as fh:
-                    fh.seek(start)
-                    remaining = chunk_len
-                    while remaining > 0:
-                        buf = fh.read(min(65536, remaining))
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
-                        remaining -= len(buf)
+                if not head_only:
+                    with open(resolved, "rb") as fh:
+                        fh.seek(start)
+                        remaining = chunk_len
+                        while remaining > 0:
+                            buf = fh.read(min(65536, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
                 return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", ctype)
@@ -704,8 +705,19 @@ def make_review_server(out_dir: str | pathlib.Path, *, host: str = "127.0.0.1", 
                 self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(size))
             self.end_headers()
-            with open(resolved, "rb") as fh:
-                shutil.copyfileobj(fh, self.wfile)
+            if not head_only:
+                with open(resolved, "rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile)
+
+        def do_HEAD(self) -> None:
+            path = unquote(urlparse(self.path).path)
+            if path in ("/", "/review.html"):
+                self._serve_file(root / "review.html", head_only=True)
+                return
+            if path.startswith(("/clips/", "/strips/")):
+                self._serve_file(root / path.lstrip("/"), head_only=True)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_GET(self) -> None:
             path = unquote(urlparse(self.path).path)
