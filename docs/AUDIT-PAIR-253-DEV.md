@@ -149,8 +149,21 @@ There are 50 runs of shield states. One is a parry, which belongs to the shield 
 
 `/srv/smash-visual-language/paired_dev_253/` holds the export (`export/`, 23,451 records), the state tables, the timer readings, and the audit scripts (`audit_code/`). It stays out of Git.
 
+## 7. Side-by-side sensitivity: state-only vs. stored action vs. `unstored_as_neutral`
+
+Missing inputs (`action_stored = False`) stay **masked by default** (`action_provenance = "missing"`). `unstored_as_neutral=True` is an opt-in sensitivity mode only (`action_provenance = "inferred_neutral"`, preserving raw `action_stored = False`). Observable state events (`ledge_option`, `shield_exit`) remain eligible for state-only labels independently of action storage:
+
+| Event group | Total | State-only usable (`picture` + valid state) | With `stored` action (default) | Additional with `inferred_neutral` (sensitivity) |
+|---|---:|---:|---:|---:|
+| **Frames (both seats)** | 23,386 | — (`23,076` with picture) | 18,290 | +4,786 |
+| **Ledge options** | 16 | **16** | **16** | +0 |
+| **Shield exits (all)** | 49 | **42** (`7` unknown) | **29** | +13 |
+| └─ `shield_drop` | 15 | **15** | 3 | +12 |
+| └─ `attack_oos` | 1 | **1** | 0 | +1 *(buffered 8 frames earlier)* |
+| └─ `jump_oos` / `roll_*` / `spotdodge` | 26 | **26** | 26 | +0 |
+
 ## Next
 
-1. Decide whether unstored seats count as neutral. It decides whether `shield_drop` can be learned at all.
-2. Record more matches with other fighters, so that the exit no longer gives away the character.
+1. **Keep unstored inputs masked by default**; use `unstored_as_neutral=True` strictly for sensitivity analysis until replay omission semantics (including held inputs and buffered transitions) are validated against independent known controllers.
+2. Record more matches with other fighters (starting with the Dec 29 USB HDMI capture card), so that shield exits no longer confound fighter identity.
 3. Watch the shield exits against the video before training on them. This audit checked the ink refill by eye, not every exit.

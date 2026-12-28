@@ -589,6 +589,69 @@ def test_export_needs_an_audit_and_clean_splits(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+def test_unstored_as_neutral_is_opt_in_preserves_provenance_and_keeps_state_events_independent(tmp_path):
+    # Seat 0 shields and does shield_drop (0x1D) on a frame where stored=False (controller released).
+    seat0 = script((IDLE, 5), (GUARD, 15), (0x1D, 15), (IDLE, 10))
+    seat1 = script((IDLE, 45))
+    state_path = save_csv(tmp_path / "state.csv", both(seat0, seat1))
+    n = len(seat0)
+    frames = np.arange(0, n, dtype=np.int64)
+    s0_stored = np.ones(n, dtype=bool)
+    s0_stored[20:] = False  # shield_drop at index 20 (frame 21) has stored=False
+    s0_cmd = np.where(s0_stored, 1, 0).astype(np.uint32)
+    s0_stick = np.zeros((n, 2), dtype=np.int8)
+    s1_stored = np.ones(n, dtype=bool)
+    s1_cmd = np.ones(n, dtype=np.uint32)
+    s1_stick = np.zeros((n, 2), dtype=np.int8)
+    labels_path = tmp_path / "labels.npz"
+    np.savez(
+        labels_path,
+        frame=frames,
+        seat0_command=s0_cmd,
+        seat0_stick=s0_stick,
+        seat0_stored=s0_stored,
+        seat1_command=s1_cmd,
+        seat1_stick=s1_stick,
+        seat1_stored=s1_stored,
+    )
+    sp = spec("webcam", telemetry_path=state_path, labels_path=labels_path)
+
+    # Default: missing inputs stay masked, yet shield_drop stays eligible for state-only labels!
+    strict = ingest_render(sp)
+    drop_strict = [e for e in strict.events if e["record"] == "shield_exit" and e["labels"]["shield_exit"] == "shield_drop"][0]
+    assert drop_strict["label_mask"]["shield_exit"] is True
+    assert drop_strict["label_mask"]["action"] is False
+    assert drop_strict["labels"]["action"] is None
+    assert drop_strict["action_stored"] is False
+    assert drop_strict["action_provenance"] == "missing"
+
+    s_strict = paired_ingest.sensitivity_summary(strict)
+    assert s_strict["shield_exit"]["by_class"]["shield_drop"] == {
+        "total": 1,
+        "state_only_usable": 1,
+        "with_stored_action": 0,
+        "with_inferred_neutral": 0,
+    }
+
+    # Opt-in sensitivity mode: fills neutral with explicit inferred_neutral provenance and keeps raw action_stored=False.
+    sens = ingest_render(sp, unstored_as_neutral=True)
+    drop_sens = [e for e in sens.events if e["record"] == "shield_exit" and e["labels"]["shield_exit"] == "shield_drop"][0]
+    assert drop_sens["label_mask"]["shield_exit"] is True
+    assert drop_sens["label_mask"]["action"] is True
+    assert drop_sens["labels"]["action"] == {"command": 0, "stick_x": 0, "stick_y": 0}
+    assert drop_sens["action_stored"] is False
+    assert drop_sens["action_provenance"] == "inferred_neutral"
+
+    s_sens = paired_ingest.sensitivity_summary(sens)
+    assert s_sens["shield_exit"]["by_class"]["shield_drop"] == {
+        "total": 1,
+        "state_only_usable": 1,
+        "with_stored_action": 0,
+        "with_inferred_neutral": 1,
+    }
+    assert s_sens["frames"]["action_provenance"]["inferred_neutral"] > 0
+
+
 # --------------------------------------------------------------------------- isolation
 
 

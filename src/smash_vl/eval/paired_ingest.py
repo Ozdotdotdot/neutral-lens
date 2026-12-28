@@ -695,12 +695,20 @@ def ingest_render(
     hidden: Iterable[Hidden] = (),
     columns: Mapping[str, str] | None = None,
     pictures: Sequence[float] | None = None,
+    unstored_as_neutral: bool = False,
 ) -> PairedRender:
     """Masked frame and event records of one video, from telemetry alone. No video is opened.
 
     `pictures` are the times of the video's distinct pictures in seconds. With them, `picture` is
     the last one taken by the end of `state_frame`, so it cannot show the action. It is `None`
     where the camera was not running or skipped more than `PICTURE_AGE_S`.
+
+    By default (`unstored_as_neutral=False`), frames where `row.stored is False` keep
+    `labels["action"] = None`, `label_mask["action"] = False`, and `action_provenance = "missing"`.
+    Passing `unstored_as_neutral=True` is an opt-in **sensitivity analysis only**: it fills
+    neutral `{"command": 0, "stick_x": 0, "stick_y": 0}` with `action_provenance = "inferred_neutral"`
+    while preserving raw `action_stored = False`. Observable state events (`ledge_option`,
+    `shield_exit`) remain eligible for state-only labels independently of action storage.
 
     Positions and ledges are in world units, not pixels: `eval_m3.world_to_screen` projects them
     once somebody has labelled the ledges in this video.
@@ -735,12 +743,22 @@ def ingest_render(
         labels = dict.fromkeys(LABELS)
         labels["fighter_pos"] = {"x": row.x, "y": row.y} if placed and row.in_play is not False else None
         labels["stage_ledges"] = ledges
-        labels["action"] = row.action if pair else None  # without its state there is nothing to learn it from
+        if pair and row.action is not None:
+            labels["action"] = row.action
+            action_provenance = "stored"
+        elif pair and unstored_as_neutral and row.stored is False:
+            labels["action"] = {"command": 0, "stick_x": 0, "stick_y": 0}
+            action_provenance = "inferred_neutral"
+        else:
+            labels["action"] = None  # without prior state or stored input, keep masked
+            action_provenance = "missing"
         labels |= known
         t = row.t + spec.time_offset_s
         for name in LABELS:
             if any(h.covers(name, row.side, t, decided + spec.time_offset_s) for h in hidden):
                 labels[name] = None
+                if name == "action":
+                    action_provenance = "missing"
         return {
             **base,
             "frame": row.frame,
@@ -752,6 +770,7 @@ def ingest_render(
             "labels": labels,
             "label_mask": {name: labels[name] not in (None, "unknown") for name in LABELS},
             "action_stored": row.stored,
+            "action_provenance": action_provenance,
             **({} if pictures is None else {"picture": picture(before.t + spec.time_offset_s) if pair else None}),
         }
 
@@ -802,6 +821,47 @@ def _world_ledges(telemetry: Mapping[int, Sequence[PairedRow]]) -> dict[str, lis
     return {k: [statistics.median(c[i] for c in found) for i in (0, 1)] for k, found in sides.items()}
 
 
+def sensitivity_summary(render: PairedRender) -> dict[str, Any]:
+    """Side-by-side coverage keeping state-only, stored-action, and inferred-neutral metrics separate."""
+    prov_frames = Counter(r["action_provenance"] for r in render.frames)
+    has_pic = [r for r in render.frames if r.get("picture", True) is not None]
+    out: dict[str, Any] = {
+        "frames": {
+            "total": len(render.frames),
+            "action_provenance": {k: prov_frames[k] for k in ("stored", "inferred_neutral", "missing")},
+            "usable_stored_action": sum(r["action_provenance"] == "stored" for r in has_pic),
+            "usable_inferred_neutral": sum(r["action_provenance"] == "inferred_neutral" for r in has_pic),
+            "usable_missing_action": sum(r["action_provenance"] == "missing" for r in has_pic),
+        }
+    }
+    for kind in ("ledge_option", "shield_exit"):
+        mine = [r for r in render.events if r["record"] == kind]
+        by_class: dict[str, dict[str, int]] = {}
+        for r in mine:
+            cls = str(r["labels"][kind])
+            bucket = by_class.setdefault(
+                cls,
+                {"total": 0, "state_only_usable": 0, "with_stored_action": 0, "with_inferred_neutral": 0},
+            )
+            bucket["total"] += 1
+            pic_ok = r.get("picture", True) is not None
+            state_ok = bool(r["label_mask"][kind]) and pic_ok
+            if state_ok:
+                bucket["state_only_usable"] += 1
+                if r["action_provenance"] == "stored":
+                    bucket["with_stored_action"] += 1
+                elif r["action_provenance"] == "inferred_neutral":
+                    bucket["with_inferred_neutral"] += 1
+        out[kind] = {
+            "total": len(mine),
+            "state_only_usable": sum(b["state_only_usable"] for b in by_class.values()),
+            "with_stored_action": sum(b["with_stored_action"] for b in by_class.values()),
+            "with_inferred_neutral": sum(b["with_inferred_neutral"] for b in by_class.values()),
+            "by_class": dict(sorted(by_class.items())),
+        }
+    return out
+
+
 # ------------------------------------------------------------------------------ export
 
 
@@ -813,12 +873,14 @@ def export_paired_pilot(
     hidden: Mapping[str, Sequence[Hidden]] | None = None,
     columns: Mapping[str, str] | None = None,
     pictures: Mapping[str, Sequence[float]] | None = None,
+    unstored_as_neutral: bool = False,
 ) -> dict[str, Any]:
     """Write `manifest.jsonl`, `records.jsonl`, and `timing_audit.json`, and return the report.
 
     Every render needs an audit. One that failed is listed with its reasons but gives no records:
     labels at the wrong time are worse than none. Write under `data/`, which Git ignores.
     `pictures` holds each video's picture times, see `ingest_render`.
+    `unstored_as_neutral` defaults to `False` (masked); set `True` only for opt-in sensitivity runs.
     """
     specs = list(specs)
     validate_paired_splits(specs)
@@ -845,19 +907,27 @@ def export_paired_pilot(
                 "time_offset_s": spec.time_offset_s,
                 "coordinates": "world",
                 "ingest_version": INGEST_VERSION,
+                "unstored_as_neutral": unstored_as_neutral,
                 "timing_ok": audits[spec.render_id].ok,
             }
             manifest.append(entry)
             if not entry["timing_ok"]:
                 continue
             seen = pictures.get(spec.render_id)
-            render = ingest_render(spec, hidden=hidden.get(spec.render_id, ()), columns=columns, pictures=seen)
+            render = ingest_render(
+                spec,
+                hidden=hidden.get(spec.render_id, ()),
+                columns=columns,
+                pictures=seen,
+                unstored_as_neutral=unstored_as_neutral,
+            )
             entry |= {
                 "frames": len(render.frames),
                 "labelled_frames": {n: sum(r["label_mask"][n] for r in render.frames) for n in LABELS},
                 "actions_not_stored": sum(r["action_stored"] is False for r in render.frames),
                 "open_ledge_holds": render.open_ledge_holds,
                 "open_shields": render.open_shields,
+                "sensitivity": sensitivity_summary(render),
             }
             if seen is not None:
                 entry["frames_with_picture"] = sum(r["picture"] is not None for r in render.frames)
@@ -871,6 +941,7 @@ def export_paired_pilot(
     write_jsonl(out / "manifest.jsonl", manifest)
     report = {
         "ingest_version": INGEST_VERSION,
+        "unstored_as_neutral": unstored_as_neutral,
         "records": count,
         "excluded": [e["render_id"] for e in manifest if not e["timing_ok"]],
         "renders": {name: audits[name].to_dict() for name in sorted(names)},
