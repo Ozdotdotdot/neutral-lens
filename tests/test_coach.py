@@ -48,12 +48,13 @@ def ko(t, side, before=3, after=None):
 
 class Game:
     """One game. `damage` holds `(t, value)` per side and `losses` are `(t, side)`, both
-    relative to the start. A new stock starts at 0 by itself."""
+    relative to the start. A new stock starts at 0 by itself. Without `timer` the match clock
+    was never read, so every time is a position in the video."""
 
-    def __init__(self, length, damage, losses, *, index=1, start=0.0, clock_start=420, reason="game_end", events=None, meta=None):
+    def __init__(self, length, damage, losses, *, index=1, start=0.0, clock_start=420, reason="game_end", events=None, meta=None, timer=False):
         self.start, self.end, self.index = start, start + length, index
         self.damage, self.losses = damage, sorted(losses)
-        self.clock_start, self.reason, self.meta = clock_start, reason, meta or {}
+        self.clock_start, self.reason, self.meta, self.timer = clock_start, reason, meta or {}, timer
         left = {"left": 3, "right": 3}
         self.events = events
         if events is None:
@@ -67,7 +68,8 @@ class Game:
         for i in range(round((self.end - self.start) / DT) + 1):
             now = round(i * DT, 3)
             t = self.start + now
-            rows.append(obs("timer", t, int(self.clock_start - now)))
+            if self.timer:
+                rows.append(obs("timer", t, int(self.clock_start - now)))
             for side in SIDES:
                 lost = [k for k, s in self.losses if s == side and k <= now + 1e-9]
                 rows.append(obs("stocks", t, 3 - len(lost), side))
@@ -576,6 +578,7 @@ def test_set_without_games(tmp_path):
 
 def test_games_from_the_real_segmenter(tmp_path):
     game = left_wins()
+    game.timer = True
     rows = [*game.observations(), *(obs("game_end", 100.0 + i * DT, True) for i in range(1, 8))]
     games = segment_games(rows, game.events)
     s = summarize_vod(save(tmp_path / "v", rows, game.events, games))
@@ -585,3 +588,58 @@ def test_games_from_the_real_segmenter(tmp_path):
 
 def test_clock_text_rounds_up_to_the_next_minute():
     assert [clock(t) for t in (0, 59.96, 61.25, 3725.0)] == ["0:00.0", "1:00.0", "1:01.2", "62:05.0"]
+
+
+# --------------------------------------------------------------------------- match clock
+
+
+def test_citation_shows_the_match_clock_when_it_is_known():
+    assert str(Citation(1, 46.2, 42.2, 48.2, "stock_loss", "6:24")) == "G1 6:24 [video 0:42.2, 0:48.2]"
+    assert str(Citation(1, 46.2, 42.2, 48.2, "stock_loss")) == "G1 0:46.2 [0:42.2, 0:48.2]"
+
+
+def test_match_clock_in_every_kind_of_citation(summarize):
+    game = Game(60, {"right": hits(10, 40, 80, 110)}, [(13, "right")], start=100, timer=True)
+    s = summarize(game, ledge=[departure(120)])
+    assert s.games[0].citation.game_clock == "7:00"
+    death = s.profiles["right"].deaths[0]
+    assert str(death.citation) == "G1 6:47 [video 1:49.0, 1:55.0]"
+    assert death.citation.t == 113  # the position in the video is still there
+    (run,) = s.runs
+    assert (run.game_clock, run.ko_game_clock, run.citation.game_clock) == ("6:50", "6:47", "6:50")
+    text = str(answer_question(s, "biggest_runs"))
+    assert "right lost the stock at 6:47 (G1 6:50 [video 1:47.9, 1:54.3]; G1 6:47 [video 1:49.0, 1:55.0])" in text
+    assert s.ledge["left"].departures[0].citation.game_clock == "6:40"
+
+
+def test_match_clock_in_the_reports(summarize):
+    s = summarize(Game(60, {"right": hits(10, 40, 80, 110)}, [(13, "right")], timer=True))
+    text = format_coaching_markdown(s)
+    assert "`G<game> <match clock> [video <clip start>, <clip end>]`" in text and "counts down" in text
+    assert "| 1 | right | 3 -> 2 | 110% | standard | 6:47 | [0:09.0, 0:15.0] |" in text
+    assert "| 1 | left | right | +110% | 0% -> 110% | 0% | yes, 6:47 | 6:50 | [0:07.9, 0:14.3] |" in text
+    (cited,) = to_dict(s)["facts"]["stock_losses"]["statements"][0]["citations"]
+    assert (cited["game_clock"], cited["t"], cited["label"]) == ("6:47", 13, "G1 6:47 [video 0:09.0, 0:15.0]")
+
+
+def test_video_time_where_the_match_clock_was_not_read(tmp_path):
+    """Only confirmed readings near the moment and inside the same game count."""
+    first = Game(60, {"left": [(5, 90), (30, 100)]}, [(10, "left"), (40, "left")], timer=True)
+    second = Game(60, {"left": [(0.5, 90)]}, [(1, "left")], index=2, start=61, timer=True)
+    rows = []
+    for row in [*first.observations(), *second.observations()]:
+        if row.field == "timer" and (35 < row.t < 45 or 61 <= row.t < 70):
+            row = obs("timer", row.t, 99, status="weak")
+        rows.append(row)
+    folder = save(tmp_path / "v", rows, [*first.events, *second.events], [first.segment(), second.segment()])
+    s = summarize_vod(folder)
+    assert [d.citation.game_clock for g in s.games for d in g.profiles["left"].deaths] == ["6:50", None, None]
+    text = format_coaching_markdown(s)
+    assert "| 100% | standard | 0:40.0 | [0:36.0, 0:42.0] |" in text
+    assert "| 90% | standard | 6:50 | [0:06.0, 0:12.0] |" in text
+    assert "1:39" not in text
+
+
+def test_report_without_a_match_clock_does_not_mention_one(rich):
+    text = format_coaching_markdown(rich)
+    assert "Citations read `G<game> <video time> [clip start, clip end]`" in text and "match clock" not in text

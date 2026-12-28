@@ -6,8 +6,8 @@
 Input is a folder written by `smash_vl.dataset`: `games.jsonl`, `stock_losses.jsonl`,
 `observations.jsonl.gz` and, if there is one, `ledge_departures.jsonl`. No video is opened.
 
-Every `Statement` carries at least one `Citation` (game, video time, clip), and one without
-raises. The rows are checked against each other first, because a confirmed row can be wrong:
+Every `Statement` carries at least one `Citation` (game, match clock or video time, clip), and
+one without raises. The rows are checked against each other first, because a confirmed row can be wrong:
 
   - The damage reader can lose a leading digit (122 -> 27 -> 127). A number that falls without
     a stock loss is not used until it is back, so it is neither a hit nor a death percentage.
@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterable, Literal, NamedTuple
 
 from smash_vl.dataset.builder import read_observations
 from smash_vl.dataset.segment import GameSegment
+from smash_vl.game_clock import GameClockIndex
 from smash_vl.readers.ledge import OPTIONS, OUTCOMES, LedgeDepartureEvent
 from smash_vl.schema import StockLossEvent
 
@@ -76,20 +77,28 @@ def clock(t: float) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Citation:
-    """Where to look: a moment in one game and the clip around it, in video seconds."""
+    """Where to look: a moment in one game and the clip around it, in video seconds.
+
+    `game_clock` is what the match timer on the screen read at `t`, such as `6:24`. It counts
+    down, and is `None` where no timer reading is near.
+    """
 
     game_index: int
     t: float
     clip_start: float
     clip_end: float
     kind: str  # stock_loss, damage_run, ledge_departure or game
+    game_clock: str | None = None
 
     def __str__(self) -> str:
-        return f"G{self.game_index} {clock(self.t)} [{clock(self.clip_start)}, {clock(self.clip_end)}]"
+        clip = f"{clock(self.clip_start)}, {clock(self.clip_end)}"
+        if self.game_clock is not None:
+            return f"G{self.game_index} {self.game_clock} [video {clip}]"
+        return f"G{self.game_index} {clock(self.t)} [{clip}]"
 
 
-def _cite(game: int, t: float, start: float, end: float, kind: str) -> Citation:
-    return Citation(game, round(t, 3), round(max(0.0, start), 3), round(end, 3), kind)
+def _cite(game: int, t: float, start: float, end: float, kind: str, game_clock: str | None) -> Citation:
+    return Citation(game, round(t, 3), round(max(0.0, start), 3), round(end, 3), kind, game_clock)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,10 +178,12 @@ class DamageRun:
     hits: list[tuple[float, int, int]]  # (confirmed at, number before, number after)
     clip_start: float
     clip_end: float
+    game_clock: str | None = None  # the match clock at `start_t`
+    ko_game_clock: str | None = None  # and at `ko_t`
 
     @property
     def citation(self) -> Citation:
-        return Citation(self.game_index, self.start_t, self.clip_start, self.clip_end, "damage_run")
+        return Citation(self.game_index, self.start_t, self.clip_start, self.clip_end, "damage_run", self.game_clock)
 
 
 @dataclass(slots=True)
@@ -329,6 +340,7 @@ class VodRows:
     stocks: dict[str, _Trace]
     observations: int
     model_versions: dict[str, str]
+    clocks: GameClockIndex = field(default_factory=lambda: GameClockIndex([]))
 
 
 def _rows(path: pathlib.Path, build: Callable[[dict[str, Any]], Any]) -> list[Any]:
@@ -358,6 +370,7 @@ def load_vod(folder: str | pathlib.Path, *, vod_id: str | None = None) -> VodRow
     ledge = _rows(ledge_file, LedgeDepartureEvent.from_dict) if ledge_file.is_file() else None
     traces: dict[str, dict[str, _Trace]] = {name: {s: _Trace() for s in SIDES} for name in ("damage_pct", "stocks")}
     versions: dict[str, str] = {}
+    timer: list[tuple[float, float]] = []
     count, last = 0, float("-inf")
     observations = folder / "observations.jsonl.gz"
     if not observations.is_file():
@@ -368,6 +381,8 @@ def load_vod(folder: str | pathlib.Path, *, vod_id: str | None = None) -> VodRow
             if obs.t < last:
                 raise ValueError
             last = obs.t
+            if obs.field == "timer" and obs.status == "ok" and obs.value is not None:
+                timer.append((obs.t, float(obs.value)))
             if obs.field in traces and obs.screen_side in SIDES:
                 versions[obs.field] = obs.model_version
                 # Only "ok" is confirmed. A blank or unknown display never becomes a number.
@@ -388,6 +403,7 @@ def load_vod(folder: str | pathlib.Path, *, vod_id: str | None = None) -> VodRow
         stocks=traces["stocks"],
         observations=count,
         model_versions={k: v if _NAME.fullmatch(v) else "unrecognized" for k, v in sorted(versions.items())},
+        clocks=GameClockIndex(timer),
     )
 
 
@@ -555,6 +571,7 @@ def _find_runs(
     losses: dict[str, list[float]],
     uncertain_end: bool,
     disputed: list[DisputedLoss],
+    clocks: GameClockIndex,
     cfg: CoachConfig,
 ) -> list[DamageRun]:
     """Longest unanswered strings of damage, taken greedily in time order."""
@@ -606,6 +623,8 @@ def _find_runs(
                     hits=[(round(h.t, 3), h.before, h.after) for h in hits],
                     clip_start=round(max(0.0, start - cfg.run_pad_s), 3),
                     clip_end=round(last.t + cfg.run_pad_s, 3),
+                    game_clock=clocks.lookup(start),
+                    ko_game_clock=None if ko is None else clocks.lookup(ko),
                 )
             )
 
@@ -631,9 +650,10 @@ def _summarize_game(game: GameSegment, rows: VodRows, in_totals: bool, cfg: Coac
     n = game.game_index
     spans = {s: rows.damage[s].between(game.start_t, game.end_t + RESPAWN_S) for s in SIDES}
     good, bad = _check_losses(game, rows, spans, cfg)
+    clocks = rows.clocks.between(game.start_t, game.end_t)
 
     def ko_clip(t: float) -> Citation:
-        return _cite(n, t, t - cfg.ko_pre_s, t + cfg.ko_post_s, "stock_loss")
+        return _cite(n, t, t - cfg.ko_pre_s, t + cfg.ko_post_s, "stock_loss", clocks.lookup(t))
 
     disputed = [
         DisputedLoss(n, e.screen_side, round(e.t, 3), e.stocks_before, e.stocks_after, why, ko_clip(e.t))
@@ -746,7 +766,7 @@ def _summarize_game(game: GameSegment, rows: VodRows, in_totals: bool, cfg: Coac
         comeback_deficit=deficit,
         comeback_from=origin,
         profiles={s: _profile(s, (d for d in deaths if d.side == s)) for s in SIDES},
-        runs=_find_runs(game, damage, losses, winner is None, disputed, cfg),
+        runs=_find_runs(game, damage, losses, winner is None, disputed, clocks, cfg),
         disputed=disputed,
         coverage=GameCoverage(
             timer=game.timer_coverage,
@@ -756,7 +776,7 @@ def _summarize_game(game: GameSegment, rows: VodRows, in_totals: bool, cfg: Coac
             unlocated_damage=lost_track,
             issues=issues,
         ),
-        citation=_cite(n, game.start_t, game.start_t, game.end_t, "game"),
+        citation=_cite(n, game.start_t, game.start_t, game.end_t, "game", clocks.lookup(game.start_t)),
     )
 
 
@@ -824,7 +844,7 @@ def _compare(games: list[GameCoachingSummary]) -> SetAdaptationComparison:
 
 
 def _ledge(
-    events: list[LedgeDepartureEvent], games: list[GameCoachingSummary], cfg: CoachConfig
+    events: list[LedgeDepartureEvent], games: list[GameCoachingSummary], clocks: GameClockIndex, cfg: CoachConfig
 ) -> tuple[dict[str, LedgeProfile], int]:
     found: dict[str, list[LedgeDeparture]] = {s: [] for s in SIDES}
     outside = 0
@@ -850,6 +870,7 @@ def _ledge(
                     e.t_grab - cfg.ledge_pre_s,
                     e.t_depart + cfg.ledge_post_s,
                     "ledge_departure",
+                    clocks.between(game.start_t, game.end_t).lookup(e.t_depart),
                 ),
             )
         )
@@ -886,7 +907,7 @@ def summarize_rows(rows: VodRows, config: CoachConfig | None = None) -> SetCoach
             fresh = max(start, fresh or 0)
         games.append(_summarize_game(game, rows, not partial, cfg))
     inside = {(e.screen_side, round(e.t, 3)) for g in rows.games for e in g.ko_events}
-    ledge, ledge_outside = _ledge(rows.ledge, games, cfg) if rows.ledge is not None else (None, 0)
+    ledge, ledge_outside = _ledge(rows.ledge, games, rows.clocks, cfg) if rows.ledge is not None else (None, 0)
     return SetCoachingSummary(
         vod_id=rows.vod_id,
         games=games,
@@ -957,14 +978,15 @@ def describe_run(r: DamageRun) -> str:
         f"{r.end_t - r.start_t:.1f} s while {r.attacker_side} took {r.attacker_damage_taken}%"
     )
     if r.ended_in_ko:
-        return f"{text}; {r.victim_side} lost the stock at {clock(r.ko_t or 0.0)}"
+        return f"{text}; {r.victim_side} lost the stock at {r.ko_game_clock or clock(r.ko_t or 0.0)}"
     return f"{text}; whether a stock loss followed is not known" if r.ko_uncertain else text
 
 
 def cite_run(r: DamageRun, cfg: CoachConfig) -> tuple[Citation, ...]:
     if r.ko_t is None:
         return (r.citation,)
-    return (r.citation, _cite(r.game_index, r.ko_t, r.ko_t - cfg.ko_pre_s, r.ko_t + cfg.ko_post_s, "stock_loss"))
+    loss = _cite(r.game_index, r.ko_t, r.ko_t - cfg.ko_pre_s, r.ko_t + cfg.ko_post_s, "stock_loss", r.ko_game_clock)
+    return (r.citation, loss)
 
 
 def describe_departure(d: LedgeDeparture) -> str:

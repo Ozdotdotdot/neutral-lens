@@ -560,6 +560,101 @@ def test_a_wobble_of_the_estimate_does_not_split_a_hang():
     assert (e.t_grab, e.t_depart, e.observed_option) == ((whole := decide(rows)[0]).t_grab, whole.t_depart, "jump")
 
 
+def test_a_chip_does_not_knock_anyone_off_the_ledge():
+    getup, late = PATHS["normal_getup"], LEAVE + 1.2
+    for amount, option in ((1.0, "normal_getup"), (2.0, "normal_getup"), (4.0, "hit_on_ledge")):
+        (e,) = decide(ledge_rows(getup, taken=[(LEAVE, amount)]))
+        # The tick came while still hanging, so it is no part of the two seconds after.
+        assert (e.observed_option, e.outcome_2s) == (option, "hit_taken" if amount == 4.0 else "escaped_no_hit")
+    # A launch shows that even a small hit was no mere tick.
+    (e,) = decide(ledge_rows(PATHS["hit_on_ledge"], taken=[(LEAVE, 2.0)]))
+    assert e.observed_option == "hit_on_ledge"
+    # And a jump under fire stays a jump.
+    (e,) = decide(ledge_rows(PATHS["jump"], taken=[(LEAVE + 0.1, 1.0)], dealt=[(late, 8.0)]))
+    assert (e.observed_option, e.outcome_2s, e.damage_taken_2s, e.damage_dealt_2s) == ("jump", "hit_dealt", 1.0, 8.0)
+
+
+@pytest.mark.parametrize(
+    ("taken", "dealt", "outcome"),
+    [
+        ([(0.4, 2.0)], [(1.2, 10.0)], "hit_dealt"),
+        ([(0.4, 1.0), (0.9, 2.0), (1.5, 2.0)], [(1.2, 8.0)], "hit_dealt"),
+        ([(1.2, 10.0)], [(0.4, 2.0)], "hit_taken"),  # the same for the other side
+        ([(0.4, 2.0)], [(1.2, 4.0)], "hit_taken"),  # neither is a real hit: the first one counts
+        ([(0.4, 3.0)], [(1.2, 10.0)], "hit_taken"),  # no mere chip
+        ([(0.4, 2.0), (0.8, 9.0)], [(1.2, 10.0)], "hit_taken"),  # the first real hit counts
+        ([(0.4, 1.0)], [], "hit_taken"),
+    ],
+)
+def test_a_chip_does_not_outweigh_a_real_hit(taken, dealt, outcome):
+    late = [[(LEAVE + t, amount) for t, amount in hits] for hits in (taken, dealt)]
+    (e,) = decide(ledge_rows(PATHS["normal_getup"], taken=late[0], dealt=late[1]))
+    assert e.outcome_2s == outcome
+    # The totals still hold every point.
+    assert (e.damage_taken_2s, e.damage_dealt_2s) == tuple(sum(a for _, a in hits) for hits in (taken, dealt))
+    assert ("chip_ignored" in e.meta) == (outcome == "hit_dealt" or taken == [(1.2, 10.0)])
+
+
+def test_a_jump_after_the_getup_is_not_a_ledge_jump():
+    def then_jump(path, start):
+        return lambda dt: path(dt) if dt < start else (path(start)[0], path(start)[1] - 1.8 * (dt - start))
+
+    for name, stand in (("normal_getup", (-0.05, -0.13)), ("roll", (-0.2, -0.13))):
+        (e,) = decide(ledge_rows(then_jump(ramp(*stand, 0.25), 0.5)))
+        assert e.observed_option == name and e.meta["why"].endswith("then jumped")
+    # Straight from the ledge it is one, however far in it drifts, and so is a late rise without a stand.
+    (e,) = decide(ledge_rows(ramp(-0.12, -0.40, 0.4)))
+    assert e.observed_option == "jump"
+    (e,) = decide(ledge_rows(ramp(-0.08, -0.30, 0.65)))
+    assert e.observed_option == "jump"
+
+
+def test_a_marker_lost_and_found_at_the_same_ledge_is_one_hang():
+    def vanish(gone, back, where=HANG):
+        """Hidden for a while, then hanging for half a second more, then a roll."""
+        return lambda dt: None if gone <= dt < back else where if dt < back + 0.5 else PATHS["roll"](dt - back - 0.5)
+
+    (e,) = decide(ledge_rows(vanish(0.0, 0.8), end=8.0))
+    assert e.observed_option == "roll" and e.t_grab == pytest.approx(GRAB, abs=0.12)
+    assert e.t_depart == pytest.approx(LEAVE + 1.3, abs=0.12)
+    # After a longer time nobody knows: two events, as before.
+    assert [e.observed_option for e in decide(ledge_rows(vanish(0.0, 1.3), end=8.0))] == ["unknown", "roll"]
+
+    def seen_away(dt):
+        return (0.2, 0.1) if 0.65 < dt < 0.75 else vanish(0.0, 0.8)(dt)
+
+    assert len(decide(ledge_rows(seen_away, end=8.0))) == 2
+
+
+def test_passing_below_the_ledge_on_the_way_up_is_not_a_hang():
+    def recovery(dt):  # spins low below the ledge, swings out, then grabs it and rolls
+        if dt < 0.3:
+            return 0.02, 0.11
+        if dt < 0.7:
+            return 0.15, 0.10
+        return HANG if dt < 1.1 else PATHS["roll"](dt - 1.1)
+
+    rows = ledge_rows(lambda dt: recovery(dt + 0.5), end=8.0)
+    rows = [
+        position(r.t, "left", recovery(r.t - GRAB)) if r.field == "fighter_pos" and r.screen_side == "left" and r.t >= GRAB
+        else r
+        for r in rows
+    ]  # fmt: skip
+    (e,) = decide(rows)
+    assert e.observed_option == "roll" and e.t_grab == pytest.approx(GRAB + 0.7, abs=0.05)
+
+
+def test_a_regrab_with_an_unseen_departure_is_kept():
+    """`unknown` says that the departure was not seen well, not that there was no hang."""
+
+    def regrab(dt):
+        return PATHS["drop_aerial_or_regrab"](dt) if dt < 0.42 else (HANG if dt < 1.0 else None)
+
+    first, second = decide(ledge_rows(regrab, end=8.0))
+    assert (first.observed_option, second.observed_option) == ("drop_aerial_or_regrab", "unknown")
+    assert first.meta["regrab_t"] == second.t_grab
+
+
 def test_ledge_detector_is_causal():
     rows = ledge_rows(PATHS["getup_attack"], dealt=[(LEAVE + 0.3, 9.0)])
     detector, seen = LedgeDepartureDetector(), []

@@ -67,6 +67,8 @@ A statement without a citation cannot be created: `Statement` raises. Outputs na
 
 A best of five. This is the real output, shortened: stock losses of game 4 only, and 6 of the 38 runs.
 
+It was made before citations carried the match clock. Where the timer was read within 2.5 s, in the same game, a moment is now given as the clock on the screen, and the clip stays in video time: `G1 6:24 [video 0:42.2, 0:48.2]`. The tables show `6:24` too. Elsewhere the video time below remains. In the JSON, every citation has both `t` and `game_clock`.
+
 ````markdown
 # Coaching brief: `bobc8_001`
 

@@ -19,7 +19,7 @@ from typing import Any, Iterable, Iterator, Literal, get_args
 
 from smash_vl.schema import Observation, StockLossEvent
 
-MODEL_VERSION = "ledge-departure-v1"
+MODEL_VERSION = "ledge-departure-v2"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 LedgeOption = Literal[
@@ -103,6 +103,10 @@ class LedgeThresholds:
     moved: float = 0.045  # distance from the resting place that is a departure
     wobble_s: float = 0.1  # back at rest this soon after a departure: the same hang
     hang_gap_s: float = 0.6  # marker lost for longer: the departure itself was not seen
+    lost_hang_s: float = 1.0  # lost no longer than this, then found hanging again: the same hang
+    # A hang is one fixed pose. A "hang" this much lower, this shortly before one, was the way up to it.
+    approach_s: float = 1.0
+    approach_low: float = 0.08
     # Option, from the path during `option_s` after the departure.
     option_s: float = 0.7
     min_seen: float = 0.6
@@ -115,12 +119,20 @@ class LedgeThresholds:
     arc_fall: float = 0.05  # standing up also lifts it, by the height of the fighter
     roll_in: float = 0.14
     getup_in: float = 0.015
+    # Stood on the deck: stayed within `stand_move` for `stand_s`. A rise later than `getup_s` is
+    # then a jump from the stage, not from the ledge.
+    stand_s: float = 0.15
+    stand_move: float = 0.04
+    getup_s: float = 0.35
     attack_s: float = 0.45
     ledge_hit_s: float = 0.15
+    min_ledge_hit: float = 4.0  # less damage than this needs a launch to count as hit off the ledge
     launch_speed: float = 1.6
     # Outcome.
     window_s: float = 2.0
     min_hit: float = 0.05
+    chip: float = 2.0  # a tick this small does not decide the outcome
+    real_hit: float = 5.0  # if a hit this large follows
     damage_wait_s: float = 0.6
     ko_wait_s: float = 4.5
     stream_gap_s: float = 0.75
@@ -323,12 +335,20 @@ class LedgeDepartureDetector:
         self._depart(side, hang, t, path, row, seen_leaving=True)
 
     def _join(self, side: Side, hang: _Hang) -> None:
-        """Undo a departure that was only a wobble: no fighter regrabs a ledge that fast."""
+        """Undo a departure that this new hang on the same ledge shows to have been none."""
+        k = self.k
         for e in self._episodes:
-            if e.side == side and e.ledge == hang.ledge and 0 <= hang.first - e.t_depart <= self.k.wobble_s:
-                hang.first = e.t_grab
-                self._episodes.remove(e)
-                return
+            away = hang.first - e.t_depart
+            if e.side != side or e.ledge != hang.ledge or away < 0:
+                continue
+            # Nobody saw it leave, and it was seen nowhere else since: it still hangs there.
+            unseen = not e.seen_leaving and all(s.ledge == e.ledge and self._in_zone(s, k.leave) for s in e.path)
+            if away <= k.wobble_s or (unseen and away <= k.lost_hang_s):
+                hang.first = e.t_grab  # No fighter regrabs a ledge as fast as a wobble.
+            elif away > k.approach_s or e.level - self._rest(hang)[1] < k.approach_low:
+                continue
+            self._episodes.remove(e)
+            return
 
     @staticmethod
     def _rest(hang: _Hang) -> tuple[float, float]:
@@ -424,9 +444,10 @@ class LedgeDepartureDetector:
                     # Away from the stage or straight up, faster than any fighter jumps.
                     outward = (b.out - a.out) / (b.t - a.t)
                     launch = max(launch, outward if outward > 0 else 0.0, (a.y - b.y) / (b.t - a.t) / 1.5)
-        prompt = [h for h in own if h.t <= e.t_depart + k.ledge_hit_s]
+        prompt = sum(h.amount for h in own if h.t <= e.t_depart + k.ledge_hit_s)
         flung = [h for h in own if h.since <= e.t_depart + k.ledge_hit_s]
-        if prompt or (flung and launch >= k.launch_speed):
+        # A tick of 1-2% from a projectile or a lasting effect knocks nobody off the ledge.
+        if prompt >= k.min_ledge_hit or (flung and launch >= k.launch_speed):
             return "hit_on_ledge", 0.9, "own damage rose as the hang ended"
         if not e.seen_leaving:
             return "unknown", 0.2, "marker lost while hanging"
@@ -436,6 +457,8 @@ class LedgeDepartureDetector:
         gap = 0.0
         in_far = peak = 0.0
         landed: _Sample | None = None
+        still: _Sample | None = None  # where the marker last came to rest over the deck
+        stood = jumped_later = False
         for idx, (before, s) in enumerate(zip(times, path)):
             gap = max(gap, s.t - before)
             if gap > k.max_gap_s:
@@ -453,30 +476,50 @@ class LedgeDepartureDetector:
                             "drop_double_jump", confidence, "dropped off the ledge, then jumped above the deck"
                         )
                 return self._sure("drop_aerial_or_regrab", confidence, "went down or away from the stage first")
-            if e.level - s.y >= k.jump_rise:
-                return self._sure("jump", confidence, "rose far above the deck")
-            peak = max(peak, e.level - s.y)
-            if peak >= k.arc_rise and peak - (e.level - s.y) >= k.arc_fall:
-                return self._sure("jump", confidence, "rose and came down again")
+            rise = e.level - s.y
+            peak = max(peak, rise)
+            arc = peak >= k.arc_rise and peak - rise >= k.arc_fall
+            if rise >= k.jump_rise or arc:
+                if stood and s.t - e.t_depart >= k.getup_s:
+                    jumped_later = True
+                    break
+                why = "rose far above the deck" if rise >= k.jump_rise else "rose and came down again"
+                return self._sure("jump", confidence, why)
+            if s.out > -k.getup_in or rise >= k.arc_rise:
+                still = None
+            elif still is None or math.hypot(s.out - still.out, s.y - still.y) > k.stand_move:
+                still = s
+            else:
+                stood |= s.t - still.t >= k.stand_s
             if s.out < in_far:
                 in_far, landed = s.out, s
         seen = len(path) / max(e.pictures, 1)
         tail = min(self.clock, e.t_depart + k.option_s) - times[-1]
         if e.regrab_t is not None and e.regrab_t <= e.t_depart + k.window_s and landed is None:
             return self._sure("drop_aerial_or_regrab", confidence, "back on the ledge")
-        if gap > k.max_gap_s or tail > k.max_gap_s or seen < k.min_seen:
+        # Too few sightings could hide a roll, but not from where the fighter was seen to stand.
+        if gap > k.max_gap_s or tail > k.max_gap_s or (seen < k.min_seen and not stood):
             return "unknown", 0.2, "path not seen well enough"
         if self.clock < e.t_depart + k.option_s - 0.1:
             return "unknown", 0.2, "footage ends before the option is clear"
         inward = -in_far
+        then = ", then jumped" if jumped_later else ""
         if inward >= k.roll_in:
-            return self._sure("roll", confidence, "moved far along the deck")
+            return self._sure("roll", confidence, "moved far along the deck" + then)
         if inward >= k.getup_in and landed is not None:
             dealt = self._hits_in(_other(e.side), e.t_depart, e.t_depart + k.attack_s)
             if any(h.t <= e.t_depart + k.attack_s for h in dealt):
                 return self._sure("getup_attack", confidence, "short move onto the deck, opponent hit at once")
-            return self._sure("normal_getup", confidence, "short move onto the deck")
+            return self._sure("normal_getup", confidence, "short move onto the deck" + then)
         return "unknown", 0.2, "path fits no option"
+
+    def _deciding_hit(self, hits: list[_Hit]) -> _Hit:
+        """The first hit, unless it is a mere chip and a real hit on one side follows."""
+        k = self.k
+        solid = [h for h in hits if h.amount > k.chip]
+        if hits[0].amount <= k.chip and any(h.side == solid[0].side and h.amount >= k.real_hit for h in solid):
+            return solid[0]
+        return hits[0]
 
     def _sure(self, option: LedgeOption, confidence: float, why: str) -> tuple[LedgeOption, float, str]:
         if confidence < self.k.min_confidence:
@@ -510,7 +553,10 @@ class LedgeDepartureDetector:
             outcome = "interrupted_clip"
             meta["interrupted"] = "footage ended or was cut inside the window"
         elif hits:
-            outcome = "hit_taken" if hits[0].side == e.side else "hit_dealt"
+            first = self._deciding_hit(hits)
+            outcome = "hit_taken" if first.side == e.side else "hit_dealt"
+            if first.side != hits[0].side:
+                meta["chip_ignored"] = True
         elif all(read.values()) and (not vanished or their_loss):
             outcome = "escaped_no_hit"
         else:

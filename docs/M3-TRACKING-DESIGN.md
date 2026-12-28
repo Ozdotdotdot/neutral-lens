@@ -85,19 +85,20 @@ Such rows have `status="weak"` and `meta["source"]="body_track"`, with `unseen_t
 Distances are in stage widths: `out` is beyond the corner, `y` is below the deck.
 
 - **Hang:** the marker rests at least 0.1 s with `out` −0.04…0.06 and `y` −0.085…0.12. A departure undone within 0.1 s counts as a wobble of the estimate, not as a regrab.
+- **One hang, one event** (`ledge-departure-v2`): a marker lost while hanging and found at the same ledge within 1.0 s, without being seen elsewhere, is still the same hang. And since a hang is one fixed pose, a "hang" that rests ≥ 0.08 lower than one that starts within 1.0 s was only the way up to it, and is dropped. A regrab with an `unknown` option is kept: `unknown` means that the departure was badly seen, not that there was no hang.
 - **Option**, from the path in the next 0.7 s, in this order:
 
 | Option | Rule |
 |---|---|
-| `hit_on_ledge` | own damage rises within 0.15 s of the departure, or shortly after together with a launch |
+| `hit_on_ledge` | own damage rises by ≥ 4 % within 0.15 s of the departure, or by any amount about then together with a launch. A chip of 1–2 % alone does not count |
 | `drop_aerial_or_regrab` | first goes ≥ 0.05 down or ≥ 0.09 outward, or is back on the ledge |
-| `jump` | rises ≥ 0.19, or rises ≥ 0.11 and comes down again by ≥ 0.05 |
+| `jump` | rises ≥ 0.19, or rises ≥ 0.11 and comes down again by ≥ 0.05. Not if it first stood on the deck (still for ≥ 0.15 s) and rose ≥ 0.35 s after the departure: that is a jump after a getup or roll |
 | `roll` | ends ≥ 0.14 inward |
 | `getup_attack` | short move inward, and the opponent takes damage within 0.45 s |
 | `normal_getup` | short move inward, nothing else |
 | `unknown` | path has a hole > 0.2 s, too few sightings, low confidence, or fits nothing |
 
-- **Outcome** within 2 s: `ko` if the departing fighter loses a stock, else `interrupted_clip` if the footage stops or damage cannot be read, else whichever of `hit_taken` / `hit_dealt` came first, else `escaped_no_hit`. All hits are kept in `meta["hits"]`.
+- **Outcome** within 2 s: `ko` if the departing fighter loses a stock, else `interrupted_clip` if the footage stops or damage cannot be read, else whichever of `hit_taken` / `hit_dealt` came first, else `escaped_no_hit`. A leading chip of ≤ 2 % is passed over if the first larger hit's side lands one of ≥ 5 % (`meta["chip_ignored"]`); the damage totals keep it. All hits are kept in `meta["hits"]`.
 - These are descriptions of movement. **No button press or intent is inferred.** A `getup_attack` that misses looks like a `normal_getup` here.
 - The hang zone and the arc rule come from a few real hangs in the DEV clip. **All other option thresholds are first guesses, tested on synthetic paths only.**
 
@@ -152,6 +153,24 @@ All by eye, by the author of the code, on random samples.
 | 138.72 → 139.08 | P1 | `unknown` / `hit_dealt` | new | Real hang |
 | 142.75 → 143.08 | P1 | `drop_aerial_or_regrab` / `escaped_no_hit` | new | **False.** P2 hangs there, while P1 passes just below |
 | 143.62 → 144.05 | P1 | `unknown` / `escaped_no_hit` | yes | Real hang |
+
+The table shows `ledge-departure-v1`.
+
+**Human review and `ledge-departure-v2`.** A player reviewed all eight events. The v2 rules were written from that review, so this is **DEV verification, not accuracy**. Scored with `eval_m3`; below, v1 and v2 mean the ledge rules:
+
+| Same tracker (v2), ledge rules: | `ledge-departure-v1` | `ledge-departure-v2` |
+|---|---:|---:|
+| Events | 8 | 7 |
+| Precision, matched within 1 s | 7 / 8 | 7 / 7 |
+| Precision, matched within 0.5 s | 7 / 8 | 6 / 7, see below |
+| Outcome right (1 s) | 5 / 7 | 7 / 7 |
+| Option right (1 s) | 0 / 7 | 1 / 7 |
+| Option answered (1 s) | 4 / 7 | 2 / 7 |
+
+- **The two events near 143 s are one hang, and the later one is real.** The pictures show Ivysaur spinning below the ledge at 142.75 s while Joker hangs there, then Ivysaur's own hang at 143.60–144.05 s, a jump, and only at 144.3 s the Pokémon Change. The review sheet has it the other way round: 143.08 s is marked valid and 144.05 s the duplicate. v2 keeps the real one. At 0.5 s that counts as one missed and one false event.
+- **80.82 s** no longer reads `hit_on_ledge`, but the marker is hidden for the 0.6 s that follow, so the option is `unknown` and not yet `normal_getup`.
+- **45.95 s** is a drop and double jump to the player. The marker never shows below its hanging place, so it still reads `jump`.
+- **The other half of the pictures** (every second picture, starting one later) was not used to write the rules. There v2 gets 3 of 6 options (v1: 1) and 6 of 6 outcomes (v1: 4) right within 1 s. Its `drop_double_jump` at 46.2 s is luck: the position leaps 0.35 stage widths in two pictures. The same kind of leap makes the jump at 94.5 s a false `drop_double_jump`. **Implausible leaps are not filtered yet.**
 
 The two hangs still missed:
 

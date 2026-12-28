@@ -23,11 +23,12 @@ from smash_vl.coach.analytics import (
     describe_run,
 )
 
-REPORT_VERSION = "coach-report-v1"
+REPORT_VERSION = "coach-report-v2"
 GROUNDING_RULES = (
     "State only what is in `facts`, and repeat the citations of each fact you use.",
     "An unknown value stays unknown. Do not estimate it.",
     "Do not name causes, button presses, intentions or better choices: the rows do not contain them.",
+    "`game_clock` is the match timer on the screen, which counts down. All other times are seconds of the video.",
     "`left` and `right` are screen sides. Nothing here says who the players are, or that they kept their sides.",
 )
 CAVEATS = (
@@ -92,6 +93,13 @@ def _table(head: list[str], rows: list[list[Any]]) -> list[str]:
     return ["| " + " | ".join(str(cell) for cell in line) + " |" for line in lines]
 
 
+def _has_game_clock(s: SetCoachingSummary) -> bool:
+    deaths = [d.citation for g in s.games for p in g.profiles.values() for d in p.deaths]
+    departures = [d.citation for p in (s.ledge or {}).values() for d in p.departures]
+    cited = [*(g.citation for g in s.games), *deaths, *(r.citation for r in s.runs), *departures]
+    return any(c.game_clock is not None for c in cited)
+
+
 def _key_moments(s: SetCoachingSummary) -> list[Statement]:
     out = []
     for side in SIDES:
@@ -115,7 +123,11 @@ def _key_moments(s: SetCoachingSummary) -> list[Statement]:
 
 
 def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10) -> str:
-    """A brief to read next to the video. All times are positions in the video."""
+    """A brief to read next to the video.
+
+    Moments are given on the match clock (`6:24`) where the timer was read, and as a position
+    in the video (`0:46.2`) where it was not. Clips are always positions in the video.
+    """
     s = summary
     wins = {side: sum(g.winner == side for g in s.counted) for side in SIDES}
     unknown = len(s.counted) - sum(wins.values())
@@ -124,7 +136,13 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
         "",
         f"{len(s.counted)} games: left won {wins['left']}, right won {wins['right']}"
         + (f", {unknown} without a known winner." if unknown else ".")
-        + " Citations read `G<game> <video time> [clip start, clip end]`. Left and right are screen sides.",
+        + (
+            " Citations read `G<game> <match clock> [video <clip start>, <clip end>]`. The match clock is the timer on "
+            "the screen and counts down, like `6:24`. A time with tenths, like `0:46.2`, is a position in the video."
+            if _has_game_clock(s)
+            else " Citations read `G<game> <video time> [clip start, clip end]`."
+        )
+        + " Left and right are screen sides.",
         "",
         "## Games",
         "",
@@ -175,7 +193,7 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
                     NONE if d.stocks_before is None else f"{d.stocks_before} -> {d.stocks_after}",
                     _pct(d.death_pct) + (f" ({d.later_pct}% just after)" if d.later_pct else ""),
                     d.category,
-                    clock(d.t),
+                    d.citation.game_clock or clock(d.t),
                     _clip(d.citation),
                 ]
                 for d in deaths
@@ -203,8 +221,8 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
                     f"+{r.damage_dealt}%",
                     f"{r.damage_from}% -> {r.damage_to}%",
                     f"{r.attacker_damage_taken}%",
-                    f"yes, {clock(r.ko_t)}" if r.ko_t is not None else "unknown" if r.ko_uncertain else "no",
-                    clock(r.start_t),
+                    f"yes, {r.ko_game_clock or clock(r.ko_t)}" if r.ko_t is not None else "unknown" if r.ko_uncertain else "no",
+                    r.game_clock or clock(r.start_t),
                     _clip(r.citation),
                 ]
                 for r in shown
