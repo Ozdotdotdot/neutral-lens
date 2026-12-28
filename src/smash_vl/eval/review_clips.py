@@ -365,6 +365,17 @@ def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str
     media = (
         f'<video controls muted loop playsinline preload="none" src="{html.escape(clip)}"></video>' if clip else ""
     )
+    valid_q = (
+        f"1. Did {player} actually grab and leave the {row['ledge_side']} ledge around {when}? "
+        "(Choose yes even if the engine guessed the wrong option or outcome)"
+        if ledge
+        else f"1. Did {player} actually lose a stock around {when}?"
+    )
+    valid_opts = (
+        [("true", "yes — real ledge departure"), ("false", "no — false detection or duplicate")]
+        if ledge
+        else [("true", "yes — real stock loss"), ("false", "no — false detection or duplicate")]
+    )
     option = _choice(row, "observed_option", f"2. What did {player} visibly do at {when}?", words) if ledge else ""
     return f"""<article data-id="{html.escape(row["event_id"])}">
 <h2>{number}. {kind} at {html.escape(when)} <span class="badge {side_cls}">{player}{where}</span></h2>
@@ -378,7 +389,7 @@ def _card(number: int, row: dict[str, Any], strip: str, clip: str | None) -> str
 <img alt="Five frames around the event" src="data:image/jpeg;base64,{strip}">
 {media}
 <div class="answers">
-{_choice(row, "clip_valid", f"1. Does the clip actually show {player} doing this event{where}?", [("true", "yes"), ("false", "no")])}
+{_choice(row, "clip_valid", valid_q, valid_opts)}
 {option}
 {_choice(row, "outcome_2s", f"{3 if ledge else 2}. What happened to {player} within 2 s after {when}?", [(o, o.replace("_", " ")) for o in OUTCOMES])}
 </div>
