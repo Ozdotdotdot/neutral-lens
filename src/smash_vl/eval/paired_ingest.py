@@ -17,6 +17,7 @@ Telemetry is ground truth: nothing under `smash_vl.readers` may import this modu
 
 from __future__ import annotations
 
+import bisect
 import csv
 import json
 import math
@@ -29,15 +30,24 @@ from typing import Any, Iterable, Iterator, Literal, Mapping, NamedTuple, Sequen
 
 import numpy as np
 
-from smash_vl.m3.eval_m3 import DEAD_STATUS, HOLD_STATUS, M3_TRUTH_COLUMNS, _int, _option_of
+from smash_vl.m3.eval_m3 import (
+    DEAD_STATUS,
+    HOLD_STATUS,
+    JUMP_AERIAL_STATUS,
+    M3_TRUTH_COLUMNS,
+    _int,
+    _is_cut,
+    _option_of,
+)
 from smash_vl.readers.ledge import SIDES, LedgeThresholds, Side
 from smash_vl.schema import write_jsonl
 
-INGEST_VERSION = "paired-ingest-v1"
+INGEST_VERSION = "paired-ingest-v2"
 FPS = 60.0
 CUT_S = 0.1  # a longer hole in the telemetry could hide a whole state (same limit as eval_m3)
 DROP_WINDOW_S = LedgeThresholds().option_s  # the video reader looks this far for the jump after a drop
 EXIT_WINDOW_S = 0.35
+PICTURE_AGE_S = 0.2  # an older picture does not show the state any more: the camera missed it
 
 SourceKind = Literal["webcam", "hdmi", "pc_replay"]
 Split = Literal["dev", "val", "test"]
@@ -62,7 +72,6 @@ SHIELD_EXITS = (
 GUARD_ON, GUARD, GUARD_OFF, GUARD_DAMAGE = 0x1B, 0x1C, 0x1D, 0x1E
 GUARD_STATUS = frozenset((GUARD_ON, GUARD, GUARD_DAMAGE))
 FALL_STATUS = frozenset((0x0E, 0x0F))
-JUMP_AERIAL = 0x0C
 DAMAGE_STATUS = frozenset(range(0x47, 0x4F))  # DAMAGE .. DAMAGE_FLY_REFLECT_D
 STANDBY = 0x1D6
 # status -> (raw name, exit). Exits that are none of ours stay `unknown` and keep their raw name.
@@ -73,6 +82,7 @@ _EXIT_STATUS: dict[int, tuple[str, str]] = {
     0x21: ("escape_b", "roll_back"),
     0x0A: ("jump_squat", "jump_oos"),
     0x0B: ("jump", "jump_oos"),
+    0x11: ("crouch", "unknown"),
     **{code: ("attack", "attack_oos") for code in range(0x27, 0x37)},
     **{code: ("special", "attack_oos") for code in range(0x1DC, 0x1E0)},
     **{code: ("catch", "grab_oos") for code in range(0x37, 0x3C)},
@@ -105,6 +115,7 @@ class PairedMatchSpec:
     seat_to_side: Mapping[int, Side]  # no default: Pair 253 has seat 1 on the left
     time_offset_s: float
     split: Split
+    labels_path: pathlib.Path | None = None  # commands per seat, where they have a file of their own
 
     def __post_init__(self) -> None:
         for name in ("match_id", "render_id"):
@@ -120,6 +131,11 @@ class PairedMatchSpec:
             raise ValueError("time_offset_s must be a finite number")
         object.__setattr__(self, "video_path", pathlib.Path(self.video_path))
         object.__setattr__(self, "telemetry_path", pathlib.Path(self.telemetry_path))
+        if self.labels_path is not None:
+            object.__setattr__(self, "labels_path", pathlib.Path(self.labels_path))
+
+    def files(self) -> tuple[pathlib.Path, ...]:
+        return tuple(p for p in (self.video_path, self.telemetry_path, self.labels_path) if p is not None)
 
 
 def _fight(match_id: str) -> str:
@@ -132,13 +148,13 @@ DEV_ONLY_CARDS = (249, 250, 253)
 
 def is_pair_253(spec: PairedMatchSpec) -> bool:
     """Named by its ids or by its files, so that a new id does not free it."""
-    names = (spec.match_id, spec.render_id, spec.video_path.stem, spec.telemetry_path.stem)
+    names = (spec.match_id, spec.render_id, *(p.stem for p in spec.files()))
     return any(re.search(r"(?<!\d)0*253(?!\d)", name) for name in names)
 
 
 def dev_only_card_number(spec: PairedMatchSpec) -> int | None:
     """Return the locked card number if `spec` is one of the spent/dev Switch cards (249, 250, 253)."""
-    names = (spec.match_id, spec.render_id, spec.video_path.stem, spec.telemetry_path.stem)
+    names = (spec.match_id, spec.render_id, *(p.stem for p in spec.files()))
     for card in DEV_ONLY_CARDS:
         pat = rf"(?<!\d)0*{card}(?!\d)"
         if any(re.search(pat, name) for name in names):
@@ -167,7 +183,7 @@ def validate_paired_splits(specs: Iterable[PairedMatchSpec]) -> None:
             )
         if first.seat_to_side != spec.seat_to_side:
             raise ValueError(f"match {spec.match_id!r}: {first.render_id} and {spec.render_id} disagree on the seats")
-        for path in {spec.video_path.resolve(), spec.telemetry_path.resolve()}:
+        for path in {p.resolve() for p in spec.files()}:
             other = files.setdefault(path, spec)
             if _fight(other.match_id) != _fight(spec.match_id):
                 raise ValueError(f"{other.render_id} and {spec.render_id} share a file but not a match_id")
@@ -194,6 +210,7 @@ class PairedRow:
     ledge: tuple[float, float] | None = None  # the grabbed corner, only while holding
     event: str = ""
     action: dict[str, Any] | None = None
+    stored: bool | None = None  # whether the replay record held this seat; `None`: the file does not say
 
     def state(self) -> dict[str, Any]:
         """What a model may see. Only facts of this very frame.
@@ -333,6 +350,40 @@ def _read_npz(path: pathlib.Path, columns: Mapping[str, str]) -> Iterator[dict[s
             "action": action,
             **{k: number(k, i) for k in ("x", "y", "facing", "hitlag", "ledge_x", "ledge_y")},
         }
+
+
+def join_seat_labels(
+    telemetry: Mapping[int, Sequence[PairedRow]], path: str | pathlib.Path
+) -> Mapping[int, Sequence[PairedRow]]:
+    """Fill in the actions from a `labels-*.npz`, which holds commands but no state.
+
+    Its arrays are `frame` and, for each seat, `seat<N>_command`, `seat<N>_stick` (x, y as int8),
+    and `seat<N>_stored`. A seat that the replay record left out is written there as command 0,
+    stick 0. That is most likely a neutral pad, but nobody recorded it, so the action stays
+    `None` with `stored=False`; it never becomes a zero input. Both files must hold the same frames.
+    """
+    with np.load(path, allow_pickle=False) as data:
+        names = ["frame", *(f"seat{s}_{part}" for s in telemetry for part in ("command", "stick", "stored"))]
+        absent = sorted(set(names) - set(data.files))
+        if absent:
+            raise ValueError(f"labels npz lacks {absent}; it has {sorted(data.files)}")
+        got = {name: np.asarray(data[name]) for name in names}
+    frames = got["frame"].tolist()
+    for name, a in got.items():
+        if a.shape != ((len(frames), 2) if name.endswith("_stick") else (len(frames),)):
+            raise ValueError(f"labels array {name!r} has shape {a.shape} for {len(frames)} frames")
+        if not np.issubdtype(a.dtype, np.bool_ if name.endswith("_stored") else np.integer):
+            raise ValueError(f"labels array {name!r} has type {a.dtype}")
+    for seat, rows in telemetry.items():
+        if [r.frame for r in rows] != frames:
+            raise ValueError(f"seat {seat}: the labels and the telemetry do not hold the same frames")
+        command, stick, stored = (got[f"seat{seat}_{part}"] for part in ("command", "stick", "stored"))
+        if np.any(command[~stored]) or np.any(stick[~stored]):
+            raise ValueError(f"seat {seat}: a seat that was not stored has an input")
+        for r, c, (x, y), there in zip(rows, command.tolist(), stick.tolist(), stored.tolist()):
+            r.action = {"command": c, "stick_x": x, "stick_y": y} if there else None
+            r.stored = there
+    return telemetry
 
 
 # ------------------------------------------------------------------- causal alignment
@@ -498,7 +549,7 @@ def _holds(rows: Sequence[PairedRow], codes: frozenset[int]) -> Iterator[tuple[i
     """Unbroken runs of `codes` as `(first, first after)`. The end is `None` when it was not seen."""
     start: int | None = None
     for k in range(len(rows) + 1):
-        cut = k == len(rows) or rows[k].status is None or (k > 0 and rows[k].t - rows[k - 1].t > CUT_S)
+        cut = k == len(rows) or rows[k].status is None or (k > 0 and _is_cut(rows[k - 1], rows[k], CUT_S))
         holding = k < len(rows) and rows[k].status in codes and rows[k].in_play is not False
         if start is not None and (cut or not holding):
             yield start, None if cut else k
@@ -547,11 +598,11 @@ def extract_ledge_options(rows: Sequence[PairedRow]) -> tuple[list[PairedEvent],
 
 def _after_drop(rows: Sequence[PairedRow], k: int) -> tuple[str, str, int]:
     for j in range(k, len(rows)):
-        if rows[j].status is None or rows[j].t - rows[j - 1].t > CUT_S:
+        if rows[j].status is None or (j > k and _is_cut(rows[j - 1], rows[j], CUT_S)):
             return "unknown", "drop_then_telemetry_gap", j - 1
         if rows[j].t - rows[k].t > DROP_WINDOW_S:
             return "drop_aerial_or_regrab", "drop", j - 1
-        if rows[j].status == JUMP_AERIAL:
+        if rows[j].status in JUMP_AERIAL_STATUS:
             return "drop_double_jump", "drop_jump_aerial", j
         if rows[j].status not in FALL_STATUS:
             return "drop_aerial_or_regrab", "drop", j
@@ -589,7 +640,7 @@ def extract_shield_exits(rows: Sequence[PairedRow]) -> tuple[list[PairedEvent], 
 
 def _follow_up(rows: Sequence[PairedRow], k: int, raw: str) -> str | None:
     for j in range(k + 1, len(rows)):
-        gap = rows[j].t - rows[j - 1].t > CUT_S
+        gap = _is_cut(rows[j - 1], rows[j], CUT_S)
         if gap or rows[j].t - rows[k].t > EXIT_WINDOW_S or rows[j].status in GUARD_STATUS:
             return None
         name = _EXIT_STATUS.get(rows[j].status, (raw,))[0]
@@ -643,8 +694,13 @@ def ingest_render(
     *,
     hidden: Iterable[Hidden] = (),
     columns: Mapping[str, str] | None = None,
+    pictures: Sequence[float] | None = None,
 ) -> PairedRender:
     """Masked frame and event records of one video, from telemetry alone. No video is opened.
+
+    `pictures` are the times of the video's distinct pictures in seconds. With them, `picture` is
+    the last one taken by the end of `state_frame`, so it cannot show the action. It is `None`
+    where the camera was not running or skipped more than `PICTURE_AGE_S`.
 
     Positions and ledges are in world units, not pixels: `eval_m3.world_to_screen` projects them
     once somebody has labelled the ledges in this video.
@@ -652,7 +708,13 @@ def ingest_render(
     validate_paired_splits([spec])
     if telemetry is None:
         telemetry = load_telemetry(spec.telemetry_path, spec.seat_to_side, columns=columns)
+        if spec.labels_path is not None:
+            telemetry = join_seat_labels(telemetry, spec.labels_path)
     hidden = list(hidden)
+    if pictures is not None:
+        pictures = [float(p) for p in pictures]
+        if not all(map(math.isfinite, pictures)) or any(b <= a for a, b in zip(pictures, pictures[1:])):
+            raise ValueError("picture times must be finite and rise")
     ledges = _world_ledges(telemetry)
     base = {
         "match_id": spec.match_id,
@@ -660,6 +722,12 @@ def ingest_render(
         "source_kind": spec.source_kind,
         "split": spec.split,
     }
+
+    def picture(t: float) -> dict[str, Any] | None:
+        i = bisect.bisect_right(pictures, t + 1e-6) - 1
+        if i < 0 or t - pictures[i] > PICTURE_AGE_S:
+            return None
+        return {"index": i, "video_t": round(pictures[i], 4), "age_s": round(t - pictures[i], 4)}
 
     def record(row: PairedRow, before: PairedRow | None, known: Mapping[str, Any], decided: float) -> dict[str, Any]:
         pair = align_state_action([before], [row]) if before else []
@@ -683,6 +751,8 @@ def ingest_render(
             "state": pair[0].state.state() if pair else None,
             "labels": labels,
             "label_mask": {name: labels[name] not in (None, "unknown") for name in LABELS},
+            "action_stored": row.stored,
+            **({} if pictures is None else {"picture": picture(before.t + spec.time_offset_s) if pair else None}),
         }
 
     frames: list[dict[str, Any]] = []
@@ -742,11 +812,13 @@ def export_paired_pilot(
     *,
     hidden: Mapping[str, Sequence[Hidden]] | None = None,
     columns: Mapping[str, str] | None = None,
+    pictures: Mapping[str, Sequence[float]] | None = None,
 ) -> dict[str, Any]:
     """Write `manifest.jsonl`, `records.jsonl`, and `timing_audit.json`, and return the report.
 
     Every render needs an audit. One that failed is listed with its reasons but gives no records:
     labels at the wrong time are worse than none. Write under `data/`, which Git ignores.
+    `pictures` holds each video's picture times, see `ingest_render`.
     """
     specs = list(specs)
     validate_paired_splits(specs)
@@ -754,8 +826,10 @@ def export_paired_pilot(
     names = {s.render_id for s in specs}
     if names != set(audits):
         raise ValueError(f"need exactly one timing audit per render; odd ones: {sorted(names ^ set(audits))}")
-    if set(hidden) - names:
-        raise ValueError(f"hidden names unknown renders {sorted(set(hidden) - names)}")
+    pictures = pictures or {}
+    for what, given in (("hidden", hidden), ("pictures", pictures)):
+        if set(given) - names:
+            raise ValueError(f"{what} names unknown renders {sorted(set(given) - names)}")
     out = pathlib.Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     manifest: list[dict[str, Any]] = []
@@ -776,13 +850,17 @@ def export_paired_pilot(
             manifest.append(entry)
             if not entry["timing_ok"]:
                 continue
-            render = ingest_render(spec, hidden=hidden.get(spec.render_id, ()), columns=columns)
+            seen = pictures.get(spec.render_id)
+            render = ingest_render(spec, hidden=hidden.get(spec.render_id, ()), columns=columns, pictures=seen)
             entry |= {
                 "frames": len(render.frames),
                 "labelled_frames": {n: sum(r["label_mask"][n] for r in render.frames) for n in LABELS},
+                "actions_not_stored": sum(r["action_stored"] is False for r in render.frames),
                 "open_ledge_holds": render.open_ledge_holds,
                 "open_shields": render.open_shields,
             }
+            if seen is not None:
+                entry["frames_with_picture"] = sum(r["picture"] is not None for r in render.frames)
             for kind in ("ledge_option", "shield_exit"):
                 mine = [r for r in render.events if r["record"] == kind]
                 entry[kind] = dict(sorted(Counter(r["labels"][kind] for r in mine).items()))

@@ -23,6 +23,7 @@ from smash_vl.eval.paired_ingest import (
     extract_ledge_options,
     extract_shield_exits,
     ingest_render,
+    join_seat_labels,
     load_telemetry,
     validate_paired_splits,
     verify_match_timing,
@@ -33,7 +34,7 @@ from smash_vl.schema import read_jsonl
 
 READERS = pathlib.Path(paired_ingest.__file__).parents[1] / "readers"
 SIDES = {0: "right", 1: "left"}  # as in Pair 253: seat 1 is the left HUD
-IDLE, DOUBLE_JUMP, FALL, AERIAL, HURT = 0x00, 0x0C, 0x0E, 0x36, 0x48
+IDLE, DOUBLE_JUMP, MULTI_JUMP, FALL, AERIAL, HURT = 0x00, 0x0C, 0x0D, 0x0E, 0x36, 0x48
 GUARD_ON, GUARD, GUARD_OFF, BLOCK = 0x1B, 0x1C, 0x1D, 0x1E
 CATCH, HANG = 0x75, 0x77
 SECOND = 60
@@ -89,8 +90,21 @@ def save_csv(path, seats):
             for seat in (0, 1):
                 row = dict.fromkeys(M3_TRUTH_COLUMNS, "0") | {"ledge_x": "", "ledge_y": "", "ledge_event": ""}
                 row |= {"frame": f, "video_s": f / 60, "seat": seat, "in_play": 1, "x": f, "y": 0}
-                changes = dict(seats[seat][f])
+                changes = {k: v for k, v in seats[seat][f].items() if k not in ("command", "stored")}
                 out.writerow(row | changes | {"status": hex(changes["status"])})
+    return path
+
+
+def save_labels(path, seats, *, drop=(), **changes):
+    """Commands without state, as in `labels-253.npz`. A frame with `stored: False` is written as zeros."""
+    count = len(seats[0])
+    arrays = {"frame": np.arange(count), "record": np.arange(count) + 214}
+    for s in (0, 1):
+        stored = np.array([r.get("stored", True) for r in seats[s]])
+        arrays[f"seat{s}_stored"] = stored
+        arrays[f"seat{s}_command"] = np.where(stored, [r.get("command", 100 * s + 1) for r in seats[s]], 0).astype(np.uint32)
+        arrays[f"seat{s}_stick"] = np.where(stored[:, None], (-127, 5 + s), 0).astype(np.int8)
+    np.savez(path, **{k: v for k, v in (arrays | changes).items() if k not in drop})
     return path
 
 
@@ -128,6 +142,10 @@ def test_pair_253_is_dev_only(match, split):
 def test_pair_253_cannot_hide_behind_a_new_id():
     with pytest.raises(ValueError, match="DEV ONLY"):
         validate_paired_splits([spec("hdmi", "test", telemetry_path="/private/labels-253.npz")])
+    with pytest.raises(ValueError, match="DEV ONLY"):
+        validate_paired_splits([spec("hdmi", "val", labels_path="/private/labels-253.npz")])
+    with pytest.raises(ValueError, match="share a file"):
+        validate_paired_splits([spec(labels_path="/p/a.npz"), spec(match="card-000301", labels_path="/p/a.npz")])
     validate_paired_splits([spec(match="card-002530", split="test"), spec(match="card-001253", split="test")])
 
 
@@ -322,6 +340,83 @@ def test_what_one_video_hides_is_masked_in_that_video_only(tmp_path):
         Hidden("damage", 0, 1)
 
 
+# ----------------------------------------------- commands in a file of their own, pictures
+
+
+def test_commands_from_a_file_of_their_own(tmp_path):
+    seat = script((GUARD, 4), (0x1F, 2, {"command": 8}), (IDLE, 3, {"stored": False}), (IDLE, 2, {"command": 0}))
+    state = save_csv(tmp_path / "m3_truth.csv", both(seat))
+    labels = save_labels(tmp_path / "labels.npz", both(seat))
+    render = ingest_render(spec(telemetry_path=state, labels_path=labels))
+    mine = [r for r in render.frames if r["seat"] == 0]
+    # Not stored is unknown, although the file writes zeros. A stored zero command is a real one.
+    assert [r["label_mask"]["action"] for r in mine] == [False] + [True] * 5 + [False] * 3 + [True] * 2
+    assert [r["action_stored"] for r in mine] == [True] * 6 + [False] * 3 + [True] * 2
+    assert mine[7]["labels"]["action"] is None and mine[9]["labels"]["action"]["command"] == 0
+    assert mine[4]["labels"]["action"] == {"command": 8, "stick_x": -127, "stick_y": 5}
+    assert mine[4]["state_frame"] == 3 and mine[4]["state"]["status"] == GUARD
+    assert {r["labels"]["action"]["command"] for r in render.frames if r["seat"] == 1 and r["frame"]} == {101}
+    [event] = render.events
+    assert event["labels"]["action"]["command"] == 8 and event["label_mask"]["shield_exit"]
+    assert not any({"stored", "action_stored", "action"} & set(r["state"] or ()) for r in render.frames)
+    # Without the file nothing is claimed about it.
+    assert {r["action_stored"] for r in ingest_render(spec(telemetry_path=state)).frames} == {None}
+
+
+def test_labels_that_do_not_fit_are_refused(tmp_path):
+    seats = both(script((IDLE, 4), (IDLE, 2, {"stored": False})))
+    state = save_csv(tmp_path / "m3_truth.csv", seats)
+    for n, (message, options) in enumerate([
+        ("lacks", {"drop": ("seat1_stored",)}),
+        ("same frames", {"frame": np.arange(1, 7)}),
+        ("shape", {"seat0_stick": np.zeros((6, 3), np.int8)}),
+        ("type", {"seat0_stored": np.ones(6, np.uint8)}),
+        ("type", {"seat0_command": np.ones(6)}),
+        ("not stored has an input", {"seat0_command": np.full(6, 4, np.uint32)}),
+    ]):  # fmt: skip
+        labels = save_labels(tmp_path / f"{n}.npz", seats, **options)
+        with pytest.raises(ValueError, match=message):
+            join_seat_labels(load_telemetry(state, SIDES), labels)
+
+
+def test_a_record_names_the_last_picture_before_its_action(tmp_path):
+    path = save_npz(tmp_path / "a.npz", both(script((IDLE, 120))))
+    pictures = [0.0, 0.12, 0.2, 0.32, 1.0]  # the camera starts 0.5 s late and then skips 0.68 s
+    render = ingest_render(spec(telemetry_path=path, time_offset_s=-0.5), pictures=pictures)
+    for r in render.frames:
+        before = (r["frame"] - 1) / 60 - 0.5
+        taken = [i for i, p in enumerate(pictures) if before - 0.2 <= p <= before + 1e-6] if r["frame"] else []
+        assert (r["picture"] and r["picture"]["index"]) == (taken[-1] if taken else None)
+        assert r["picture"] is None or -1e-4 <= r["picture"]["age_s"] <= 0.2
+    assert "picture" not in ingest_render(spec(telemetry_path=path)).frames[0]
+    with pytest.raises(ValueError, match="rise"):
+        ingest_render(spec(telemetry_path=path), pictures=[0.0, 0.0])
+    good = {"card-000300_webcam": TimingAudit(True, 0.0, None, (), 2)}
+    with pytest.raises(ValueError, match="pictures names unknown"):
+        export_paired_pilot([spec(telemetry_path=path)], good, tmp_path / "out", pictures={"other": pictures})
+    late = spec(telemetry_path=path, time_offset_s=-0.5)
+    export_paired_pilot([late], good, tmp_path / "out", pictures={"card-000300_webcam": pictures})
+    [entry] = read_jsonl(tmp_path / "out" / "manifest.jsonl")
+    assert 0 < entry["frames_with_picture"] < entry["frames"] == 240
+
+
+@pytest.mark.parametrize("states", [((HANG, 20, LEFT), (FALL, 4), (DOUBLE_JUMP, 30)), ((GUARD, 24), (0x1F, 30))])
+@pytest.mark.parametrize("at", [10, 20, 22, 24])
+def test_a_frozen_console_loses_no_telemetry(tmp_path, states, at):
+    """Pair 253 stood still for up to 0.62 s between two frames in a row. Only a missing frame number is a hole."""
+    seats = both(script(*states, (IDLE, 60)))
+    count = len(seats[0])
+    clock = np.arange(count) / 60 + 0.3 * (np.arange(count) >= at)
+    extract = extract_ledge_options if states[0][0] == HANG else extract_shield_exits
+    frozen = load_telemetry(save_npz(tmp_path / "a.npz", seats, t=clock), SIDES)[0]
+    [event], unfinished = extract(frozen)
+    assert (event.option, unfinished) == ("drop_double_jump" if states[0][0] == HANG else "spotdodge", 0)
+    if at == 10:
+        lost = np.arange(count) + 5 * (np.arange(count) >= at)
+        holed = load_telemetry(save_npz(tmp_path / "b.npz", seats, t=clock, frame=lost), SIDES)[0]
+        assert extract(holed)[1] == 1
+
+
 # ----------------------------------------------------------------- priority 1: ledge
 
 
@@ -335,6 +430,8 @@ LEDGE_CASES = [
     ([(FALL, 20), (CATCH, 30, RIGHT)], "drop_aerial_or_regrab", "drop"),
     ([(FALL, 3), (DOUBLE_JUMP, 30)], "drop_double_jump", "drop_jump_aerial"),
     ([(FALL, 3), (DOUBLE_JUMP, 5), (AERIAL, 30)], "drop_double_jump", "drop_jump_aerial"),
+    ([(FALL, 3), (MULTI_JUMP, 30)], "drop_double_jump", "drop_jump_aerial"),
+    ([(FALL, 12), (AERIAL, 40), (MULTI_JUMP, 30)], "drop_aerial_or_regrab", "drop"),
     ([(FALL, 5), (AERIAL, 10), (DOUBLE_JUMP, 30)], "drop_aerial_or_regrab", "drop"),
     ([(FALL, 50), (DOUBLE_JUMP, 30)], "drop_aerial_or_regrab", "drop"),  # too late to be one move
     ([(HURT, 30)], "hit_on_ledge", "hit"),
@@ -410,6 +507,7 @@ SHIELD_CASES = [
     ([(HURT, 30)], "hit_in_shield", "damage"),
     ([(0x41, 30)], "unknown", "grabbed"),
     ([(0x74, 30)], "unknown", "platform_pass"),
+    ([(0x11, 5), (0x0A, 3)], "unknown", "crouch"),
     ([(0x1F4, 30)], "unknown", "status_0x1f4"),
 ]
 

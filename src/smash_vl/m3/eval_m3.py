@@ -489,7 +489,7 @@ M3_TRUTH_COLUMNS = (
 )  # fmt: skip
 HOLD_STATUS = frozenset((0x75, 0x76, 0x77))
 FALL_STATUS = frozenset((0x0E, 0x0F))
-JUMP_AERIAL_STATUS = 0x0C
+JUMP_AERIAL_STATUS = frozenset((0x0C, 0x0D))  # Jigglypuff's five midair jumps are all 0x0D
 DEAD_STATUS = 0xB5
 # Ways off the ledge that are no option of ours (trumped, tether) stay `unknown`, with their raw name.
 _STATUS_OPTION: dict[int, tuple[str, str]] = {
@@ -609,12 +609,17 @@ def _ledge_side(row: TelemetryRow) -> Side:
     return "left" if row.ledge[0] < 0 else "right"
 
 
+def _is_cut(before: Any, now: Any, cut_s: float) -> bool:
+    """Whether telemetry between two rows was lost. A console that froze skips no frame number."""
+    return now.t - before.t > cut_s and now.frame != before.frame + 1
+
+
 def _find_departures(truth: M3Truth, side: Side, damage: frozenset[int], cut_s: float = 0.1) -> None:
     rows = truth.rows[side]
     start: int | None = None
     for k in range(len(rows) + 1):
         holding = k < len(rows) and rows[k].status in HOLD_STATUS and rows[k].in_play
-        cut = k == len(rows) or (k > 0 and rows[k].t - rows[k - 1].t > cut_s)
+        cut = k == len(rows) or (k > 0 and _is_cut(rows[k - 1], rows[k], cut_s))
         if start is not None and (cut or not holding):
             held = [r for r in rows[start:k] if r.ledge]
             if cut:
@@ -624,12 +629,12 @@ def _find_departures(truth: M3Truth, side: Side, damage: frozenset[int], cut_s: 
             else:
                 option, raw = _option_of(rows[k], rows[k - 1], damage)
                 if option == "drop_aerial_or_regrab" and rows[k].status in FALL_STATUS:
-                    prev_t = rows[k].t
+                    prev = rows[k]
                     for nxt in rows[k + 1 :]:
-                        if nxt.t - prev_t > cut_s or nxt.t - rows[k].t > 0.4 or not nxt.in_play:
+                        if _is_cut(prev, nxt, cut_s) or nxt.t - rows[k].t > 0.4 or not nxt.in_play:
                             break
-                        prev_t = nxt.t
-                        if nxt.status == JUMP_AERIAL_STATUS:
+                        prev = nxt
+                        if nxt.status in JUMP_AERIAL_STATUS:
                             option, raw = "drop_double_jump", "drop_jump_aerial"
                             break
                         if nxt.status not in FALL_STATUS:

@@ -2,7 +2,7 @@
 
 `src/smash_vl/eval/paired_ingest.py` turns one fight's Switch telemetry into masked labels for every video of that fight: the oblique webcam, a clean HDMI capture, and PC playback.
 
-> **Status:** tested on synthetic telemetry only. It has **not** been run on the real `labels-253.npz`, which lives on `workstation`. The NPZ array names and the points under [Confirm on Pair 253](#confirm-on-pair-253-first) are open until then. No accuracy is claimed here.
+> **Status:** run on the real Pair 253 on 2026-12-28, DEV only. Counts, alignment, and open problems are in [AUDIT-PAIR-253-DEV](AUDIT-PAIR-253-DEV.md).
 
 ## Rules
 
@@ -14,11 +14,13 @@
 
 | Render | `source_kind` | Offset |
 |---|---|---|
-| `card-000253_webcam` | `webcam` | `-3.537 s` (fitted, [BENCHMARK-WEBCAM-V1](BENCHMARK-WEBCAM-V1.md)) |
+| `card-000253_webcam` | `webcam` | `-3.528 s` ([audit](AUDIT-PAIR-253-DEV.md); the first benchmark had `-3.537 s`) |
 | `card-000253_hdmi` | `hdmi` | measure per capture |
 | `card-000253_pc` | `pc_replay` | measure per playback |
 
 `video time = telemetry time + time_offset_s`. Telemetry time is the NPZ's `t` array, or `frame / 60` without one, or the CSV's `video_s`. `video_s` is already on the webcam's clock, so its offset is `0` for the webcam. For another render it is the distance between the two videos.
+
+The Pair 253 pilot writes the console clock into `video_s`, so that the offset stays visible in the manifest.
 
 Prefer telemetry with a clock. Card 249 has 1,933 frames in 32.55 s, but `frame / 60` gives 32.22 s. That error of 0.33 s fails the timing check on its own.
 
@@ -29,6 +31,16 @@ Prefer telemetry with a clock. Card 249 has 1,933 frames in 32.55 s, but `frame 
 - If frame `f-1` is missing, there is no pair and the action is masked. An older state would be stale, and `state[f]` already shows the result.
 - `state` leaves out two source columns that could leak the future: `vx, vy` (the source does not say whether they are forward differences) and `ledge_event` (it names the departure).
 - `action` is the **mapped command** and left stick per seat. It is not raw controller input, and it must not be described as what the player pressed.
+
+### Commands in a file of their own
+
+`labels-253.npz` holds commands but no state. Give it as `labels_path`, next to an `m3_truth.csv` with the state. Both must hold the same frames.
+
+A seat that the replay did not store is written there as command 0, stick 0. That is probably a neutral pad, but nobody recorded it. Its action is masked and the record says `action_stored: false`. A stored zero command stays a real one.
+
+### Pictures
+
+Pass the video's picture times as `pictures`, and each record gets `picture`: the last one taken by the end of `state[f-1]`. It is `None` where the camera was not running or skipped more than 0.2 s. `label_mask` does not cover this, because telemetry knows the label either way. A video model must check both.
 
 ## Missing-label masks
 
@@ -48,9 +60,9 @@ A masked value is `None`, or `unknown` for an event's option. Telemetry cannot t
 
 ### Priority 1: ledge options
 
-Holds are unbroken `0x75`–`0x77`, and options use the names in `smash_vl.readers.ledge.OPTIONS`. The status table is the one in `eval_m3.py`, and a test keeps both in agreement. The one addition is `drop_double_jump`: `FALL` and then `JUMP_AERIAL` within 0.7 s, which is the video reader's own window. The first thing done after the drop decides.
+Holds are unbroken `0x75`–`0x77`, and options use the names in `smash_vl.readers.ledge.OPTIONS`. The status table is the one in `eval_m3.py`, and a test keeps both in agreement. The one addition is `drop_double_jump`: `FALL` and then a midair jump (`0x0C`, or `0x0D` for Jigglypuff) within 0.7 s, which is the video reader's own window. The first thing done after the drop decides.
 
-`eval_m3.load_m3_truth` still calls those holds `drop_aerial_or_regrab`. Until it learns the same rule, a video reader that correctly says `drop_double_jump` is scored wrong against CSV truth.
+`eval_m3.load_m3_truth` has the same rule but looks only 0.4 s ahead. A jump between 0.4 and 0.7 s after the drop would be scored wrong; Pair 253 has none.
 
 Trumps and tethers stay `unknown` with their raw name. So does a drop when the telemetry stops before 0.7 s.
 
@@ -67,10 +79,11 @@ A shield is an unbroken run of `GUARD_ON` `0x1B`, `GUARD` `0x1C`, `GUARD_DAMAGE`
 | `grab_oos` | `0x37`–`0x3B` |
 | `shield_break` | `0x5C`–`0x61` |
 | `hit_in_shield` | `0x47`–`0x4E` |
-| `unknown` | everything else, with its raw name: `grabbed`, `platform_pass`, `fall`, fighter-specific codes |
+| `unknown` | everything else, with its raw name: `grabbed`, `platform_pass`, `crouch`, `fall`, fighter-specific codes |
 
 - `meta.follow_up` is the next named move within 0.35 s, for example `catch` after a shield drop. It never changes the exit. A jump cancelled into an up smash is therefore `jump_oos` with `follow_up: attack`.
 - `meta.blocked` says the shield was hit. `meta.parried` says the drop became a parry; the parry itself is not a second exit.
+- A console can stand still between two frames in a row. That is no hole: only missing frame numbers count.
 - A hole of more than 0.1 s could hide a whole state, so a shield that ends in one gives no event. `open_shields` in the manifest counts them.
 
 ## Use
@@ -81,12 +94,13 @@ from smash_vl.eval.paired_ingest import PairedMatchSpec, audit_render, export_pa
 spec = PairedMatchSpec(
     match_id="card-000253", render_id="card-000253_webcam", source_kind="webcam",
     video_path=video, telemetry_path=labels, seat_to_side={0: "right", 1: "left"},
-    time_offset_s=-3.537, split="dev",
+    time_offset_s=-3.528, split="dev", labels_path=commands,  # labels_path only if they are separate
 )
 names = {}  # our name -> the file's name, where they differ
 telemetry = load_telemetry(spec.telemetry_path, spec.seat_to_side, columns=names)
 audit = audit_render(spec, telemetry, timer_anchors, position_checksum_matches=matches)
-export_paired_pilot([spec], {spec.render_id: audit}, "data/paired_pilot", columns=names)
+export_paired_pilot([spec], {spec.render_id: audit}, "data/paired_pilot", columns=names,
+                    pictures={spec.render_id: picture_times})
 ```
 
 `timer_anchors` are `(video second, telemetry frame)` pairs. The export writes `manifest.jsonl`, `records.jsonl` (frames and events), and `timing_audit.json`. A render whose audit failed is listed with the reasons and gives **no** records.
@@ -123,12 +137,14 @@ RUN=$(mktemp -d "$TMPDIR/paired-ingest.XXXXXX")
 - Never pass a path under `/tmp` for frames, videos, NPZ files, checkpoints, or build output.
 - Remove your own `$RUN` when done, never the whole `scratch` directory: other jobs use it.
 
-## Confirm on Pair 253 first
+## Confirmed on Pair 253
 
-- [ ] **NPZ names and shapes.** `load_telemetry` takes long arrays with a `seat` column, or wide `(F, 2)` arrays with seat 0 first. It lists the file's arrays if `frame` or `status` is missing; map other names with `columns`. An *optional* array under another name is not an error: its label is just masked, so read `labelled_frames` in the manifest.
-- [ ] **Counts.** Expect 16 ledge holds: 3 climbs, 2 jumps, 2 rolls, 7 drops, 1 attack, 1 hit ([truth audit](BENCHMARK-WEBCAM-V2-AND-M3-TRUTH.md)). The 7 drops must equal `drop_aerial_or_regrab` + `drop_double_jump` + drops left `unknown`.
-- [ ] **Jigglypuff's extra jumps.** The rule expects `JUMP_AERIAL` `0x0C`. If her jumps use a fighter-specific code, her drop-jumps would be called plain drops.
-- [ ] **Command timing.** Check on a few jumps that the command in frame `f` really is the one that leads out of `state[f-1]`.
+Details are in the [audit](AUDIT-PAIR-253-DEV.md).
+
+- [x] **NPZ names and shapes.** One set of arrays per seat and no state: use `labels_path`.
+- [x] **Counts.** 16 ledge holds. The 7 drops are 4 `drop_double_jump` and 3 `drop_aerial_or_regrab`.
+- [x] **Jigglypuff's extra jumps.** They are `0x0D`, never `0x0C`. Both codes count now.
+- [x] **Command timing.** The jump bit is there in the exit frame of all 20 jumps out of shield.
 - [ ] **Shield exits.** Watch about 20 against the video, above all the `unknown` ones, before training on them.
 
 ## Roadmap and evaluation
