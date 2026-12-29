@@ -24,6 +24,7 @@ import csv
 import json
 import math
 import pathlib
+import re
 import statistics
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
@@ -34,17 +35,56 @@ import numpy as np
 
 from smash_vl.geometry import ScreenGeometry, iter_frames
 from smash_vl.m3.eval_m3 import DEAD_STATUS, HOLD_STATUS, _quantile
+from smash_vl.eval.paired_ingest import DEV_ONLY_CARDS
 from smash_vl.eval.stage_camera import StageCamera, StageMap, similarity_camera
 from smash_vl.readers.damage import DamageReader, observe_damage
 from smash_vl.readers.localize import LocalizationResult, localize_video
 from smash_vl.readers.timer import TimerReader, observe_timer
 from smash_vl.readers.tracking import MARKER_HSV, SCREEN, SIDES, Side, _colour_mask, _in_hud, observe_tracking
 
-PREFLIGHT_VERSION = "capture-preflight-v1"
+PREFLIGHT_VERSION = "capture-preflight-v2"
 FPS = 60.0
 FRAME_S = 1.0 / FPS
 STANDBY = 0x1D6  # waiting to respawn, as in paired_ingest
+GRABBED_STATUS = frozenset((0x41, 0x42, 0x43, 0x46))  # held by the other fighter, as in paired_ingest
 Frames = Iterable[tuple[int, float, np.ndarray]]
+
+
+# ------------------------------------------------------------------------- provenance
+
+# Where the pictures come from. A GO for one of them says nothing about another: a render has no
+# USB or HDMI chain, no console seats, and no player names. `paired_ingest` calls the first two
+# `pc_replay` and `hdmi`.
+VIDEO_SOURCES = ("recompiled_render", "hdmi_capture", "webcam", "broadcast", "unspecified")
+TAG_STYLES = ("generic_p1_p2", "player_name", "auto")
+SPLITS = ("unassigned", "dev", "val", "test", "dev_locked")
+
+
+@dataclass(frozen=True, slots=True)
+class Provenance:
+    """What every report and every label says about its video. `tag_style` is what was really used."""
+
+    render_id: str
+    video_source: str
+    tag_style: str
+    split: str = "unassigned"
+
+    def __post_init__(self) -> None:
+        for name, value, known in (
+            ("video_source", self.video_source, VIDEO_SOURCES), ("tag_style", self.tag_style, TAG_STYLES), ("split", self.split, SPLITS),
+        ):  # fmt: skip
+            if value not in known:
+                raise ValueError(f"{name} must be one of {known}, got {value!r}")
+
+
+def locked_card(*names: str | pathlib.Path) -> int | None:
+    """The number of a DEV-only card that an id or any part of a path names, so a new id frees nothing."""
+    for name in names:
+        for part in pathlib.Path(name).parts:
+            for number in re.findall(r"\d+", part):
+                if int(number) in DEV_ONLY_CARDS and re.search(rf"(card|pair|match)[-_]?(\d+-)*0*{int(number)}(?!\d)", part, re.IGNORECASE):
+                    return int(number)
+    return None
 
 
 # -------------------------------------------------------------------------- telemetry
@@ -177,6 +217,72 @@ def port_tags(picture: np.ndarray) -> list[tuple[Side, float, float]]:
             if letters.mean() >= 0.35 and around.sum() - letters.sum() <= 0.25 * letters.sum():
                 out.append((side, middle, float(tip)))
     return out
+
+
+# The thin line under each fighter's percentage has the player's colour. Canonical `x, y, w, h`.
+HUD_LINE: dict[Side, tuple[int, int, int, int]] = {"left": (395, 667, 75, 3), "right": (888, 667, 75, 3)}
+# `port_tags` and the classical reader call red `left` and blue `right`, the usual order.
+SIDE_OF_COLOUR: dict[str, Side] = {"red": "left", "blue": "right"}
+
+
+def hud_colours(picture: np.ndarray) -> dict[Side, str | None]:
+    """The player colour of each HUD panel on a canonical picture; `None` where it is not clearly red or blue."""
+    out: dict[Side, str | None] = {}
+    for side, (x, y, w, h) in HUD_LINE.items():
+        hue, full, bright = np.moveaxis(cv2.cvtColor(picture[y : y + h, x : x + w], cv2.COLOR_BGR2HSV), 2, 0)
+        strong = (full > 120) & (bright > 90)
+        share = {
+            "red": float((strong & ((hue >= 170) | (hue <= 6))).mean()),
+            "blue": float((strong & (hue >= 99) & (hue <= 116)).mean()),
+        }
+        best = max(share, key=share.get)
+        out[side] = best if share[best] >= 0.8 and sum(share.values()) - share[best] <= 0.1 else None
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class TagSides:
+    """On which side of the HUD the owner of each tag colour stands. The game may put P2 on the left."""
+
+    side_of: dict[str, Side]  # tag colour -> HUD side
+    source: Literal["hud", "assumed"]  # assumed: the panels were not clear, so red is taken for left
+    votes: dict[str, dict[str, int]]  # HUD side -> colour -> pictures
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def tag_sides(track_rows: Iterable[Any], *, min_votes: int = 5, min_share: float = 0.9) -> TagSides:
+    """Read the order from the `hud_colour` rows of the pictures alone: no telemetry, no pixel error."""
+    votes: dict[str, Counter] = {side: Counter() for side in SIDES}
+    for r in track_rows:
+        if _get(r, "field") == "hud_colour" and _get(r, "value"):
+            votes[_get(r, "screen_side")][_get(r, "value")] += 1
+    plain = {side: dict(count) for side, count in votes.items()}
+    top = {side: count.most_common(1)[0] for side, count in votes.items() if count}
+    sure = all(side in top and top[side][1] >= max(min_votes, min_share * votes[side].total()) for side in SIDES)
+    if sure and top["left"][0] != top["right"][0]:
+        return TagSides({top[side][0]: side for side in SIDES}, "hud", plain)
+    return TagSides(dict(SIDE_OF_COLOUR), "assumed", plain)
+
+
+def on_hud_sides(rows: Iterable[Any], sides: TagSides) -> list[Any]:
+    """Tag rows with the side of the HUD panel of their colour, so that they match the damage numbers.
+
+    Every tag reader names a tag by its colour. When P2 has the left panel, its blue tag must go
+    with the left number, or each fighter is measured against the other one.
+    """
+    moved = {SIDE_OF_COLOUR[colour]: side for colour, side in sides.side_of.items()}
+    if all(a == b for a, b in moved.items()):
+        return list(rows)
+
+    def move(r: Any) -> Any:
+        if _get(r, "field") != "fighter_pos":
+            return r
+        side = moved[_get(r, "screen_side")]
+        return {**r, "screen_side": side} if isinstance(r, Mapping) else replace(r, screen_side=side)
+
+    return [move(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------- timing
@@ -313,10 +419,11 @@ class Alignment:
     drift_s: float | None  # gap between the offsets that each half allows, 0 where they overlap
     agreement: float | None  # share of all readings that equal the telemetry
     issues: tuple[str, ...]
+    frame_votes: tuple[int, int] | None = None  # clock ticks that prove this very frame, and the most for any other
 
     def to_dict(self) -> dict[str, Any]:
         seats = None if self.seat_to_side is None else {str(k): v for k, v in self.seat_to_side.items()}
-        return {**asdict(self), "seat_to_side": seats, "issues": list(self.issues)}
+        return {**asdict(self), "seat_to_side": seats, "issues": list(self.issues), "frame_votes": self.frame_votes and list(self.frame_votes)}
 
 
 def _miss(change: Change, damage: _Damage, offset: float, reach: float, slack: float) -> float | None:
@@ -403,6 +510,24 @@ def verify_alignment_from_damage(
     )  # fmt: skip
 
 
+def _first_frame(spans: Sequence[tuple[float, float]], span: tuple[float, float]) -> tuple[float, tuple[int, int]]:
+    """The offset inside `span` that puts most ticks on the first picture that can show them.
+
+    A tick lies after the last old picture and at the latest on the first new one, so a bracket is
+    open below and closed above. Its middle is half a frame early where every picture was read, and
+    then two telemetry rows are equally near. Where several frames explain as many ticks, the middle stays.
+    """
+    near = 0.25 * FRAME_S
+    offers = sorted(high for _, high in spans if span[0] - near <= high <= span[1] + near)
+    votes = [sum(low + near < at <= high + near for low, high in spans) for at in offers]
+    if not votes:
+        return _middle(span), (0, 0)
+    top = [at for at, n in zip(offers, votes) if n == max(votes)]
+    offset = statistics.median(top)
+    other = max((n for at, n in zip(offers, votes) if abs(at - offset) > 0.5 * FRAME_S), default=0)
+    return (_middle(span) if top[-1] - top[0] > 0.5 * FRAME_S else offset), (max(votes), other)
+
+
 def verify_alignment_from_timer(
     timer_obs: Iterable[Any],
     state_rows: Iterable[StateRow],
@@ -431,7 +556,7 @@ def verify_alignment_from_timer(
         last = (t, value)
     spans = [(t0 - ticks[v], t1 - ticks[v]) for t0, t1, v in seen if v in ticks]
     span = _vote(spans, FRAME_S)
-    offset = _middle(span)
+    offset, frame_votes = _first_frame(spans, span)
     away = [max(low - offset, offset - high, 0.0) for low, high in spans]
     matched = sum(a <= max_drift_s for a in away)
     issues = []
@@ -452,7 +577,125 @@ def verify_alignment_from_timer(
             issues.append(f"second half: ticks miss by {held_out:.3f} s, offset moves {drift:+.3f} s, limit {max_drift_s:g} s")
     return Alignment(
         not issues, "timer", offset, span, None, len(spans), matched, 0, _quantile(away, 1.0), held_out, len(second), drift,
-        None, tuple(issues),
+        None, tuple(issues), frame_votes,
+    )  # fmt: skip
+
+
+@dataclass(frozen=True, slots=True)
+class TimingTable:
+    """What the maker of a render says each picture shows. It checks an alignment and never makes one."""
+
+    fight_frame: dict[int, int]  # video frame -> fight frame; pictures without a fight frame are left out
+    video_frames: int
+    leading: int  # pictures before the first fight frame
+    holes: int  # pictures without a fight frame after that
+    uneven: int  # steps between pictures that are not one fight frame
+    clock_checked: frozenset[int] | None  # video frames whose match clock the maker could read
+
+
+def load_timing_csv(path: str | pathlib.Path) -> TimingTable:
+    """Read `video_frame, fight_frame[, clock_checked]`, one line per picture.
+
+    An empty `fight_frame` means that the picture shows no fight frame. Nothing is counted on from
+    a neighbour, neither before the first number nor after the last.
+    """
+    shown: dict[int, int] = {}
+    checked: set[int] = set()
+    count = 0
+    with open(path, encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        names = set(reader.fieldnames or ())
+        if not {"video_frame", "fight_frame"} <= names:
+            raise ValueError(f"unknown timing columns {sorted(names)}")
+        for r in reader:
+            if int(r["video_frame"]) != count:
+                raise ValueError(f"timing line {count} is for video frame {r['video_frame']}: every picture needs its line")
+            if (r["fight_frame"] or "").strip():
+                shown[count] = int(r["fight_frame"])
+            if (r.get("clock_checked") or "").strip() == "1":
+                checked.add(count)
+            count += 1
+    if not shown:
+        raise ValueError("the timing file names no fight frame")
+    first, last = min(shown), max(shown)
+    numbers = [shown[n] for n in sorted(shown)]
+    return TimingTable(
+        shown, count, first, count - first - len(shown), sum(b - a != 1 for a, b in zip(numbers, numbers[1:])),
+        frozenset(checked) if "clock_checked" in names else None,
+    )  # fmt: skip
+
+
+@dataclass(frozen=True, slots=True)
+class TimingCsvCheck:
+    """A blind offset against the maker's table, picture by picture."""
+
+    ok: bool
+    offset_frames: float  # of the blind offset
+    csv_offset_frames: float | None  # the one that the table has, for comparison only
+    compared: int  # pictures with a fight frame
+    exact: int  # of them, how many the blind offset gives the same fight frame
+    difference_counts: dict[str, int]  # blind minus table, in frames; `none`: the offset gives no state
+    absent_leading_video_frames: int
+    leading_given_a_state: int  # of those, how many the blind offset would wrongly label
+    absent_trailing_fight_frames: tuple[int, ...]  # in the telemetry, but on no picture
+    absent_trailing_used: int  # pictures that the blind offset would give one of them
+    clock_checked_share: float | None  # of the pictures with a fight frame
+    clock_checked_exact: int | None  # exact ones among those with a checked clock
+    issues: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self), "exact_share": self.exact / self.compared, "issues": list(self.issues),
+            "absent_trailing_fight_frames": list(self.absent_trailing_fight_frames),
+        }  # fmt: skip
+
+
+def check_timing_csv(
+    table: TimingTable, state_rows: Iterable[StateRow], video_frames: Mapping[int, float], offset_s: float
+) -> TimingCsvCheck:
+    """Compare a finished alignment with the table, by the same nearest-row rule that labels use.
+
+    Every picture must agree: one frame off is a wrong label. `video_frames` holds every decoded
+    picture, frame to seconds.
+    """
+    rows = list(state_rows)
+    clock = _Clock(rows, _seat_maps({r.seat for r in rows})[0])
+    seat_side = SIDES[0]
+    found = {n: clock.at(seat_side, t - offset_s) for n, t in video_frames.items()}
+    last = max(table.fight_frame.values())
+    trailing = tuple(sorted({r.frame for r in rows if r.frame > last}))
+    known = {r.frame for r in rows}
+    counts: Counter = Counter()
+    exact: set[int] = set()
+    for n, frame in table.fight_frame.items():
+        state = found.get(n)
+        counts["none" if state is None else str(state.frame - frame)] += 1
+        if state is not None and state.frame == frame:
+            exact.add(n)
+    early = sum(found.get(n) is not None for n in range(table.leading))
+    used = sum(state is not None and state.frame > last for state in found.values())
+    beat = [video_frames[n] - clock.rows[seat_side][0].t - (f - clock.rows[seat_side][0].frame) * FRAME_S
+            for n, f in table.fight_frame.items() if n in video_frames]  # fmt: skip
+    issues = []
+    if len(video_frames) != table.video_frames:
+        issues.append(f"the video has {len(video_frames)} pictures and the table {table.video_frames}")
+    if table.holes or table.uneven:
+        issues.append(f"the table has {table.holes} holes and {table.uneven} uneven steps")
+    strange = sum(f not in known for f in table.fight_frame.values())
+    if strange:
+        issues.append(f"{strange} fight frames of the table are not in the telemetry")
+    if len(exact) != len(table.fight_frame):
+        issues.append(f"the blind offset gives {len(exact)} of {len(table.fight_frame)} pictures the fight frame of the table")
+    if early:
+        issues.append(f"the blind offset gives {early} pictures before the fight a state")
+    if used:
+        issues.append(f"the blind offset gives {used} pictures a fight frame that no picture shows")
+    checked = table.clock_checked
+    return TimingCsvCheck(
+        not issues, offset_s * FPS, statistics.median(beat) * FPS if beat else None, len(table.fight_frame), len(exact),
+        dict(sorted(counts.items())), table.leading, early, trailing, used,
+        None if checked is None else len(checked & set(table.fight_frame)) / len(table.fight_frame),
+        None if checked is None else len(checked & exact), tuple(issues),
     )  # fmt: skip
 
 
@@ -948,6 +1191,7 @@ class ProjectedRow:
     held: bool
     seen: bool  # a sure tag is in the picture
     reader: bool | None  # the reader under test gave a position
+    status: int = 0  # of the fighter: in a grab or a lunge its body stands beside its origin
 
 
 @dataclass(slots=True)
@@ -962,6 +1206,7 @@ class ProjectionAudit:
     recovered: dict[str, dict[str, int]]
     issues: tuple[str, ...]
     rows: list[ProjectedRow] = field(default_factory=list)
+    held_out_dy: dict[str, float | None] = field(default_factory=dict)  # second half, with the tag height of the first
 
     def to_dict(self) -> dict[str, Any]:
         out = {k: getattr(self, k) for k in self.__slots__ if k != "rows"}
@@ -1005,6 +1250,9 @@ def validate_camera_projection(
     off. What is left of dy is pose and error together. Pass `tag_height` from another match for a
     test in which even that was not fitted here.
 
+    A tag hangs over the fighter's origin and says nothing about a body that an animation carries
+    away from it. In a grab the tags are mostly hidden as well: see the `grabbed` slice.
+
     The ledge slice holds fighters that hang, are below the deck, or are in the outer 15% of the
     stage and beyond. No tag there means no proof there: `ledge_ok` is then False.
     """
@@ -1046,9 +1294,15 @@ def validate_camera_projection(
             heights[side].append((feet[1] - tag.y) / rise)
     measured = {side: _quantile(found, 0.5) for side, found in heights.items()}
     height = {side: (tag_height or {}).get(side, measured[side]) for side in SIDES}
+    late: list[float] = []
+    cut = _quantile([row[1] for row in placed if (row[0], row[2]) in tags], 0.5)
+    for side in SIDES:
+        mine = [(t, (feet[1] - tags[n, s].y) / rise, rise) for n, t, s, _, _, feet, rise in placed if s == side and (n, s) in tags]
+        early = _quantile([up for t, up, _ in mine if t < cut], 0.5) if mine else None
+        late += [abs(up - early) * rise for t, up, rise in mine if t >= cut] if early is not None else []
 
     rows: list[ProjectedRow] = []
-    errors: dict[str, list[tuple[float, float]]] = {"all": [], "ledge": [], "hold": [], "offstage": [], "centre": [], "close_zoom": []}
+    errors: dict[str, list[tuple[float, float]]] = {"all": [], "ledge": [], "hold": [], "offstage": [], "centre": [], "close_zoom": [], "grabbed": [], "left": [], "right": []}
     for frame, t, side, state, camera, feet, rise in placed:
         if height[side] is None:
             continue
@@ -1062,13 +1316,14 @@ def validate_camera_projection(
             miss = (float(top[0] - tag.x), float(top[1] - tag.y))
             errors["all"].append(miss)
             errors["ledge" if ledge else "centre"].append(miss)
-            for name, yes in (("hold", held), ("offstage", offstage), ("close_zoom", close)):
+            errors[side].append(miss)
+            for name, yes in (("hold", held), ("offstage", offstage), ("close_zoom", close), ("grabbed", state.status in GRABBED_STATUS)):
                 if yes:
                     errors[name].append(miss)
         rows.append(
             ProjectedRow(
                 frame, t, side, state.frame, float(feet[0]), float(feet[1]), float(top[0]), float(top[1]), rise,
-                ledge, close, held, tag is not None, answered.get((frame, side), False),
+                ledge, close, held, tag is not None, answered.get((frame, side), False), state.status,
             )
         )  # fmt: skip
     overall = _errors(errors.pop("all"))
@@ -1081,6 +1336,7 @@ def validate_camera_projection(
     recovered = {}
     for name, keep in (
         ("all", lambda r: True), ("ledge", lambda r: r.ledge), ("hold", lambda r: r.held), ("close_zoom", lambda r: r.close),
+        ("grabbed", lambda r: r.status in GRABBED_STATUS),
     ):  # fmt: skip
         mine = [r for r in rows if keep(r) and on_screen(r)]
         recovered[name] = {
@@ -1109,6 +1365,7 @@ def validate_camera_projection(
     return ProjectionAudit(
         not issues, ledge_ok, sum(f in cameras for f in video_frames), len(video_frames),
         {side: h for side, h in measured.items() if h is not None}, overall, slices, recovered, tuple(issues), rows,
+        {"tags": len(late), "dy_median_px": _quantile(late, 0.5), "dy_p95_px": _quantile(late, 0.95)},
     )  # fmt: skip
 
 
@@ -1135,12 +1392,14 @@ def judge(
     timing: Alignment | None,
     projection: ProjectionAudit | None,
     motion: MotionCheck | None = None,
+    extra: Mapping[str, Sequence[str]] | None = None,
 ) -> Verdict:
     """Accept only what every check has proven. A check that was not run fails its gate.
 
     Timing passes on damage or clock alone when no motion was measured. A short stretch may hold too
     few hits for that: then one matching change names the place, and the motion must prove the frame.
-    Motion that was measured and disagrees always fails.
+    Motion that was measured and disagrees always fails. `extra` names further checks with their
+    issues: each is one more gate, so it can refuse a render but never save one.
     """
     reasons = []
     for name, check in (("cadence", cadence), ("hud", hud), ("timing", timing), ("motion", motion), ("projection", projection)):
@@ -1159,17 +1418,25 @@ def judge(
         "timing_ok": timing_ok,
         "projection_ok": bool(projection and projection.ok),
     }
+    for name, issues in (extra or {}).items():
+        gates[f"{name}_ok"] = not issues
+        reasons += [f"{name}: {issue}" for issue in issues]
     accepted = all(gates.values())
     offset = motion.offset_s if motion is not None and motion.ok else timing.offset_s if timing else None
     return Verdict(accepted, accepted and projection.ledge_ok, offset, gates, tuple(reasons))
 
 
-def accepted_labels(verdict: Verdict, projection: ProjectionAudit) -> Iterator[dict[str, Any]]:
+def accepted_labels(
+    verdict: Verdict, projection: ProjectionAudit, provenance: Provenance | None = None, table: TimingTable | None = None
+) -> Iterator[dict[str, Any]]:
     """Pixel labels of a render that passed every gate; raises for any other.
 
     Without `ledge_accepted`, rows near and off the edge are left out. `evidence` says what else
     knows about this very position: `tag` was measured against, `projected` rests on camera and
     telemetry alone. A hidden fighter keeps its label, so a user must decide whether to train on it.
+
+    `provenance` goes into every label. With a `table`, a picture without a fight frame gets no label,
+    and a label with another fight frame than the table's raises.
     """
     if not verdict.accepted:
         failed = [name for name, ok in verdict.gates.items() if not ok]
@@ -1177,11 +1444,18 @@ def accepted_labels(verdict: Verdict, projection: ProjectionAudit) -> Iterator[d
     for r in projection.rows:
         if (r.ledge and not verdict.ledge_accepted) or not (0 <= r.x < SCREEN[0] and 0 <= (r.y + r.tag_y) / 2 < SCREEN[1]):
             continue
+        if table is not None:
+            if r.frame not in table.fight_frame:
+                continue
+            if table.fight_frame[r.frame] != r.state_frame:
+                raise ValueError(f"video frame {r.frame}: label of fight frame {r.state_frame}, table says {table.fight_frame[r.frame]}")
         yield {
+            **(asdict(provenance) if provenance else {}),
             "frame": r.frame, "t": round(r.t, 4), "screen_side": r.side, "state_frame": r.state_frame,
             "feet": [round(r.x, 1), round(r.y, 1)], "tag": [round(r.tag_x, 1), round(r.tag_y, 1)],
             "px_per_unit": round(r.px_per_unit, 3), "ledge": r.ledge, "holding": r.held, "close_zoom": r.close,
             "evidence": "tag" if r.seen else "projected", "reader_answered": r.reader,
+            "status": r.status,
         }  # fmt: skip
 
 
@@ -1189,7 +1463,7 @@ def accepted_labels(verdict: Verdict, projection: ProjectionAudit) -> Iterator[d
 
 
 def tag_rows_of(frames: Frames, geometry: ScreenGeometry, stage: StageMap | None = None, *, every: int = 1) -> Iterator[dict[str, Any]]:
-    """`fighter_pos` rows from `port_tags`, and with a stage map one `camera` row per picture."""
+    """`fighter_pos` rows from `port_tags` by tag colour, two `hud_colour` rows, and with a stage map one `camera` row."""
     matrix: np.ndarray | None = None
     screen = {"screen": list(SCREEN), "roi": [0, 0, *SCREEN], "scale": 1}
     for n, t, image in frames:
@@ -1209,6 +1483,8 @@ def tag_rows_of(frames: Frames, geometry: ScreenGeometry, stage: StageMap | None
                 "frame": n, "t": t, "screen_side": side, "field": "fighter_pos", "status": "ok" if sure else "unknown",
                 "value": {"x": at[0][0], "y": at[0][1], "offscreen": False} if sure else None,
             }  # fmt: skip
+        for side, colour in hud_colours(picture).items():
+            yield {"frame": n, "t": t, "screen_side": side, "field": "hud_colour", "status": "ok" if colour else "unknown", "value": colour}
         if stage is not None:
             camera = stage.locate(picture)
             yield {
@@ -1250,11 +1526,14 @@ class Stretch:
     motion: MotionCheck | None
     projection: ProjectionAudit | None
     verdict: Verdict
+    timing_csv: TimingCsvCheck | None = None
+    seat_colours: dict[int, str] | None = None  # colour of each seat, from its damage and its HUD panel
 
     def to_dict(self) -> dict[str, Any]:
         s = self.segment
         parts = {k: getattr(self, k) for k in ("timing", "motion", "projection", "verdict")}
-        return {"start_s": s.start_s, "end_s": s.end_s, **{k: v and v.to_dict() for k, v in parts.items()}}
+        parts["timing_csv_check"] = self.timing_csv
+        return {"seat_colours": self.seat_colours, "start_s": s.start_s, "end_s": s.end_s, **{k: v and v.to_dict() for k, v in parts.items()}}
 
 
 def check_stretches(
@@ -1270,8 +1549,21 @@ def check_stretches(
     tag_height_of_seat: Mapping[int, float] | None = None,
     spliced: bool = False,
     limits: ProjectionLimits = ProjectionLimits(),
+    sides: TagSides | None = None,
+    table: TimingTable | None = None,
+    red_seat: int | None = None,
 ) -> list[Stretch]:
-    """Timing, motion, projection, and verdict for a whole video, or for each stretch of a spliced one."""
+    """Timing, motion, projection, and verdict for a whole video, or for each stretch of a spliced one.
+
+    Give `sides` when the tag rows still go by colour: they are then moved to their HUD side. `table`
+    is looked at only after the offset is final. `red_seat` is the seat that must be P1 red, where
+    the maker of the video says so.
+    """
+    if table is not None and spliced:
+        raise ValueError("a timing table belongs to one whole video, not to a spliced one")
+    if sides is not None:
+        track_rows = on_hud_sides(track_rows, sides)
+        reader_rows = None if reader_rows is None else on_hud_sides(reader_rows, sides)
     if cameras is None:
         cameras = cameras_from_ledges(track_rows, world_ledges)
 
@@ -1292,7 +1584,7 @@ def check_stretches(
                 # The clock knows the time better, the damage knows the seats: they must agree.
                 apart = abs(by_clock.offset_s - timing.offset_s)
                 issues = timing.issues + ((f"clock and damage are {apart:.3f} s apart",) if apart > 0.15 else ())
-                timing = replace(timing, issues=issues, ok=not issues, offset_s=by_clock.offset_s)
+                timing = replace(timing, issues=issues, ok=not issues, offset_s=by_clock.offset_s, frame_votes=by_clock.frame_votes)
             elif timing is None:
                 timing = by_clock
         if timing is None:
@@ -1313,7 +1605,23 @@ def check_stretches(
                 reader_rows=inside(reader_rows, s), limits=limits,
                 tag_height={seats[k]: h for k, h in (tag_height_of_seat or {}).items()} or None,
             )  # fmt: skip
-        out.append(Stretch(s, timing, motion, projection, judge(cadence, hud, timing, projection, motion)))
+        extra: dict[str, Sequence[str]] = {}
+        against = None
+        if table is not None:
+            if offset is None:
+                extra["timing_csv"] = ("no blind offset to compare",)
+            else:
+                against = check_timing_csv(table, state_rows, {int(_get(r, "frame")): float(_get(r, "t")) for r in observations}, offset)
+                extra["timing_csv"] = against.issues
+        colours = None
+        if sides is not None and sides.source == "hud" and seats:
+            colour_at = {side: colour for colour, side in sides.side_of.items()}
+            colours = {seat: colour_at[side] for seat, side in seats.items()}
+        if red_seat is not None:
+            right = colours is not None and colours.get(red_seat) == "red"
+            extra["seat_colour"] = () if right else (f"seat {red_seat} must be P1 red, the HUD shows {(colours or {}).get(red_seat)}",)
+        verdict = judge(cadence, hud, timing, projection, motion, extra)
+        out.append(Stretch(s, timing, motion, projection, verdict, against, colours))
     return out
 
 
@@ -1343,40 +1651,70 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tags", choices=("auto", "port", "name"), default="auto", help="measure on P1/P2 tags or player names")
     parser.add_argument("--spliced", action="store_true", help="the video holds several cuts of one match")
     parser.add_argument("--render-id", default="capture", help="opaque id for the report; never a name")
+    parser.add_argument("--video-source", choices=VIDEO_SOURCES, default="unspecified", help="goes into the report and every label")
+    parser.add_argument("--tag-style", choices=TAG_STYLES, default="auto", help="the tags that the video is known to have")
+    parser.add_argument("--split", choices=SPLITS, default="unassigned", help="dev_locked: DEV for good")
+    parser.add_argument("--timing-csv", type=pathlib.Path, help="the renderer's own frame table: checks the blind offset, never sets it")
+    parser.add_argument("--tracker", action="store_true", help="also run the classical tracker on every picture, to count what it misses")
     parser.add_argument("--report", type=pathlib.Path, help="JSON; keep it private")
     parser.add_argument("--labels", type=pathlib.Path, help="JSONL of accepted labels; private, and only after a GO")
     args = parser.parse_args(argv)
+    if args.labels and args.video_source == "unspecified":
+        parser.error("--labels needs --video-source: a label must say where its picture comes from")
+    if args.timing_csv and args.video_source != "recompiled_render":
+        parser.error("--timing-csv belongs to a recompiled_render: no other source knows its frames")
+    if args.timing_csv and args.spliced:
+        parser.error("--timing-csv does not go with --spliced")
+    locked = locked_card(args.render_id, args.video, *([args.states] if args.states else []))
+    if locked is not None and args.split != "dev_locked":
+        parser.error(f"card {locked} is DEV for good: it needs --split dev_locked")
+    style_tags = {"generic_p1_p2": "port", "player_name": "name", "auto": args.tags}[args.tag_style]
+    if args.tags not in ("auto", style_tags):
+        parser.error(f"--tags {args.tags} contradicts --tag-style {args.tag_style}")
+    table = load_timing_csv(args.timing_csv) if args.timing_csv else None
 
     cadence = audit_video_cadence(args.video, min_unique_fps=args.min_unique_fps)
     geometry = ScreenGeometry.from_corners_file(args.corners) if args.corners else None
     hud = audit_hud_readiness(args.video, timer_model=args.timer_model, damage_model=args.damage_model, geometry=geometry)
     stretches: list[Stretch] = []
-    source = None
+    source = sides = None
     if args.states and hud.geometry is not None and hud.observations:
         stage = StageMap.load(args.stage_map) if args.stage_map else None
         track = list(tag_rows_of(iter_frames(args.video), hud.geometry, stage, every=args.every))
-        source, track = choose_tags(
-            track, lambda: (r for r in observe_tracking(iter_frames(args.video), hud.geometry) if r.frame % args.every == 0), args.tags
-        )  # fmt: skip
+        sides = tag_sides(track)
+
+        def tracked() -> list[Any]:
+            return [r for r in observe_tracking(iter_frames(args.video), hud.geometry) if r.frame % args.every == 0]
+
+        reader = tracked() if args.tracker else None
+        source, track = choose_tags(track, tracked if reader is None else lambda: reader, style_tags)
         x, y = (float(v) for v in args.ledges.split(","))
         stretches = check_stretches(
             cadence, hud, hud.observations, track, load_state_rows(args.states, clock=args.clock),
             world_ledges={"left": (-x, y), "right": (x, y)}, cameras=cameras_from_rows(track), spliced=args.spliced,
+            reader_rows=reader, sides=sides, table=table,
+            # The renderer puts the telemetry's first seat in place 1 and the second in place 2.
+            red_seat=0 if args.video_source == "recompiled_render" else None,
         )  # fmt: skip
     go = bool(stretches) and all(s.verdict.accepted for s in stretches)
+    used_style = {"port": "generic_p1_p2", "name": "player_name"}.get(source, args.tag_style)
+    provenance = Provenance(args.render_id, args.video_source, used_style, args.split)
     report = {
         "preflight_version": PREFLIGHT_VERSION,
-        "render_id": args.render_id,
+        **asdict(provenance),
+        "tag_style_given": args.tag_style,
+        "validates_hdmi_capture": go and args.video_source == "hdmi_capture",
         "verdict": "GO" if go else "NO-GO",
         "cadence": cadence.to_dict(),
         "hud": hud.to_dict(),
         "clock": args.clock,
         "tag_source": source,
+        "tag_sides": sides and sides.to_dict(),
         "stretches": [s.to_dict() for s in stretches],
     }
     if args.report:
         args.report.write_text(json.dumps(_plain(report), indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"{args.render_id}: {report['verdict']}")
+    print(f"{args.render_id}: {report['verdict']} ({args.video_source}, {used_style}, {args.split})")
     print(f"  cadence {'ok' if cadence.ok else 'FAIL'}: {cadence.frames} frames, {cadence.unique_fps:.2f} different pictures/s")
     print(f"  hud     {'ok' if hud.ok else 'FAIL'}: {hud.mode}")
     if not stretches:
@@ -1391,7 +1729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with open(args.labels, "w", encoding="utf-8") as fh:
             for s in stretches:
                 if s.verdict.accepted:
-                    for row in accepted_labels(s.verdict, s.projection):
+                    for row in accepted_labels(s.verdict, s.projection, provenance, table):
                         fh.write(json.dumps(row) + "\n")
     return 0 if go else 1
 

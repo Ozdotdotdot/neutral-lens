@@ -389,6 +389,15 @@ def test_the_ledge_slice_holds_the_edge_the_air_beside_and_the_hang():
     assert at(-79, -15, 0x76) == {"ledge": 8, "hold": 8, "offstage": 8}
 
 
+def test_a_grab_without_tags_shows_as_a_slice_without_proof():
+    rows = states(status=lambda f, seat: 0x42 if seat == 1 and 300 <= f < 400 else 0)
+    given = evidence()
+    audit = project(rows, tag_rows(rows, 0.5, hide=lambda r: r.status == 0x42))
+    assert audit.slices["grabbed"]["tags"] == 0 and audit.recovered["grabbed"]["no_tag_at_all"] == 50
+    labels = cp.accepted_labels(cp.judge(**given | {"projection": audit}), audit)
+    assert sum(r["status"] == 0x42 for r in labels) == 50
+
+
 def test_no_tag_at_the_edge_is_no_proof_there():
     rows = states()
     audit = project(rows, tag_rows(rows, 0.5, hide=lambda r: abs(r.x) >= 68))
@@ -626,6 +635,217 @@ def test_the_command_says_no_go_and_names_no_file(tmp_path, capsys):
     assert "NO-GO" in text and "SecretName" not in text and str(tmp_path) not in text
     report = json.loads((tmp_path / "r.json").read_text())
     assert report["cadence"]["unique_pictures"] <= 11 and not report["stretches"]
+
+
+# ----------------------------------------------------- timing table, colours, provenance
+
+
+def timing_csv(path, frames=1200, leading=3, missing=3, first=1, edit=lambda n, f: f):
+    """Video frame `n` shows fight frame `n - leading + 1`; the last `missing` fight frames are on no picture."""
+    with open(path, "w", newline="") as fh:
+        out = csv.writer(fh)
+        out.writerow(["video_frame", "video_s", "fight_frame", "clock_checked"])
+        for n in range(leading + frames - missing):
+            shown = "" if n < leading else edit(n, n - leading + first)
+            out.writerow([n, f"{n / 60:.6f}", shown, int(n % 10 != 0)])
+    return path
+
+
+def pictures(n):
+    return {k: k / 60 for k in range(n)}
+
+
+def test_the_timing_table_keeps_empty_pictures_empty(tmp_path):
+    table = cp.load_timing_csv(timing_csv(tmp_path / "t.csv"))
+    assert (table.video_frames, table.leading, table.holes, table.uneven) == (1200, 3, 0, 0)
+    assert min(table.fight_frame) == 3 and table.fight_frame[3] == 1 and max(table.fight_frame.values()) == 1197
+    holes = cp.load_timing_csv(timing_csv(tmp_path / "h.csv", edit=lambda n, f: "" if n == 50 else f))
+    assert holes.holes == 1 and holes.uneven == 1 and 50 not in holes.fight_frame
+
+
+def test_a_broken_timing_table_is_refused(tmp_path):
+    bad = tmp_path / "t.csv"
+    for text, word in (("a,b\n1,2\n", "unknown timing"), ("video_frame,fight_frame\n1,1\n", "needs its line"), ("video_frame,fight_frame\n0,\n", "no fight frame")):
+        bad.write_text(text)
+        with pytest.raises(ValueError, match=word):
+            cp.load_timing_csv(bad)
+    bad.write_text("video_frame,fight_frame\n0,\n1,1\n")
+    assert cp.load_timing_csv(bad).clock_checked is None
+
+
+def test_the_right_offset_agrees_on_every_picture(tmp_path):
+    table = cp.load_timing_csv(timing_csv(tmp_path / "t.csv"))
+    check = cp.check_timing_csv(table, states(), pictures(1200), 2 * F)
+    assert check.ok, check.issues
+    assert (check.compared, check.exact, check.difference_counts) == (1197, 1197, {"0": 1197})
+    assert check.offset_frames == pytest.approx(2) and check.csv_offset_frames == pytest.approx(2)
+    assert check.absent_leading_video_frames == 3 and check.leading_given_a_state == 0
+    assert check.absent_trailing_fight_frames == (1198, 1199, 1200) and check.absent_trailing_used == 0
+    assert check.clock_checked_share == pytest.approx(0.9, abs=0.01)
+    json.dumps(check.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize(("frames", "early", "late"), [(1, 1, 0), (3, 0, 0), (0, 2, 2)])
+def test_one_frame_off_fails_and_shows_what_it_would_mislabel(tmp_path, frames, early, late):
+    table = cp.load_timing_csv(timing_csv(tmp_path / "t.csv", missing=3))
+    check = cp.check_timing_csv(table, states(), pictures(1200), frames * F)
+    assert not check.ok and check.exact == 0
+    assert (check.leading_given_a_state, check.absent_trailing_used) == (early, max(late, 2 - frames))
+
+
+def test_a_table_of_another_video_fails(tmp_path):
+    table = cp.load_timing_csv(timing_csv(tmp_path / "t.csv"))
+    assert any("pictures and the table" in i for i in cp.check_timing_csv(table, states(), pictures(1100), 2 * F).issues)
+    assert any("not in the telemetry" in i for i in cp.check_timing_csv(table, states(900), pictures(1200), 2 * F).issues)
+
+
+def test_the_clock_alone_finds_the_frame_and_not_half_of_it():
+    rows = states(clock=lambda f: 420 - f / 60)
+    for offset in (0.75, 0.75 + 0.2 * F):
+        found = cp.verify_alignment_from_timer(timer_rows(rows, offset), rows)
+        assert found.ok and found.offset_s == pytest.approx(0.75, abs=1e-6)  # the video itself has whole frames
+        assert found.frame_votes[0] == 19 and found.frame_votes[1] == 0
+
+
+def test_a_clock_with_unread_pictures_at_every_tick_leaves_the_frame_open():
+    rows = states(clock=lambda f: 420 - f / 60)
+    seen = [r for r in timer_rows(rows, 0.75) if (r.frame - 45) % 60 not in (58, 59, 0, 1, 2)]
+    found = cp.verify_alignment_from_timer(seen, rows)
+    assert found.ok and abs(found.offset_s - 0.75) <= 4 * F
+
+
+def panel(left, right):
+    picture = np.full((720, 1280, 3), 120, np.uint8)
+    for side, colour in (("left", left), ("right", right)):
+        x, y, w, h = cp.HUD_LINE[side]
+        cv2.rectangle(picture, (x - 5, y - 1), (x + w + 5, y + h), colour, -1)
+    return picture
+
+
+RED, BLUE, YELLOW = (40, 40, 240), (245, 130, 45), (40, 210, 240)
+
+
+def test_the_hud_line_tells_whose_panel_it_is():
+    assert cp.hud_colours(panel(RED, BLUE)) == {"left": "red", "right": "blue"}
+    assert cp.hud_colours(panel(BLUE, RED)) == {"left": "blue", "right": "red"}
+    assert cp.hud_colours(panel(YELLOW, (120, 120, 120))) == {"left": None, "right": None}
+
+
+def colour_rows(left, right, n=20):
+    return [
+        {"frame": k, "t": k / 60, "screen_side": side, "field": "hud_colour", "status": "ok", "value": value}
+        for k in range(n) for side, value in (("left", left), ("right", right))
+    ]  # fmt: skip
+
+
+def test_the_order_of_the_colours_needs_both_panels():
+    assert cp.tag_sides(colour_rows("red", "blue")).side_of == {"red": "left", "blue": "right"}
+    swapped = cp.tag_sides(colour_rows("blue", "red"))
+    assert swapped.side_of == {"red": "right", "blue": "left"} and swapped.source == "hud"
+    for rows in ([], colour_rows("red", None), colour_rows("red", "red"), colour_rows("blue", "red", 3), colour_rows("red", "blue") + colour_rows("blue", "red")):
+        assert cp.tag_sides(rows).source == "assumed"
+
+
+def swapped_render(tmp_path):
+    """Seat 1 is P1 red, but its panel is on the right, as in three of five human renders."""
+    rows = states()
+    seats = {1: "right", 2: "left"}
+    by_colour = tag_rows(rows, 2 * F, seats=SEATS)  # red tag of seat 1 is called `left`
+    # A real reader has a row for every picture, also before the fight.
+    blank = [obs("damage_pct", side, n, n / 60, None, "unknown") for n in range(3) for side in cp.SIDES]
+    damage = blank + damage_rows(rows, 2 * F, seats, end=1200 / 60)
+    return rows, damage, by_colour, cp.load_timing_csv(timing_csv(tmp_path / "t.csv"))
+
+
+def test_a_red_tag_goes_with_a_red_panel_on_the_right(tmp_path):
+    rows, damage, tags, table = swapped_render(tmp_path)
+    given = evidence()
+    common = {"world_ledges": WORLD, "cameras": CAMERAS, "table": table, "red_seat": 1}
+    sides = cp.tag_sides(colour_rows("blue", "red"))
+    [good] = cp.check_stretches(given["cadence"], given["hud"], damage, tags, rows, sides=sides, **common)
+    assert good.verdict.accepted, good.verdict.reasons
+    assert good.seat_colours == {1: "red", 2: "blue"} and good.timing.seat_to_side == {1: "right", 2: "left"}
+    assert good.projection.tag_height == {"right": pytest.approx(17, abs=0.1), "left": pytest.approx(14, abs=0.1)}
+    # Taking red for left measures each fighter against the other one: refused, and no label.
+    [bad] = cp.check_stretches(given["cadence"], given["hud"], damage, tags, rows, sides=cp.tag_sides([]), **common)
+    assert not bad.verdict.accepted and not bad.verdict.gates["projection_ok"] and not bad.verdict.gates["seat_colour_ok"]
+
+
+def test_the_table_can_refuse_but_never_moves_the_offset(tmp_path):
+    rows, damage, tags, _ = swapped_render(tmp_path)
+    given = evidence()
+    wrong = cp.load_timing_csv(timing_csv(tmp_path / "w.csv", first=2, missing=3))
+    sides = cp.tag_sides(colour_rows("blue", "red"))
+    [got] = cp.check_stretches(
+        given["cadence"], given["hud"], damage, tags, rows, world_ledges=WORLD, cameras=CAMERAS, sides=sides, table=wrong, red_seat=1
+    )  # fmt: skip
+    assert got.verdict.offset_s == pytest.approx(2 * F, abs=1e-6)
+    assert not got.verdict.accepted and not got.verdict.gates["timing_csv_ok"]
+    assert got.timing_csv.difference_counts == {"-1": 1197}
+    with pytest.raises(ValueError, match="timing_csv_ok"):
+        list(cp.accepted_labels(got.verdict, got.projection))
+
+
+def test_labels_say_what_video_they_come_from_and_follow_the_table(tmp_path):
+    rows, damage, tags, table = swapped_render(tmp_path)
+    given = evidence()
+    [good] = cp.check_stretches(
+        given["cadence"], given["hud"], damage, tags, rows, world_ledges=WORLD, cameras=CAMERAS,
+        sides=cp.tag_sides(colour_rows("blue", "red")), table=table, red_seat=1,
+    )  # fmt: skip
+    source = cp.Provenance("card-1_render", "recompiled_render", "generic_p1_p2", "dev_locked")
+    labels = list(cp.accepted_labels(good.verdict, good.projection, source, table))
+    assert labels and all(r["video_source"] == "recompiled_render" and r["tag_style"] == "generic_p1_p2" for r in labels)
+    assert all(r["split"] == "dev_locked" and r["state_frame"] == table.fight_frame[r["frame"]] <= 1197 for r in labels)
+    gone = replace(table, fight_frame={n: f for n, f in table.fight_frame.items() if n != labels[0]["frame"]})
+    assert labels[0]["frame"] not in {r["frame"] for r in cp.accepted_labels(good.verdict, good.projection, source, gone)}
+    off = replace(table, fight_frame={n: f + 1 for n, f in table.fight_frame.items()})
+    with pytest.raises(ValueError, match="table says"):
+        list(cp.accepted_labels(good.verdict, good.projection, source, off))
+
+
+def test_the_tag_height_of_the_first_half_is_tried_on_the_second():
+    rows = states()
+    same = project(rows, tag_rows(rows, 0.5)).held_out_dy
+    assert same["tags"] > 100 and same["dy_p95_px"] < 1.5
+    taller = project(rows, tag_rows(rows, 0.5, shift=lambda r: (0.0, -30.0 * (r.t > 10)))).held_out_dy
+    assert taller["dy_median_px"] == pytest.approx(30, abs=1)
+
+
+def test_provenance_knows_its_words():
+    for bad in ({"video_source": "hdmi"}, {"tag_style": "names"}, {"split": "train"}):
+        with pytest.raises(ValueError, match="must be one of"):
+            cp.Provenance(**{"render_id": "a", "video_source": "webcam", "tag_style": "auto"} | bad)
+
+
+def test_a_dev_card_is_found_in_any_part_of_a_path():
+    assert cp.locked_card("x", pathlib.Path("/a/card-000253/video.mp4")) == 253
+    assert cp.locked_card("card-253_render") == 253 and cp.locked_card("/b/pair-253/a.csv") == 253
+    assert cp.locked_card("card-000425", "/a/1253/b", "card-000429-430-431", "human_20261228") is None
+
+
+@pytest.mark.parametrize(
+    ("more", "word"),
+    [
+        (["--labels", "l.jsonl"], "needs --video-source"),
+        (["--timing-csv", "t.csv", "--video-source", "hdmi_capture"], "belongs to a recompiled_render"),
+        (["--timing-csv", "t.csv", "--video-source", "recompiled_render", "--spliced"], "does not go with"),
+        (["--render-id", "card-000253_render", "--split", "val"], "DEV for good"),
+        (["--tag-style", "player_name", "--tags", "port"], "contradicts"),
+    ],
+)
+def test_the_command_refuses_a_mixed_up_origin(more, word, capsys):
+    with pytest.raises(SystemExit):
+        cp.main(["none.avi", *more])
+    assert word in capsys.readouterr().err
+
+
+def test_a_render_never_counts_as_hdmi(tmp_path):
+    video = write_video(tmp_path / "a.avi", [noise(k) for k in range(60)])
+    args = [str(video), "--video-source", "recompiled_render", "--tag-style", "generic_p1_p2", "--report", str(tmp_path / "r.json")]
+    assert cp.main(args) == 1
+    report = json.loads((tmp_path / "r.json").read_text())
+    assert (report["video_source"], report["tag_style"], report["validates_hdmi_capture"]) == ("recompiled_render", "generic_p1_p2", False)
 
 
 # -------------------------------------------------------------------------- isolation

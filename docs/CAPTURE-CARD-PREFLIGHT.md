@@ -7,7 +7,8 @@
 ## State of things
 
 - **The method works on clean 1080p60 pictures.** On three private bot matches, 8 of 10 stretches passed. In the two held-out matches, projected fighters are 3.0 px (median) from their name tags sideways, and 8–10 px at the 95th percentile, on a 1280×720 picture.
-- **It has not seen a capture card yet.** No card is attached to `debian`, and no human match has clean video.
+- **It has not seen a capture card yet.** No card is attached to `debian`. Nothing on this page or the next is a result about HDMI.
+- **It has now seen five human matches as recompiled renders.** They are clean pictures of the right matches, but not from a console: see [Recompiled-Render Human Preflight](RENDER-PREFLIGHT.md). Those results are kept apart on purpose.
 - **Only one stage is ready.** Projection needs a map of the stage. The map covers stage `0x15b`: `card-000253` and `card-000425`. The other matches can pass cadence, HUD, and timing, but **not** projection, until their stage is mapped.
 - **Start with `card-000425`:** its stage is mapped, and it is not the DEV match.
 
@@ -83,12 +84,14 @@ uv run python -m smash_vl.eval.capture_preflight "$OUT" \
   --clock frame \
   --damage-model $M/damage_clean_v1.npz --timer-model $M/timer_clean_v1.npz \
   --stage-map $S/map/battlefield_map.npz --ledges 79.99,0 --every 10 \
-  --render-id card-000425_hdmi \
+  --render-id card-000425_hdmi --video-source hdmi_capture --tag-style auto \
   --report $S/capture/card-000425_hdmi.json --labels $S/capture/card-000425_hdmi.jsonl
 echo $?      # 0 = GO, 1 = NO-GO
 ```
 
 - **`--clock frame` is required for a replay.** The telemetry's own clock stood still whenever the live connection stalled, and the replay does not repeat that. Over a whole match this adds up to 24.9 s in `card-000429-430-431` and up to 1.2 s in the others. Leave the option out only for a video of the live match, such as the webcam.
+- **`--video-source` is required for labels.** It goes into the report and into every label, so a render can never pass for a capture. Only a GO with `hdmi_capture` sets `validates_hdmi_capture`.
+- **`card-000253` needs `--split dev_locked`.** The command stops without it.
 - **Give it time.** 18 s of video took 168 s with `--every 4`. A 3-minute match was not timed; plan for up to an hour. It uses one process and streams the video (the cadence and HUD passes peaked at 0.23 GB), so matches can run side by side.
 - **Run the first 60 seconds first.** That finds a wrong setting before a whole session is recorded with it. A short test can fail for too few hits or tags alone; the reasons say so.
 
@@ -114,6 +117,7 @@ All four must pass. A check that did not run counts as failed.
 | luma spans only … | Range mismatch between the Switch and the `ffmpeg` command. |
 | damage halves disagree | Wrong `--clock`, wrong telemetry file, or a pause in the recording. |
 | motion does not single out one offset | Fighters hardly moved, or too few tags. Use a longer piece. |
+| `dx` errors of 100 px and more | The fighters are probably exchanged. Look at `tag_sides`: `assumed` means that the colours of the HUD panels were not clear. |
 | no camera | No map of this stage, or the wrong one. |
 | `dx_p95_px` too high | Look at the tags first: scenery taken for a name (see below). |
 
@@ -182,7 +186,11 @@ Bots carry `P1` and `P2`. **People carry their names**, and the strict tag detec
 
 This is **untested on clean video**. In the bot matches, a third or more of what that reader called certain (32–41%) was scenery. If the same happens with names, `projection_ok` fails; it does not let bad labels through. The report shows the choice as `tag_source`. Names are visible in the pictures, so keep every picture private.
 
+**The colours are a second open point.** `P2` can have the left HUD panel. The preflight now reads the order from the red and blue line in each panel. A console also gives yellow and green to seats 3 and 4, which `port_tags` and `hud_colours` do not know. This concerns `card-000429-430-431`, `card-000432`, and `card-000433`, but not `card-000425` or `card-000253`.
+
 ## 6. Still missing
+
+"Clean video" here means video of the console. The recompiled renders do not count.
 
 | Match | Stage | Frames | Telemetry | Clean video | Stage map |
 |---|---|---:|---|---|---|
