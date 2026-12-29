@@ -75,6 +75,7 @@ uv run python -m smash_vl.eval.review_clips \
 - [docs/BENCHMARK-WEBCAM-V1.md](docs/BENCHMARK-WEBCAM-V1.md), [docs/BENCHMARK-WEBCAM-V2-AND-M3-TRUTH.md](docs/BENCHMARK-WEBCAM-V2-AND-M3-TRUTH.md) & [docs/AUDIT-PAIR-253-DEV.md](docs/AUDIT-PAIR-253-DEV.md) — Switch webcam geometry, KO lag, and paired telemetry audits.
 - [docs/DATASET-V1.md](docs/DATASET-V1.md) & [docs/M4-COACHING-V1.md](docs/M4-COACHING-V1.md) — Tournament dataset pipeline and grounded coaching analytics.
 - [docs/M3-TRACKING-DESIGN.md](docs/M3-TRACKING-DESIGN.md), [docs/M3-LEARNED-PIPELINE.md](docs/M3-LEARNED-PIPELINE.md) & [docs/PAIRED-INGEST-PILOT.md](docs/PAIRED-INGEST-PILOT.md) — Fighter/stage tracking, MIT/BSD learned detector, and paired-data ingest pilot.
+- [docs/CAPTURE-CARD-PREFLIGHT.md](docs/CAPTURE-CARD-PREFLIGHT.md) — Capture-card settings, go/no-go gates, and the telemetry-to-pixel staging audit.
 - `src/smash_vl/readers/` — Causal video-only `localize`, `timer`, `damage`, `stocks`, `stock_loss`, `tracking`, `ledge`, and `learned_tracking` readers.
 - `src/smash_vl/dataset/` — Multi-game BO3/BO5 segmenter (`segment.py`) and resumable streaming dataset builder (`builder.py`).
 - `src/smash_vl/coach/` — Citation-backed coaching analytics (`analytics.py`) and Markdown/JSON report formatters (`report.py`).
