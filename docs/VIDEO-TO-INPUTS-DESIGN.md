@@ -4,10 +4,10 @@
 
 ## Verdict
 
-- **The pilot beats the priors, but its proposals are far from usable inputs.** On four matches kept apart, the nine-way stick is right in 43% of the stored frames, against 22% for always naming the commonest direction. Coarse state is right in 76%, against 43%.
-- **Seeing two frames ahead did not help yet.** `offline_bidir` and `causal` score alike. The later frames should tell more, but this pilot does not show it.
-- **Jumps and attacks are hardly better than guessing.** Shields and specials are found clearly above their base rate.
-- **The network learns 3,440 crops by heart after about six epochs.** More data comes before a larger model.
+- **From video alone, 41% of the frames get an answer.** There the nine-way stick is right in 44% (prior 26%) and the coarse state in 73% (prior 49%). Counting every silent frame as wrong, it is 18% and 30%, below the priors. The tracker's coverage is the bottleneck.
+- **On frames with an answer, the tracker costs little.** On the same actions, the stick is right in 51% with the tracker's crops and in 52% with crops from telemetry; the state in 77% against 80%.
+- **Looking 133 ms ahead (`offline_vod`) has not been shown to find buttons better.** Jump and attack rose a little, special fell, and all of these differences are within chance. Only the stick clearly improved, from 43.5% to 48.4%, and that model also had twice the training crops and another recipe.
+- **Jumps and attacks are still hardly better than guessing.** Shields are found clearly above their base rate.
 - **Nothing was replayed in an engine.** The loop below is a design with a tested interface, not a result.
 
 ## Why two stages
@@ -35,7 +35,7 @@ video ─► readers: HUD, KOs, stage, tracker ─► what was seen per frame: x
 | Paired crops, network, calibration, ONNX, scoring | done, one small pilot |
 | `InputReplayer`: the engine behind the loop | interface only |
 | The search itself | not written |
-| Crops placed by a video tracker | not done: the pilot uses telemetry |
+| `propose_from_video`: crops placed by the video tracker, abstentions where it is blind | done, one small pilot |
 
 ## Which frames may be seen
 
@@ -45,11 +45,28 @@ Frame `f` counts fight frames. The action of `f` changes the state of `f` itself
 |---|---|---|---|---|
 | `causal` | `f-5 … f-1` | `f-1` | the state of `f-1` | live use, policy priors |
 | `offline_bidir` | `f-2 … f+2` | `f` | the state of `f` | recorded video |
+| `offline_vod` | `f-2, f, f+2, f+4, f+6, f+8` | `f` | the state of `f` | recorded video, with time to see a move begin |
 
-- **`causal` predicts what a player will do. `offline_bidir` reads what the player did.** For a recording the second is allowed, and it should be the easier question: `f` to `f+2` show the jump squat, the dash, or the shield that the action caused. The pilot has not confirmed that yet.
+- **`causal` predicts what a player will do. The offline modes read what the player did.** For a recording that is allowed, and it should be the easier question: the frames from `f` on show the jump squat, the dash, or the shield that the action caused.
+- **`offline_vod` looks 133 ms ahead**, because many moves show late: a jump leaves the ground after three frames of squat, and an attack swings later still. Six pictures at every second frame cost one crop more than the other modes.
+- The network sees each picture, and each picture minus the one before it. With `motion = steps_and_first` it also sees each picture minus the first of the window, which is from before the action.
 - In causal mode nothing at all comes from `f` or later: no picture, no position, and no camera. A test gives every frame its own brightness and reads the frame numbers back from the crops.
-- The mode is stored in every dataset, model, and proposal. `load_dataset` refuses files of the other mode. `state_frame` in each proposal says which frame its state belongs to, because it differs between the modes.
-- Do not compare the state scores of the two modes as if they were one task. The action scores can be compared: both modes are cut from the same actions.
+- The mode is stored in every dataset, model, and proposal, and datasets and models also list their exact frame offsets. `load_dataset` and `ProposalModel.from_onnx` refuse another mode, or the same name with other frames. `state_frame` in each proposal says which frame its state belongs to, because it differs between the modes.
+- Do not compare the state scores of `causal` with those of the offline modes as if they were one task. The action scores can be compared: all modes are cut from the same actions.
+
+## From video alone
+
+`propose_from_video(video, reader, model)` takes pictures, the frozen `HybridTrackingReader`, and the ONNX file, which runs in OpenCV. It has no argument for telemetry, a stage map, or a timing table.
+
+1. The tracker reads 15 pictures per second and writes `stage_ledges` and `fighter_pos` rows.
+2. The two ledges give the scale and the middle of the stage. The only outside number is the stage's width in units, a constant of the stage.
+3. The tracker's point is above the head. The feet are taken 16 units below it. That is the convention of the tracker's training labels, and on the validation matches the median was 16 under a tag and 20 for a body without one.
+4. A frame between two tracked ones lies on the line between them, if both are known and at most 6 frames apart. In `causal` mode the later one is never used.
+5. Every asked frame and fighter gets an `ActionProposal` or an `Abstention` with its reason: fighter unknown, fighter off screen, stage unknown, stage width only assumed, fighter outside the picture, window leaves the video.
+
+- **An abstention is not "neutral".** It says that nobody looked.
+- **A lost opponent is no reason to abstain.** The context then says that none was seen. Training hides the opponent in part of the rows, so that this is nothing new to the network.
+- `seat` is the side of the HUD here, 0 for left, and `frame` is the video frame. Only a scorer that opens the telemetry can translate them.
 
 ## What an input is
 
@@ -84,7 +101,7 @@ Buttons are **held**, not newly pressed. Most positive frames are the middle of 
 - **A retry window ends at the first frame that differs.** Actions after it cannot be the reason. It starts 8 frames earlier, because a wrong stick needs some frames to add up to 3 units.
 - Windows are sorted by mean entropy, the most uncertain first. **In a deterministic engine, start with the one marked `first`**: everything later may only be its echo.
 
-## The pilot
+## First pilot: two narrow windows
 
 Debian CPU, 2026-12-31. Human matches on one stage, as recompiled renders. Whole matches, split by time: 12 to train, then 4 for validation, then 4 to test. Validation chose the epoch, the temperatures, and the button thresholds. Test was scored once per mode.
 
@@ -138,10 +155,95 @@ What the numbers say:
 
 An earlier `offline_bidir` run was stopped after seven epochs because its schedule did not fit the time budget. No test score had been computed.
 
+## Second pilot: the wide window, and video alone
+
+Debian CPU, 2026-12-31, 17 minutes. Validation and test are those of the first pilot. The 1,278 test actions are the same ones, and their `causal` and `offline_bidir` crops are identical byte for byte. Validation again chose everything, and test was scored once.
+
+What is new in the model, all at once:
+
+- the window `offline_vod`, with differences to the first picture (322,167 parameters);
+- 16 train matches and 6,673 crops (4,817 stored inputs), in place of 12 and 3,440;
+- place noise of 2.0 and 3.5 units in training only, near the middle half of the tracker's error on the validation matches;
+- the opponent hidden in 30% of the training rows;
+- presses weigh double in the loss. The loss is shifted to match, so the probabilities stay those of the data. No row was repeated.
+
+### Crops from telemetry: the same 1,278 actions
+
+| | Prior | `causal`, first pilot | `offline_bidir`, first pilot | `offline_vod` |
+|---|---:|---:|---:|---:|
+| State accuracy | 0.430 | 0.774 (of `f-1`) | 0.761 | 0.758 |
+| State macro-F1 | 0.100 | 0.373 | 0.410 | 0.396 |
+| Stick 9-way accuracy | 0.222 | 0.446 | 0.435 | **0.484** |
+| Stick MAE | 0.482 | 0.422 | 0.429 | 0.400 |
+| Whole input, first guess / top 5 | 0.140 / 0.556 | 0.274 / 0.603 | 0.275 / 0.620 | 0.316 / 0.634 |
+| `jump` PR-AUC (78 of 883) | 0.088 | 0.110 | 0.096 | 0.122 |
+| `attack` PR-AUC (91) | 0.103 | 0.127 | 0.131 | 0.166 |
+| `special` PR-AUC (99) | 0.112 | 0.173 | 0.208 | 0.166 |
+| `shield` PR-AUC (57) | 0.065 | 0.342 | 0.300 | 0.326 |
+
+**`offline_vod` minus `offline_bidir`, 95% interval** from 400 resamplings of whole camera groups:
+
+| Stick | State | `jump` | `attack` | `special` | `shield` |
+|---:|---:|---:|---:|---:|---:|
+| +0.016 to +0.085 | −0.025 to +0.020 | −0.006 to +0.054 | −0.011 to +0.086 | −0.120 to +0.039 | −0.042 to +0.100 |
+
+- **Only the stick is outside chance.** The intervals treat camera groups as independent. Four matches may differ by more than that.
+- **The gain cannot be put down to the window.** Data and recipe changed with it. The run that would separate them, `offline_bidir` on the new data with the new recipe, was dropped to stay within the time limit.
+- **The late pictures are used, a little.** Give the same model copies of picture `f` in place of all later ones, and `jump` falls from 0.122 to 0.090, `attack` from 0.166 to 0.152, the stick from 0.484 to 0.460, and the state from 0.758 to 0.731. `special` does not move. With real pictures up to `f+4`, most of it is back: 0.112, 0.163, 0.482, 0.751. The model was not trained on frozen pictures, so this is a hint and no measurement of the window.
+- Hitstun (F1 0.14), ledge hang, and helpless (both 0) are still not learned.
+
+### Video alone
+
+The crops and the context come from the tracker's rows only. Telemetry was opened after all proposals were written, to score them. Which HUD side is which seat was settled for scoring by the damage curves.
+
+**The same actions.** The tracker covers 493 of 1,278, or 38.6%: by match 23% to 52%.
+
+| | Prior, covered | Telemetry crops, covered | **Video, covered** | **Video, all; silence is wrong** | Prior, all |
+|---|---:|---:|---:|---:|---:|
+| State accuracy | 0.446 | 0.801 | **0.769** | **0.297** | 0.430 |
+| Stick 9-way accuracy | 0.240 | 0.518 | **0.509** | **0.195** | 0.222 |
+| Whole input, first guess | 0.157 | 0.293 | 0.275 | 0.105 | 0.140 |
+| `jump` PR-AUC (33 / 78) | 0.098 | 0.151 | 0.229 | 0.148 | 0.088 |
+| `attack` PR-AUC (35 / 91) | 0.104 | 0.203 | 0.210 | 0.144 | 0.103 |
+| `special` PR-AUC (47 / 99) | 0.139 | 0.186 | 0.208 | 0.158 | 0.112 |
+| `shield` PR-AUC (25 / 57) | 0.074 | 0.412 | 0.332 | 0.182 | 0.065 |
+
+For PR-AUC over all rows, silent rows rank last. The buttons have 25 to 47 presses in the covered rows: that video beats telemetry on `jump` is noise.
+
+**Every tracked frame with the fighter in play.** This is the fairer number: it includes the close zooms where the stage map finds no camera, which the actions above leave out. 17,257 rows, 12,338 with a stored input. Coverage 40.9%, by match 34% to 56%.
+
+| | Prior, covered | **Video, covered** | **Video, all; silence is wrong** | Prior, all |
+|---|---:|---:|---:|---:|
+| State accuracy | 0.488 | **0.733** | **0.300** | 0.448 |
+| State macro-F1 | 0.109 | 0.370 | 0.219 | 0.103 |
+| Stick 9-way accuracy | 0.260 | **0.438** | **0.180** | 0.265 |
+| Whole input, first guess / top 5 | 0.186 / 0.523 | 0.307 / 0.597 | 0.126 / 0.245 | 0.185 / 0.515 |
+| `jump` PR-AUC (368 / 950) | 0.073 | 0.112 | 0.091 | 0.077 |
+| `attack` PR-AUC (492 / 1,346) | 0.097 | 0.142 | 0.121 | 0.109 |
+| `special` PR-AUC (634 / 1,461) | 0.125 | 0.196 | 0.152 | 0.118 |
+| `shield` PR-AUC (605 / 1,417) | 0.120 | 0.422 | 0.246 | 0.115 |
+| `grab` PR-AUC (42 / 112) | 0.008 | 0.011 | 0.010 | 0.009 |
+
+- **An unknown fighter causes about three in four abstentions**, and an unknown or only assumed stage nearly all the others. Hitstun is covered least, 28%: fighters are lost just when they fly.
+- Where there is a crop, its place is off by 2.2 units sideways and 3.5 in height in the median, but by 17 and 14 in the worst tenth. There the fighter is at the edge of the crop, or it is the wrong fighter.
+- Neighbouring frames are alike, so 17,257 rows count for far fewer.
+
+**How the tracker rows were made.** One of the four videos was tracked anew in this run and gave exactly the rows saved from an earlier video-only pass of the same reader and network. For the other three the saved rows were used, because the machine was too busy to track them within the limit.
+
+| Cost | |
+|---|---|
+| Crops, 24 matches, five workers | 10.7 minutes |
+| Training and scoring `offline_vod`, 8 epochs, 4 threads | 3.7 minutes |
+| Tracking the shortest video, one thread, busy machine | 4.1 minutes for 1,188 pictures |
+| Placing, cutting, and proposing for four videos at once, then scoring | 2.3 minutes |
+| ONNX in OpenCV against PyTorch, 32 test crops | at most 2.9e-6 apart (limit 1e-3) |
+
+Validation loss was still falling slowly at the last epoch. More training could help.
+
 ## Limits
 
-- **The crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.
-- **Only frames with a camera count.** Close zooms, where the stage map finds no camera, are left out, and so are fighters outside the picture or out of play. `dead_or_standby` never occurs in the crops: that state must come from the KO reader.
+- **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.
+- **With crops from telemetry, only frames with a camera count.** Close zooms, where the stage map finds no camera, are left out, and so are fighters outside the picture or out of play. `dead_or_standby` never occurs in the crops: that state must come from the KO reader.
 - **Renders, one stage.** Recompiled renders are cleaner than broadcasts: no compression to speak of, no overlay, every frame shown. At 30 pictures per second, half of the window is missing.
 - **Matches are apart, people may not be.** The same player can be in train and test.
 - **The test matches are development data.** The tracking experiment on this stage used the same four. Nothing here was tuned on them, but they are not a sealed benchmark.
@@ -149,10 +251,11 @@ An earlier `offline_bidir` run was stopped after seven epochs because its schedu
 
 ## Next
 
-1. Put the crops where the video tracker is, and score again. This is the number that matters.
-2. Connect an engine to `InputReplayer`, and measure how many stretches of 60 frames are reproduced with `top_1`, `top_5`, and with retries.
-3. Score first frames of presses on their own. They decide whether a replay stays in step.
-4. More matches and stages, and a target for "was an input stored", which is known in every frame.
+1. Raise the tracker's coverage. At 41%, no better inverse dynamics can make up for the silent frames.
+2. Train `offline_bidir` and `causal` on the new data with the new recipe, over several seeds. Only that tells what the wide window is worth.
+3. Connect an engine to `InputReplayer`, and measure how many stretches of 60 frames are reproduced with `top_1`, `top_5`, and with retries.
+4. Score first frames of presses on their own. They decide whether a replay stays in step.
+5. More matches and stages, and a target for "was an input stored", which is known in every frame.
 
 ## Run it
 
@@ -161,6 +264,13 @@ Everything written here is footage or telemetry: use a private folder. Folders t
 ```bash
 python -m smash_vl.m3.inverse_dynamics extract --manifest M.json --split train --out $OUT/data   # also val, test
 python -m smash_vl.m3.inverse_dynamics train --data $OUT/data --window-mode offline_bidir --out $OUT/run
+
+# The wide window: add it to extract, for train, val, and test. The second pilot trained with:
+python -m smash_vl.m3.inverse_dynamics extract --manifest M.json --split train --sites 84 --noise 2.0 3.5 --window-modes causal offline_bidir offline_vod --out $OUT/data
+python -m smash_vl.m3.inverse_dynamics train --data $OUT/data --window-mode offline_vod --epochs 8 --motion steps_and_first --positive-weight 2 --hide-opponent 0.3 --out $OUT/run
+
+# A whole video, from its pictures alone
+python -m smash_vl.m3.inverse_dynamics propose game.mp4 --tracker tracker.onnx --model $OUT/run/offline_vod.onnx --source-id game --out $OUT/proposals.jsonl
 ```
 
-`extract` writes both modes at once. `load_manifest` describes the manifest and refuses held-out matches, other stages, and splits out of time order. Only `train` needs PyTorch.
+`extract` writes `causal` and `offline_bidir` unless `--window-modes` says otherwise, always on the same actions. `load_manifest` describes the manifest and refuses held-out matches, other stages, and splits out of time order. Only `train` needs PyTorch. `propose` wants 60 pictures per second and refuses other videos.

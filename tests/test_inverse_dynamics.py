@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 import math
 import os
@@ -16,6 +17,8 @@ import pytest
 
 import smash_vl.m3.inverse_dynamics as idm
 from smash_vl.eval.stage_camera import StageCamera
+from smash_vl.geometry import ScreenGeometry
+from smash_vl.schema import Observation
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
 
@@ -26,7 +29,7 @@ def outputs(rows: int, seed: int = 0) -> np.ndarray:
     return raw
 
 
-def dataset(rows: int = 60, seed: int = 0, match: str = "m-1") -> dict[str, np.ndarray]:
+def dataset(rows: int = 60, seed: int = 0, match: str = "m-1", mode: str = "causal") -> dict[str, np.ndarray]:
     """Random inputs of which about a third was not stored."""
     rng = np.random.default_rng(seed)
     stored = rng.random(rows) < 0.67
@@ -34,7 +37,7 @@ def dataset(rows: int = 60, seed: int = 0, match: str = "m-1") -> dict[str, np.n
     stick = rng.integers(-127, 128, (rows, 2)).astype(np.int8) * stored[:, None]
     t = idm.ActionTargets.from_commands(command, stick, stored)
     return {
-        "crops": rng.integers(0, 256, (rows, 5, 64, 64)).astype(np.uint8),
+        "crops": rng.integers(0, 256, (rows, *idm.crop_shape(mode))).astype(np.uint8),
         "context": rng.normal(size=(rows, len(idm.CONTEXT))).astype(np.float32),
         "state": rng.integers(0, 6, rows).astype(np.int8),
         "frame": np.arange(10, 10 + rows, dtype=np.int32),
@@ -181,6 +184,35 @@ def test_windows_hold_exactly_the_promised_frames():
         idm.window_frames(100, "live")
 
 
+def test_the_wide_window_holds_exactly_its_six_frames():
+    assert idm.WINDOW_OFFSETS["offline_vod"] == (-2, 0, 2, 4, 6, 8)
+    assert idm.window_frames(100, "offline_vod") == (98, 100, 102, 104, 106, 108)
+    assert idm.anchor_frame(100, "offline_vod") == 100 and idm.crop_shape("offline_vod") == (6, 64, 64)
+    assert tuple(idm.WINDOW_OFFSETS) == idm.WINDOW_MODES
+    assert idm.FIRST_MODES == ("causal", "offline_bidir")  # what `extract_match` cuts by default has not changed
+    with pytest.raises(ValueError, match="window mode"):
+        idm.anchor_frame(100, "live")
+
+
+def test_frame_differences_are_against_the_picture_before_and_the_first():
+    crops = np.random.default_rng(0).random((2, 6, 4, 4)).astype(np.float32)
+    old, new = idm.frame_channels(crops), idm.frame_channels(crops, "steps_and_first")
+    assert old.shape[1] == 11 == idm.channel_count("offline_vod", "steps")
+    assert new.shape[1] == 15 == idm.channel_count("offline_vod", "steps_and_first")
+    assert idm.channel_count("causal", "steps") == 9  # the network of the first pilot
+    assert np.array_equal(new[:, :11], old) and np.array_equal(old[:, :6], crops - 0.5)
+    for k in range(1, 6):
+        assert np.array_equal(old[:, 5 + k], crops[:, k] - crops[:, k - 1])
+    for k in range(2, 6):
+        assert np.array_equal(new[:, 9 + k], crops[:, k] - crops[:, 0])
+    still = idm.frame_channels(np.repeat(crops[:, :1], 6, axis=1), "steps_and_first")
+    assert not still[:, 6:].any()
+    with pytest.raises(ValueError, match="wrap"):
+        idm.frame_channels((crops * 255).astype(np.uint8))
+    with pytest.raises(ValueError, match="motion"):
+        idm.frame_channels(crops, "flow")
+
+
 class FixedCamera:
     """Stands in for a StageMap and notes the brightness, and so the frame, of what it is shown."""
 
@@ -270,6 +302,30 @@ def test_changing_the_future_changes_no_causal_input(rendered, tmp_path):
     assert not np.array_equal(before["offline_bidir"]["context"][row], after["offline_bidir"]["context"][row])
 
 
+def test_the_wide_window_is_cut_from_its_frames_on_the_same_actions(rendered):
+    config = idm.ExtractConfig(sites=4, blocks=2)
+    before, old = idm.extract_match(rendered, FixedCamera(), config)
+    data, stats = idm.extract_match(rendered, FixedCamera(), config, idm.WINDOW_MODES)
+    vod = data["offline_vod"]
+    assert stats["crops"] == len(vod["frame"]) > 10 and vod["crops"].shape[1:] == (6, 64, 64)
+    seen = np.rint(vod["crops"].mean(axis=(2, 3)) / 2).astype(int)
+    for f, frames in zip(vod["frame"].tolist(), seen.tolist()):
+        assert frames == [f - 2, f, f + 2, f + 4, f + 6, f + 8]
+    assert np.array_equal(vod["context"], data["offline_bidir"]["context"])  # both stand at the action's own frame
+    # The two older modes are what they were, less the cameras at the very end that cannot show frame f + 8.
+    n = len(vod["frame"])
+    assert stats["cameras"] <= old["cameras"]
+    for mode in idm.FIRST_MODES:
+        assert all(np.array_equal(data[mode][k], before[mode][k][:n], equal_nan=k == "stick_xy") for k in before[mode])
+
+
+def test_windows_of_two_cameras_may_share_pictures(rendered):
+    config = idm.ExtractConfig(sites=4, blocks=1, spacing=15)  # the first windows end at c + 15, the next begin at c' - 4
+    data = idm.extract_match(rendered, FixedCamera(), config, ("offline_vod",))[0]["offline_vod"]
+    seen = np.rint(data["crops"].mean(axis=(2, 3)) / 2).astype(int)
+    assert len(seen) > 12 and np.array_equal(seen, data["frame"][:, None] + np.array(idm.WINDOW_OFFSETS["offline_vod"]))
+
+
 def test_a_camera_from_the_actions_own_frame_is_refused():
     with pytest.raises(ValueError, match="leak"):
         idm.ExtractConfig(actions=(0, 3))
@@ -285,6 +341,20 @@ def test_a_dataset_knows_its_window_mode(tmp_path):
     assert len(joined["frame"]) == 30 and np.array_equal(joined["crops"][20:], b["crops"])
     with pytest.raises(ValueError, match="made for causal"):
         idm.load_dataset([tmp_path / "a.npz"], "offline_bidir")
+
+
+def test_a_dataset_with_other_frames_in_its_window_is_refused(tmp_path, monkeypatch):
+    wide = dataset(6, mode="offline_vod")
+    idm.save_dataset(tmp_path / "v.npz", [wide], "offline_vod")
+    assert idm.load_dataset([tmp_path / "v.npz"], "offline_vod")["crops"].shape == (6, 6, 64, 64)
+    with pytest.raises(ValueError, match="not those of"):
+        idm.save_dataset(tmp_path / "x.npz", [wide], "causal")
+    old = {k: v for k, v in dataset(6).items()}  # a file of the first pilot does not say which frames it has
+    np.savez(tmp_path / "old.npz", window_mode=np.array("causal"), **old)
+    assert len(idm.load_dataset([tmp_path / "old.npz"], "causal")["frame"]) == 6
+    monkeypatch.setitem(idm.WINDOW_OFFSETS, "offline_vod", (-2, 0, 2, 4, 6, 7))
+    with pytest.raises(ValueError, match="holds the frames"):
+        idm.load_dataset([tmp_path / "v.npz"], "offline_vod")
 
 
 # ------------------------------------------------------------------------------ splits
@@ -362,6 +432,200 @@ def test_a_proposal_refuses_nonsense():
     ):
         with pytest.raises(ValueError, match=why):
             idm.ActionProposal.from_dict({**row, **change})
+
+
+# ------------------------------------------------------------- from video, end to end
+
+WIDTH = 800.0  # of the stage in pixels: five per stage unit
+PLACE = idm.VideoPlacement(ledge_x=80.0)
+
+
+def row(frame: int, name: str, value, *, side: str = "global", status: str | None = None, confidence: float = 0.9) -> Observation:
+    status = status or ("ok" if value else "unknown")
+    return Observation(frame, frame / 60, None, side, name, value, confidence if value else None, status, "", "fake")
+
+
+def seen_at(frame: int, left, right, *, stage: bool = True, sure: float = 0.9) -> list[Observation]:
+    """Tracker rows of one picture: the stage from 240 to 1040 at height 500, and each fighter, or `None`."""
+    ledges = {"left_ledge": [240.0, 500.0], "right_ledge": [240.0 + WIDTH, 500.0], "deck_y": 500.0, "stage_width_px": WIDTH}
+    out = [row(frame, "stage_ledges", ledges if stage else None, confidence=sure)]
+    for side, at in (("left", left), ("right", right)):
+        out.append(row(frame, "fighter_pos", at and {"x": at[0], "y": at[1], "offscreen": len(at) > 2}, side=side))
+    return out
+
+
+class ScriptedReader:
+    """Stands in for the tracker: it must look at every sampled picture, and answers from a list."""
+
+    geometry = ScreenGeometry.full()
+
+    def __init__(self, script):
+        self.script, self.frames = script, []
+
+    def observe(self, frames, *, source_id=None):
+        for frame, _, picture in frames:
+            assert picture.shape == (720, 1280, 3)
+            self.frames.append(frame)
+            yield from self.script(frame)
+
+
+class SpyModel:
+    """Remembers what it is fed. Its answer is `up` with a jump, always."""
+
+    def __init__(self, mode: str = "offline_vod"):
+        self.crops, self.context = [], []
+        self.model = idm.ProposalModel(self.run, mode, version="spy")
+
+    def run(self, crops, context):
+        self.crops += list(crops)
+        self.context += list(context)
+        raw = np.zeros((len(crops), idm.OUTPUTS))
+        idm.split_outputs(raw)["stick_9"][:, idm.STICK_9.index("up")] = 9
+        idm.split_outputs(raw)["buttons"][:, 0] = 9
+        return raw
+
+
+@pytest.fixture(scope="module")
+def flat_video(tmp_path_factory) -> pathlib.Path:
+    """100 frames; the brightness of frame v is 2 v. Lossless."""
+    path = tmp_path_factory.mktemp("video") / "flat.avi"
+    video = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"FFV1"), 60, (1280, 720))
+    for v in range(100):
+        video.write(np.full((720, 1280, 3), 2 * v, np.uint8))
+    video.release()
+    return path
+
+
+def test_tracker_rows_place_the_crop_and_give_the_place():
+    (k,) = idm.tracked_frames(seen_at(8, (640, 420), (740, 400)), PLACE)
+    left, right = (idm.place_crop([k], 8, seat, "offline_vod", PLACE) for seat in (0, 1))
+    # 420 is 80 pixels, so 16 units, above the deck: the feet stand on it. The crop's middle is 8 units above them.
+    assert left.px_per_unit == 5 and left.centre.tolist() == [640, 460] and right.centre.tolist() == [740, 440]
+    assert left.context * 100 == pytest.approx([0, 0, 80, 80, 20, 4, 100, 50], abs=1e-4)
+    assert right.context * 100 == pytest.approx([20, 4, 100, 60, -20, -4, 100, 50], abs=1e-4)
+    # The same numbers as from telemetry through `context_vector`: one meaning of the context in training and use.
+    assert np.array_equal(left.context, idm.context_vector(np.array([0.0, 0.0]), np.array([20.0, 4.0]), 80.0, 5.0))
+
+
+def test_a_frame_between_two_pictures_lies_between_them_unless_that_is_the_future():
+    tracked = idm.tracked_frames(seen_at(8, (600, 400), None) + seen_at(12, (640, 440), None), PLACE)
+    assert idm.place_crop(tracked, 9, 0, "offline_vod", PLACE).centre.tolist() == [610, 450]
+    assert idm.place_crop(tracked, 10, 0, "causal", PLACE).centre.tolist() == [600, 440]  # frame 12 is not known yet
+    assert idm.place_crop(tracked, 12, 0, "causal", PLACE).centre.tolist() == [600, 440]
+    assert idm.place_crop(tracked, 13, 0, "causal", PLACE).centre.tolist() == [640, 480]
+    assert idm.place_crop(tracked, 13, 0, "offline_vod", PLACE) == "no tracked picture"
+    assert idm.place_crop(tracked, 7, 0, "offline_vod", PLACE) == "no tracked picture"
+    assert idm.place_crop(tracked, 20, 0, "causal", PLACE) == "no tracked picture"
+    far = idm.tracked_frames(seen_at(8, (600, 400), None) + seen_at(15, (640, 440), None), PLACE)
+    assert idm.place_crop(far, 10, 0, "offline_vod", PLACE) == "no tracked picture"
+
+
+def test_what_the_tracker_does_not_know_is_not_guessed():
+    def why(rows, frame=8, seat=0):
+        return idm.place_crop(idm.tracked_frames(rows, PLACE), frame, seat, "offline_vod", PLACE)
+
+    here = (640, 420)
+    assert why(seen_at(8, None, here)) == "fighter unknown"
+    assert why(seen_at(8, here, here, stage=False)) == "stage unknown"
+    assert why(seen_at(8, here, here, sure=0.1)) == "stage width only assumed"
+    assert why(seen_at(8, (*here, True), here)) == "fighter off screen"
+    assert why(seen_at(8, (640, 719), here)) == "fighter outside the picture"
+    # Known before and after is needed: a fighter who is lost in between is not there half-way.
+    assert why(seen_at(8, here, here) + seen_at(12, None, here), 10) == "fighter unknown"
+    assert why(seen_at(8, here, here, stage=False) + seen_at(12, here, here), 10) == "stage unknown"
+    # A lost opponent is no reason to be silent. The context says that nobody was seen, not where.
+    alone = why(seen_at(8, here, None))
+    assert alone.context[idm.CONTEXT.index("opponent_seen")] == 0 and not alone.context[4:6].any()
+    # A value under a status that calls it unknown is not used.
+    rows = seen_at(8, here, here)
+    rows[1].status = "unknown"
+    assert why(rows) == "fighter unknown"
+
+
+def test_a_video_gives_a_proposal_or_an_abstention_for_every_fighter_and_frame(flat_video, tmp_path):
+    def script(frame):
+        return seen_at(frame, None if 40 <= frame < 60 else (500 + frame, 420), (700, 420), stage=frame < 80)
+
+    reader, spy = ScriptedReader(script), SpyModel()
+    found = idm.propose_from_video(flat_video, reader, spy.model, source_id="v-1", placement=PLACE)
+    assert reader.frames == list(range(0, 100, 4))
+    asked = {(f, seat) for f in reader.frames for seat in (0, 1)}
+    given = [(p.frame, p.seat) for p in found.proposals]
+    silent = {(a.frame, a.seat): a.abstained for a in found.abstentions}
+    assert set(given) | set(silent) == asked and len(given) + len(silent) == len(asked)
+    assert {f for f, seat in given if seat == 1} == set(range(4, 80, 4))
+    assert {f for f, seat in given if seat == 0} == set(range(4, 80, 4)) - set(range(40, 60, 4))
+    assert silent[0, 0] == silent[92, 1] == "window leaves the video" and silent[44, 0] == "fighter unknown"
+    assert silent[84, 0] == "fighter unknown" or silent[84, 0] == "stage unknown"
+    assert found.coverage == len(given) / 50 and sum(found.summary()["abstained"].values()) == len(silent)
+    # The very pictures: f - 2, f, f + 2, f + 4, f + 6, f + 8.
+    seen = np.rint(np.array(spy.crops).mean(axis=(2, 3)) / 2).astype(int)
+    assert np.array_equal(seen, np.array([f for f, _ in given])[:, None] + (-2, 0, 2, 4, 6, 8))
+    for (f, seat), context in zip(given, spy.context):
+        assert context[0] * 100 == pytest.approx(((500 + f if seat == 0 else 700) - 640) / 5, abs=1e-4)
+    p = found.proposals[0]
+    assert (p.source_id, p.window_mode, p.state_frame, p.model_version) == ("v-1", "offline_vod", p.frame, "spy")
+    assert p.top_k_actions[0].stick == "up" and "jump" in p.top_k_actions[0].buttons and p.t == pytest.approx(p.frame / 60, abs=1e-3)
+    found.write(tmp_path / "p.jsonl")
+    assert idm.VideoProposals.read(tmp_path / "p.jsonl") == idm.VideoProposals(found.proposals, sorted(found.abstentions, key=lambda a: (a.frame, a.seat)))
+
+
+def test_a_video_can_be_asked_for_frames_that_were_not_tracked(flat_video):
+    spy = SpyModel("causal")
+    found = idm.propose_from_video(
+        flat_video, ScriptedReader(lambda f: seen_at(f, (500 + f, 420), None)), spy.model, source_id="v", action_frames=[30, 31, 200], placement=PLACE
+    )  # fmt: skip
+    assert [(p.frame, p.seat) for p in found.proposals] == [(30, 0), (31, 0)]
+    assert np.rint(np.array(spy.crops).mean(axis=(2, 3)) / 2).astype(int).tolist() == [[25, 26, 27, 28, 29], [26, 27, 28, 29, 30]]
+    assert [c[0] * 500 + 640 for c in spy.context] == pytest.approx([528, 528], abs=1e-2)  # the last picture before the action
+    assert {(a.frame, a.abstained) for a in found.abstentions} >= {(200, "window leaves the video"), (30, "fighter unknown")}
+
+
+def test_nothing_tracked_gives_only_abstentions(flat_video):
+    spy = SpyModel()
+    found = idm.propose_from_video(flat_video, ScriptedReader(lambda f: seen_at(f, None, None, stage=False)), spy.model, source_id="v")
+    assert found.proposals == [] and len(found.abstentions) == 50 and found.coverage == 0 and spy.crops == []
+    assert idm.propose_from_observations(flat_video, [], spy.model, source_id="v").summary()["asked"] == 0
+
+
+def test_a_video_at_another_speed_is_refused(tmp_path):
+    video = cv2.VideoWriter(str(tmp_path / "slow.avi"), cv2.VideoWriter_fourcc(*"FFV1"), 30, (64, 36))
+    for _ in range(20):
+        video.write(np.zeros((36, 64, 3), np.uint8))
+    video.release()
+    with pytest.raises(ValueError, match="pictures per second"):
+        idm.propose_from_observations(tmp_path / "slow.avi", [], SpyModel().model, source_id="v")
+
+
+def test_rows_without_an_answer_count_as_wrong_and_not_as_grounded():
+    data = dataset(200)
+    data["state"][:] = 0  # `grounded`, which is also where the zeros of an empty row have their maximum
+    p = idm.Calibration().apply(outputs(200))
+    p["state"][:] = np.eye(len(idm.STATES))[0]
+    rows = idm.propose(outputs(200), data, "causal")
+    half = [r for r in rows if r.frame % 2]
+    q, covered = idm.align_proposals(half, data["frame"], data["seat"])
+    assert covered.sum() == 100 and not q["stick_9"][~covered].any()
+    assert q["buttons"][covered] == pytest.approx(p["buttons"][covered])
+    q["state"] = p["state"]
+    s = idm.score(q, data, covered=covered)
+    assert s["state"]["accuracy"] == 0.5 and s["state"]["ece"] is None and s["stick"]["mae"] is None
+    only = idm.score({k: v[covered] for k, v in q.items()}, {k: v[covered] for k, v in data.items()})
+    stored = data["stored"]
+    share = (stored & covered).sum() / stored.sum()
+    assert s["stick"]["accuracy_9"] == pytest.approx(only["stick"]["accuracy_9"] * share)
+    assert s["whole_input"]["top_20"] == pytest.approx(only["whole_input"]["top_20"] * share)
+    assert idm.score(p, data) == idm.score(p, data, covered=np.ones(200, bool))
+    # Presses in rows without an answer are misses, even at a threshold of 0.
+    nothing = idm.score(q, data, (0.0,) * 5, covered=np.zeros(200, bool))
+    assert nothing["buttons"]["jump"]["f1"] == 0 and nothing["buttons"]["jump"]["positives"] == s["buttons"]["jump"]["positives"]
+
+
+def test_the_way_from_video_has_no_door_for_telemetry():
+    for function in (idm.propose_from_video, idm.propose_from_observations, idm.place_crop, idm.tracked_frames):
+        source = inspect.getsource(function)
+        for word in ("StageMap", "load_truth", "read_timing", "np.load", "PairedMatch", ".locate("):
+            assert word not in source, (function.__name__, word)
 
 
 # ---------------------------------------------------------------------------- verifier
@@ -472,7 +736,28 @@ def test_calibration_cools_what_is_too_sure():
     assert calibration.state > 2 and before["accuracy"] == after["accuracy"] and after["ece"] < 0.05 < before["ece"]
 
 
+def test_hiding_the_opponent_changes_only_its_own_context():
+    data = dataset(10)
+    hide = np.arange(10) < 4
+    out = idm.hide_opponent(data, hide)
+    who = [idm.CONTEXT.index(k) for k in ("opponent_dx", "opponent_dy", "opponent_seen")]
+    rest = [k for k in range(len(idm.CONTEXT)) if k not in who]
+    assert not out["context"][:4, who].any() and np.array_equal(out["context"][:, rest], data["context"][:, rest])
+    assert np.array_equal(out["context"][4:], data["context"][4:]) and data["context"][:4, who].all()
+
+
 # ------------------------------------------------------------------------- the borders
+
+
+def test_the_command_line_has_usable_defaults(monkeypatch, tmp_path, capsys):
+    """A default read from a class with slots is no number. It must come from an instance."""
+    got = {}
+    monkeypatch.setattr(idm, "check_ignored", lambda path: None)
+    monkeypatch.setattr(idm, "load_dataset", lambda paths, mode: {})
+    result = {"best_epoch": 0, "opencv_check": {}, "test": {"model": {}, "prior": {}}}
+    monkeypatch.setattr(idm, "train", lambda data, out, mode, config: got.update(mode=mode, config=config) or result)
+    assert idm.main(["train", "--data", "x", "--window-mode", "offline_vod", "--out", str(tmp_path)]) == 0
+    assert got == {"mode": "offline_vod", "config": idm.TrainConfig()}
 
 
 def test_the_module_works_without_pytorch():
@@ -500,7 +785,47 @@ def test_pytorch_loss_equals_the_numpy_one_and_ignores_the_mask():
         assert loss.item() == pytest.approx(want, rel=1e-5)
         grads.append(x.grad.numpy())
     assert np.array_equal(*grads)
+    x = torch.tensor(raw, requires_grad=True)
+    idm.torch_loss(x, idm._tensors(garbage_where_unstored(data, 1.0, 3, 1)), 3.0).backward()
+    assert (x.grad.numpy()[~data["stored"], len(idm.STATES) :] == 0).all()  # a weight is no way around the mask
     assert (grads[0][~data["stored"], len(idm.STATES) :] == 0).all() and (grads[0][data["stored"]] != 0).any()
+
+
+def test_a_heavier_press_still_has_the_true_odds_at_the_least_loss():
+    torch = pytest.importorskip("torch")
+    data = {**dataset(1000), "stored": np.ones(1000, bool)}
+    for k in ("stick_xy", "stick_9"):
+        data[k] = np.zeros_like(data[k])
+    data["buttons"] = (np.arange(1000)[:, None] < 100).astype(np.int8).repeat(5, 1)  # one in ten is pressed
+    raw = np.zeros((1000, idm.OUTPUTS))
+    idm.split_outputs(raw)["buttons"][:] = math.log(0.1 / 0.9)
+    x = torch.tensor(raw, requires_grad=True)
+    idm.torch_loss(x, idm._tensors(data), 4.0).backward()
+    assert np.abs(x.grad.numpy()[:, -5:].sum(axis=0)).max() < 1e-6
+
+
+def test_the_wide_model_goes_from_training_to_a_video(tmp_path, flat_video):
+    pytest.importorskip("torch")
+    splits = {s: dataset(40, i, f"m-{i + 1}", "offline_vod") for i, s in enumerate(("train", "val", "test"))}
+    config = idm.TrainConfig(epochs=1, batch=16, threads=1, motion="steps_and_first", positive_weight=2.0, hide_opponent=0.3)
+    info = idm.train(splits, tmp_path, "offline_vod", config)
+    assert info["window"] == [-2, 0, 2, 4, 6, 8] and info["anchor"] == 0 and info["window_mode"] == "offline_vod"
+    assert (info["motion"], info["channels"], info["inputs"]["crops"]) == ("steps_and_first", 15, [1, 6, 64, 64])
+    assert info["opencv_check"]["max_abs_error"] < 1e-3
+    model = idm.ProposalModel.from_onnx(tmp_path / "offline_vod.onnx")
+    found = idm.propose_from_video(flat_video, ScriptedReader(lambda f: seen_at(f, (640, 420), None)), model, source_id="v")
+    assert len(found.proposals) == 22 and found.proposals[0].model_version.endswith(info["onnx_sha256"][:12])
+    meta = tmp_path / "offline_vod_meta.json"
+    for change, why in (
+        ({"window": [-2, 0, 2, 4, 6, 7]}, "trained on the frames"),
+        ({"window_mode": "offline_bidir"}, "trained on the frames"),
+        ({"onnx_sha256": "0" * 64}, "another model"),
+        ({"inputs": {}}, "other inputs"),
+        ({"format": "v0"}, "format"),
+    ):
+        meta.write_text(json.dumps({**json.loads(json.dumps(info)), **change}))
+        with pytest.raises(ValueError, match=why):
+            idm.ProposalModel.from_onnx(tmp_path / "offline_vod.onnx")
 
 
 def test_training_exports_a_model_that_opencv_runs_alike(tmp_path):
