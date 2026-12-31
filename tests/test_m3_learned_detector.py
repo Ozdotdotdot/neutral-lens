@@ -718,7 +718,7 @@ def test_one_hidden_tag_does_not_take_the_other_body():
     assert all(r.status == "ok" for r in out["right"][5:])
 
 
-def test_a_lost_body_is_found_again_by_its_colours_only():
+def test_a_lost_body_is_found_again():
     def scene_with(looks):
         scene = Scene(looks)
         for n in range(80):  # the network misses P1 for a second
@@ -728,12 +728,14 @@ def test_a_lost_body_is_found_again_by_its_colours_only():
         return scene, scene.read()
 
     scene, out = scene_with(LOOKS)
-    assert all(out["left"][n].value is None for n in range(30, 62))  # never filled in, and three in a row to return
-    assert all(is_learned(out["left"][n]) for n in range(62, 80))
+    assert all(out["left"][n].value is None for n in range(30, 60))  # never filled in
+    assert all(is_learned(out["left"][n]) for n in range(60, 80))
     assert all(is_learned(out["right"][n]) for n in range(20, 80))
     scene.check_names(out, range(5, 80), tol=3.0)
     scene, out = scene_with({"left": LOOKS["left"], "right": LOOKS["left"]})
-    assert all(out["left"][n].value is None for n in range(30, 80))
+    assert all(out["left"][n].value is None for n in range(30, 60))
+    assert all(is_learned(out["left"][n]) for n in range(62, 80))  # the other one is known to be elsewhere
+    scene.check_names(out, range(5, 80), tol=3.0)
 
 
 def test_nobody_is_named_before_the_first_tag():
@@ -816,21 +818,3 @@ def test_colours_put_the_names_right_after_a_contact(beyond):
     out = scene.read()
     assert all(is_learned(out[side][n]) for side in ("left", "right") for n in range(46, 66))
     scene.check_names(out, [*range(5, 30), *range(36, 66)])
-
-
-def test_a_wrong_name_after_a_contact_is_withheld_and_then_corrected():
-    scene = Scene()
-    for n in range(40):
-        scene.add(Camera(1.2), (500 + 2.0 * n, 322.0), (800 - 1.0 * n, 312.0), tags=(n < 15,) * 2)
-    detector = LearnedDetector(scene.network, meta())
-    tracker = HybridFighterTracker(detector.fighters)
-    got = []
-    for n, picture in enumerate(scene.pictures):
-        if n == 20:  # as if they had left a contact with each other's names
-            tracker._swap_places()
-            tracker._doubt = True
-        got.append({side: seen for side, (seen, _) in tracker.push(n / FPS, picture).items()})
-    for k, side in enumerate(("left", "right")):
-        assert [got[n][side] is None for n in range(18, 25)] == [False, False, True, True, False, False, False]
-        for n in [*range(5, 20), *range(22, 40)]:
-            assert math.dist((got[n][side].x, got[n][side].y), scene.truth[n][k]) < 3

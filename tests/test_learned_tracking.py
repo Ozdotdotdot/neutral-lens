@@ -1,13 +1,16 @@
 """One ledge in view, one network run per picture, P1/P2 tags, and swapped HUD panels. All pictures are drawn."""
 
+import ast
 import math
+import pathlib
 
 import cv2
 import numpy as np
 import pytest
-from test_tracking_and_ledge import BLUE, RED, Camera, draw_tag, obs, scene, track
+from test_tracking_and_ledge import BLUE, LOOKS, RED, Camera, draw_body, draw_tag, obs, scene, track
 
 from smash_vl.geometry import ScreenGeometry
+from smash_vl.readers import learned_tracking, tracking
 from smash_vl.readers.learned_tracking import (
     Detection,
     HybridFighterTracker,
@@ -15,6 +18,7 @@ from smash_vl.readers.learned_tracking import (
     HybridTrackingReader,
     LearnedDetector,
     ModelMeta,
+    NameFilter,
     stage_from_ledges,
 )
 from smash_vl.readers.ledge import LedgeDepartureDetector, merge_ledge_streams
@@ -419,31 +423,28 @@ def after_the_tag(bodies, *, other=(600.0, 330.0), stage=LEDGES, pictures=4, **o
 
 
 def test_a_weak_body_at_the_ledge_is_the_fighter_who_is_missing():
-    for seen, meta in after_the_tag([body(AT_LEDGE, 0.12)]):
-        assert (seen.x, seen.y) == AT_LEDGE and seen.near_ledge == "right"
-        assert meta["source"] == "learned_body" and seen.confidence == 0.12  # its confidence hides nothing
+    for score, wait in ((0.12, 1), (0.2, 1), (0.5, 0)):  # so little needs a second picture
+        out = after_the_tag([body(AT_LEDGE, score)])
+        assert [seen is not None for seen, _ in out] == [n >= wait for n in range(4)]
+        for seen, meta in out[wait:]:
+            assert (seen.x, seen.y) == AT_LEDGE and seen.near_ledge == "right"
+            assert meta["source"] == "learned_body" and 0.9 <= meta["name_chance"] <= 1
+            assert seen.confidence == score  # its confidence hides nothing
 
 
 @pytest.mark.parametrize(
     ("bodies", "options"),
     [
         ([body(AT_LEDGE, 0.05)], {}),  # too weak even there
-        ([body((900.0, 300.0), 0.2)], {}),  # a weak body anywhere else is nothing
-        ([body((1095.0, 350.0), 0.2)], {}),  # standing at the corner is not hanging
         ([body(AT_LEDGE, 0.2)], {"other": None}),  # it could be either of the two
         ([body(AT_LEDGE, 0.2)], {"other": (1090.0, 380.0)}),  # it is the other one, seen twice
-        ([body(AT_LEDGE, 0.2)], {"stage": StageGeometry.unknown()}),  # no ledge to hang from
         ([body(AT_LEDGE, 0.2)], {"max_hidden_s": 0.5}),
+        ([body((900.0, 300.0), 0.9)], {"max_hidden_s": 0.5}),
+        ([body((610.0, 335.0), 0.9)], {}),  # the body of the fighter with the tag
     ],
 )
 def test_a_weak_body_is_not_named_without_good_reason(bodies, options):
     assert all(seen is None for seen, _ in after_the_tag(bodies, **options))
-
-
-def test_colours_can_veto_the_elimination(monkeypatch):
-    for favour, named in ((-0.5, False), (-0.05, True), (None, True)):
-        monkeypatch.setattr(HybridFighterTracker, "_favours", lambda self, side, look, favour=favour: favour)
-        assert [seen is not None for seen, _ in after_the_tag([body(AT_LEDGE, 0.2)])] == [named] * 4
 
 
 def test_weak_detections_are_given_only_to_who_asks():
@@ -456,4 +457,266 @@ def test_weak_detections_are_given_only_to_who_asks():
     assert [round(d.quality, 2) for d in detector.fighters(picture, min_score=0.1)] == [0.8, 0.15]
     reader = HybridTrackingReader(ScreenGeometry.full(), fighters=detector)
     assert [round(d.quality, 2) for d in reader.fighter_tracker.detect(picture)] == [0.8, 0.15]
-    assert reader.fighter_tracker.min_score == detector.min_score
+    # Weak peaks stay visible to the names even if the ledges must be clearer.
+    strict = LearnedDetector(lambda blob: maps, META, min_score=0.6)
+    reader = HybridTrackingReader(ScreenGeometry.full(), fighters=strict)
+    assert [round(d.quality, 2) for d in reader.fighter_tracker.detect(picture)] == [0.8, 0.15]
+
+
+# -------------------------------------------------------------- which body is whose
+
+
+ALIKE = dict.fromkeys(("left", "right"), LOOKS["left"])
+CLOSE = Camera(1.3)
+
+
+class Film:
+    """Drawn bodies, with tags and detections given by hand. Places are stage units, as in `Camera`."""
+
+    def __init__(self, looks=LOOKS, **options):
+        self.looks, self.now, self.n, self.rows = looks, [], 0, []
+        self.tracker = HybridFighterTracker(lambda picture: list(self.now), **options)
+
+    def see(self, left=None, right=None, *, tags="", score=0.8, extra=(), missed="", stage=LEDGES, port=None):
+        """One picture. `tags` and `missed` name sides by their first letter."""
+        picture, places = CLOSE.view(), {"left": left, "right": right}
+        for side in ("right", "left"):
+            if places[side] is not None:
+                draw_body(picture, CLOSE, places[side], self.looks[side], self.n)
+        at = {side: CLOSE(*place) for side, place in places.items() if place is not None}
+        self.now[:] = [body(p, score, 130.0) for side, p in at.items() if side[0] not in missed] + list(extra)
+        found = [tag(p, side) for side, p in at.items() if side[0] in tags]
+        if port:  # letters that the tag reader is not sure of yet
+            found.append(MarkerDetection(*at[port], port, "tag", 0.1, 0.1, 14.0, source=PORT_TAG))
+        out = self.tracker.push(self.n * DT, picture, stage, found=found)
+        self.n += 1
+        self.rows.append({side: (seen, meta, at.get(side)) for side, (seen, meta) in out.items()})
+        return self.rows[-1]
+
+    def start(self, left=(500.0, 320.0), right=(800.0, 320.0), pictures=10):
+        for _ in range(pictures):
+            out = self.see(left, right, tags="lr")
+        assert out["left"][0] and out["right"][0]
+        return self
+
+    def named(self, since=0):
+        return {side: [row[side][0] is not None for row in self.rows[since:]] for side in ("left", "right")}
+
+    def swaps(self):
+        """Named rows that lie nearer to the other fighter than to their own."""
+        bad = []
+        for n, row in enumerate(self.rows):
+            for side, other in (("left", "right"), ("right", "left")):
+                seen, _, own = row[side]
+                theirs = row[other][2]
+                if seen and theirs and (own is None or math.dist((seen.x, seen.y), own) > math.dist((seen.x, seen.y), theirs)):
+                    bad.append((n, side))
+        return bad
+
+
+@pytest.mark.parametrize("looks", [LOOKS, ALIKE])
+def test_the_only_body_left_is_the_other_fighter(looks):
+    """Away from any ledge, and even in a mirror match: the tag of the one says where the other is."""
+    film = Film(looks).start()
+    for _ in range(20):
+        film.see((500.0, 320.0), (800.0, 320.0), tags="r", missed="l")
+    assert not any(film.named(10)["left"])
+    for n in range(10):  # found again elsewhere
+        film.see((420.0 + 5 * n, 250.0), (800.0, 320.0), tags="r")
+    assert all(film.named(32)["left"]) and not film.swaps()
+
+
+def test_colours_can_veto_the_elimination():
+    film = Film().start()
+    for _ in range(15):
+        film.see(None, (800.0, 320.0), tags="r")
+    film.looks = {"left": LOOKS["right"], "right": LOOKS["right"]}  # whoever this is, it is not `left`
+    for _ in range(10):
+        film.see((420.0, 250.0), (800.0, 320.0), tags="r")
+    assert not any(film.named(25)["left"])
+    assert "colours of the other fighter" in film.rows[-1]["left"][1]["why"]
+    # Alike looks say nothing, however the last few points of likeness fall.
+    film = Film(ALIKE).start()
+    _, colour = film.tracker._evidence([body((600.0, 300.0), 0.8)], [film.tracker._who["left"].look], LEDGES)
+    assert not colour.any()
+
+
+def test_a_weak_body_on_the_path_is_followed():
+    film = Film().start()
+    for n in range(12):
+        film.see((500.0 + 4 * n, 320.0), (800.0 - 4 * n, 320.0), score=0.15)
+    assert all(film.named(10)["left"]) and all(film.named(10)["right"]) and not film.swaps()
+    assert film.rows[-1]["left"][0].confidence == 0.15
+
+
+def test_garbage_next_to_a_followed_body_changes_nothing():
+    film = Film().start()
+    for n in range(12):
+        film.see((500.0, 320.0), (800.0, 320.0), extra=[body((200.0, 150.0), 0.2, 130.0), body((1100.0, 600.0), 0.25, 130.0)])
+    assert all(film.named(10)["left"]) and all(film.named(10)["right"])
+    for row in film.rows[10:]:
+        for side in ("left", "right"):
+            assert math.dist((row[side][0].x, row[side][0].y), row[side][2]) < 1
+
+
+def test_scenery_does_not_become_the_missing_fighter():
+    """The tag of `right` is there, and `left` is away. What the network half sees is no fighter's colour."""
+    film = Film().start()
+    for n in range(30):
+        film.see(None, (800.0, 320.0), tags="r", extra=[body((250.0, 200.0), 0.15, 130.0)] if n > 3 else [])
+    assert not any(film.named(10)["left"])
+
+
+def test_a_missed_picture_is_not_filled_in():
+    film = Film().start()
+    for n in range(12):
+        film.see((500.0 + 4 * n, 320.0), (800.0, 320.0), missed="l" if n in (4, 5) else "")
+    assert film.named(10)["left"] == [n not in (4, 5) for n in range(12)]  # and back at once
+    assert "no body found" in film.rows[14]["left"][1]["why"]
+
+
+@pytest.mark.parametrize("looks", [LOOKS, ALIKE])
+@pytest.mark.parametrize("together", [0, 6])
+@pytest.mark.parametrize("through", [True, False])
+@pytest.mark.parametrize("back", ["", "r"])
+def test_a_contact_never_leaves_with_the_wrong_names(looks, together, through, back):
+    """They run into each other without tags, seem one body for a while, and part or run through."""
+    film = Film(looks).start()
+    for n in range(45):
+        gap = float(np.interp(n, [0, 14, 14 + together, 30 + together], [150, 5, -5 if through else 5, -170 if through else 170]))
+        shown = back if n >= 35 else ""
+        film.see((650.0 - gap, 322.0), (650.0 + gap, 314.0), tags=shown, missed="r" if abs(gap) < 25 else "")
+    apart = [(n, side) for n, side in film.swaps() if not 20 <= n - 2 <= 28 + together]
+    assert not apart
+    if looks is LOOKS or back:
+        assert all(film.named(48)["left"]) and all(film.named(48)["right"])
+
+
+def test_names_that_were_exchanged_are_withheld_and_put_right_by_colours():
+    film = Film().start()
+    for _ in range(6):
+        film.see((500.0, 320.0), (800.0, 320.0))
+    g = film.tracker.names.guesses  # as if they had left a contact with each other's names
+    for name in ("pos", "vel", "size", "seen_t", "sighting", "at"):
+        setattr(g, name, getattr(g, name)[:, ::-1].copy())
+    g.logp = g.logp - 0.2
+    wrong = film.tracker.names
+    wrong.guesses = type(g)(*(np.concatenate([getattr(g, f), getattr(g, f)[:, ::-1] if getattr(g, f).ndim > 1 else getattr(g, f) - 1.5])
+                              for f in g.__slots__))  # fmt: skip
+    for _ in range(20):
+        film.see((500.0, 320.0), (800.0, 320.0))
+    assert not film.swaps()
+    assert all(film.named(26)["left"]) and all(film.named(26)["right"])
+
+
+def test_a_fighter_who_is_gone_leaves_no_ghost_on_the_other():
+    film = Film().start()
+    for n in range(10):  # both without tags, then `left` is knocked out
+        film.see((500.0 + 25 * n, 320.0), (800.0, 320.0), tags="r")
+    for _ in range(25):
+        film.see(None, (800.0, 320.0), tags="r")
+    assert not any(film.named(20)["left"]) and all(film.named(20)["right"])
+
+
+def test_letters_that_are_not_accepted_yet_are_a_hint():
+    def after_a_break(port):
+        film = Film(ALIKE).start()
+        for _ in range(20):
+            film.see(None, None)
+        for _ in range(4):  # both are back at places that say nothing
+            film.see((560.0, 200.0), (740.0, 200.0), port=port)
+        return film
+
+    assert not any(sum(after_a_break(None).named(30).values(), []))
+    film = after_a_break("right")
+    assert film.named()["right"][-1] and film.named()["left"][-1] and not film.swaps()
+
+
+def test_no_body_is_named_while_the_hud_disagrees():
+    film = Film().start()
+    film.tracker.tags.hud_disagrees = True
+    row = film.see((500.0, 320.0), (800.0, 320.0), tags="r")
+    assert row["left"][0] is None and "HUD" in row["left"][1]["why"] and row["right"][0] is not None
+    film.tracker.tags.hud_disagrees = False
+    assert film.see((500.0, 320.0), (800.0, 320.0), tags="r")["left"][0] is not None
+
+
+def test_the_hud_disagrees_until_the_sides_are_changed():
+    tracker, said = FighterTracker(follow_bodies=False), []
+    for n, picture in enumerate(game(lambda n: (GREY, GREY) if n < 4 else (BLUE, RED), 20)):
+        tracker.push(n * DT, picture)
+        said.append((tracker.hud_disagrees, tracker.swapped))
+    assert said[3] == (False, False) and said[4] == (True, False) and said[-1] == (False, True)
+    assert not any(wrong and swapped for wrong, swapped in said)
+
+
+def test_a_fighter_off_the_screen_has_no_body():
+    film = Film().start()
+    bubble = MarkerDetection(30.0, 300.0, "left", "bubble", 0.9, 0.9, 40.0)
+    for _ in range(12):
+        picture = CLOSE.view()
+        film.now[:] = [body((640.0, 330.0), 0.6, 130.0)]
+        out = film.tracker.push(film.n * DT, picture, LEDGES, found=[bubble, tag((900.0, 300.0), "right")])
+        film.n += 1
+    assert out["left"][0].offscreen and film.tracker.names.guesses.sighting[0, 0] == -1
+
+
+# ------------------------------------------------------------------- the filter alone
+
+
+def feed(names, pictures, *, dt=DT, colour=None, tagged=0):
+    """`pictures` hold the places of all bodies. In the first `tagged` ones, both have a tag there."""
+    out = []
+    for n, places in enumerate(pictures):
+        places = np.array([(*p, 100.0) for p in places], float).reshape(-1, 3)
+        some = np.zeros((2, 0 if n < tagged else len(places)))
+        said = some if colour is None or n < tagged else np.array(colour, float)
+        out.append(names.push(n * dt, places, some + 3.0, said, (0, 1) if n < tagged else (None, None)))
+    return out
+
+
+def test_chances_add_up_to_one_fighter_each():
+    rng = np.random.default_rng(3)
+    walk = [[(300 + 9 * n, 300), (700 - 9 * n, 310), *rng.uniform((0, 0), (1280, 720), (n % 3, 2))] for n in range(60)]
+    for chance in feed(NameFilter(), walk, tagged=5):
+        assert chance.shape[0] == 2 and (chance >= 0).all() and (chance.sum(axis=1) <= 1 + 1e-9).all()
+
+
+def test_a_contact_leaves_the_names_open_until_something_tells():
+    meet = [[(400 + 10 * n, 300), (640 - 10 * n, 300)] for n in range(12)] + [[(515, 300)]] * 4
+    part = [[(515 - 10 * n, 300), (515 + 10 * n, 300)] for n in range(4, 24)]
+    open_ = feed(NameFilter(), meet + part, tagged=3)
+    assert open_[7].max(axis=1).min() > 0.95  # known before
+    assert open_[-1].max() < 0.9  # and not after
+    names = NameFilter()
+    feed(names, meet + part, tagged=3)
+    told = names.push((len(meet + part)) * DT, np.array([(275, 300, 100), (755, 300, 100), (755, 300, 100)], float),
+                      np.full((2, 2), 3.0), np.zeros((2, 2)), (2, None))  # fmt: skip
+    assert told[0, 2] == pytest.approx(1) and told[1, 0] > 0.95  # one tag names both
+
+
+def test_colours_count_by_time_and_not_by_picture():
+    """Twice the pictures of the same half second are no more evidence."""
+    got = []
+    for rate in (15, 30, 60):
+        names = NameFilter()
+        still = [[(400.0, 300.0), (480.0, 300.0)]] * (rate // 2)  # close enough to be exchanged
+        got.append(feed(names, still, dt=1 / rate, tagged=1, colour=[[1.0, -1.0], [-1.0, 1.0]]) and float(names.guesses.colour[0]))
+    assert max(got) - min(got) < 0.35 * max(got) and max(got) <= 2.0 + 1e-9
+
+
+def test_the_filter_keeps_few_guesses():
+    names = NameFilter(keep=16)
+    rng = np.random.default_rng(0)
+    feed(names, [rng.uniform((400, 250), (700, 400), (6, 2)) for _ in range(40)])
+    g = names.guesses
+    assert len(g.logp) <= 16 and np.exp(g.logp).sum() == pytest.approx(1)
+    assert len({tuple(s) for s in g.sighting.tolist()}) == len(g.logp)  # each says something else
+
+
+@pytest.mark.parametrize("module", [learned_tracking, tracking])
+def test_the_readers_import_no_truth_and_no_training_code(module):
+    tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
+    names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+    names += [f"{n.module}.{a.name}" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names]
+    assert not {part for name in names for part in name.split(".")} & {"eval", "telemetry", "torch", "ultralytics", "m3"}

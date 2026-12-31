@@ -5,11 +5,12 @@
 The network (`smash_vl.m3.train_detector`) says where a body is, never whose it is. So:
 
 - a readable tag always wins, and is the only thing that gives a fighter a name;
-- when the tag goes, as at close zoom, the detected body that continues the track keeps the name;
-- when one fighter is known to be elsewhere, a body that hangs from a ledge is the other one;
-- when two bodies have touched, position proves nothing any more. Colours learned under the tags
-  must then confirm who is who, and until they do both are `unknown`. In a mirror match with the
-  same costume they never do, and the next tag decides.
+- when the tag goes, as at close zoom, `NameFilter` weighs which body is whose: by its path, by the
+  colours learned under the tags, and by where the other fighter is. A body gets a name only once that
+  name is right with a chance of at least 0.9;
+- when two bodies have touched, position proves nothing any more, and both names stay open until the
+  colours have settled them. In a mirror match with the same costume they never do, and the next tag
+  decides.
 
 The ONNX file runs in OpenCV itself. ONNX Runtime can be used instead where it is installed. Any
 function from a `1x3xHxW` array to the output maps works as a network too, which is how the tests
@@ -27,8 +28,7 @@ import hashlib
 import json
 import math
 import pathlib
-from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
@@ -38,6 +38,7 @@ import numpy as np
 from smash_vl.geometry import ScreenGeometry, iter_frames
 from smash_vl.readers.tracking import (
     FIGHTER_VERSION,
+    PORT_TAG,
     SCREEN,
     SIDES,
     STAGE_VERSION,
@@ -48,7 +49,6 @@ from smash_vl.readers.tracking import (
     StageGeometry,
     StageLedgeTracker,
     _Body,
-    assign_pair,
     near_ledge,
     observe_tracking,
 )
@@ -320,16 +320,12 @@ def stage_from_one_ledge(
 
 @dataclass(slots=True)
 class _Identity:
-    """What is known about one player's body. Positions are canonical pixels, camera motion removed."""
+    """What is known about one player."""
 
-    pos: np.ndarray | None = None  # tip above the head; None: lost
-    vel: np.ndarray = field(default_factory=lambda: np.zeros(2))  # pixels per second
-    size: float = 112.5  # box width
-    seen_t: float | None = None
-    tag_t: float | None = None
+    tag_t: float | None = None  # when a tag or bubble was last seen
     look: np.ndarray | None = None  # colours below the tag
     lessons: int = 0
-    pending: list[np.ndarray] = field(default_factory=list)  # sightings of a lost body
+    lean: float | None = None  # how much its own body fitted `left` better than `right`, on average
 
 
 def box_iou(a: np.ndarray, size_a: float, b: np.ndarray, size_b: float) -> float:
@@ -368,17 +364,222 @@ def hangs_at_ledge(
     return out[0] <= (abs(rel_x) - 1.0) / 2.0 <= out[1] and y[0] <= rel_y <= y[1]
 
 
+@dataclass(frozen=True, slots=True)
+class NameOdds:
+    """How much each cue says about where the two fighters are, as natural logarithms of odds per picture.
+
+    Distances are in box widths. The numbers were read off DEV matches with known positions: how often a
+    peak of some score is a fighter, how far a body strays from its predicted path, and how much better
+    colours fit their owner. Colours of neighbouring pictures repeat each other, so they count for less
+    than one picture alone would justify.
+    """
+
+    score_slope: float = 21.0
+    score_even: float = 0.29  # a peak with this score is as often a fighter as not
+    hang_bonus: float = 3.0  # hardly anything but a fighter looks like a body at a ledge
+    port: float = 4.0  # a `P1` or `P2` above the body that the tag reader has not accepted yet
+    colour: float = 50.0  # per unit of `_favours`, once it has lasted; neighbouring pictures mostly repeat
+    colour_s: float = 0.3  # each other, so this is an average over such a time, and no sum
+    apart: tuple[float, float] = (0.05, 0.2)  # own colours fit this much better: too alike to tell, and clearly different
+    veto: float = -10.0  # colours this clear (times `colour`) hold a name back, however sure all the rest is
+    fit: float = 8.0  # per unit of likeness to the nearer of the two looks, above `fit_even`
+    fit_even: float = 0.67
+    spread: tuple[float, float, float] = (0.15, 2.5, 2.5)  # least, growth per second unseen, most
+    touch: float = 0.8  # two fighters closer than this may leave with
+    exchange: float = -2.0  # each other's name: a hit changes any path
+    steady: float = 1.0  # scenery that looks like a body stays in place too
+    jump: float = -5.0  # a place that the path does not explain
+    crowd: float = -2.0  # a second peak next to a fighter is mostly the same fighter again
+    crowd_width: float = 1.2
+    cover: float = -1.3  # one body for both, one in front of the other
+    miss: tuple[float, float] = (-3.0, -0.5)  # in view, but no peak: the first picture, and each one after it
+    vanish: float = -5.8  # KO, or off the screen
+    appear: float = -3.9
+
+
+@dataclass(slots=True)
+class _Guesses:
+    """What may be true: `n` joint guesses about both fighters, the most likely first.
+
+    Positions are canonical pixels, and the second axis is the side: left, right.
+    """
+
+    logp: np.ndarray  # (n,)
+    pos: np.ndarray  # (n, 2, 2)
+    vel: np.ndarray  # (n, 2, 2), pixels per second
+    size: np.ndarray  # (n, 2), box width
+    seen_t: np.ndarray  # (n, 2)
+    sighting: np.ndarray  # (n, 2): number of the last sighting, or -1 for a fighter who is nowhere in the picture
+    at: np.ndarray  # (n, 2): the body of the present picture, or -1
+    colour: np.ndarray  # (n,): the part of `logp` that comes from colours
+
+    @classmethod
+    def nothing(cls) -> _Guesses:
+        return cls(
+            np.zeros(1), np.zeros((1, 2, 2)), np.zeros((1, 2, 2)), np.full((1, 2), 100.0), np.zeros((1, 2)),
+            np.full((1, 2), -1), np.full((1, 2), -1), np.zeros(1),
+        )  # fmt: skip
+
+
+class NameFilter:
+    """Which body is which fighter, over time.
+
+    A single picture seldom proves a name: colours alone are right in some nine of ten. But two bodies
+    that move on smoothly keep their names, and what the colours say adds up along the way. So the filter
+    carries every pair of tracks that is still plausible, and each new picture weighs them: how good the
+    peaks are, whether they lie on the path, whose colours they show, and where a tag is. Whoever is not
+    in a guess's picture may be hidden, or gone. After two bodies have touched, the guesses with exchanged
+    names stay alive next to the others until something tells them apart.
+
+    `push` returns the chance of each fighter to be at each body. Nothing is decided here for good.
+    """
+
+    def __init__(self, odds: NameOdds = NameOdds(), *, keep: int = 32):
+        self.odds, self.keep = odds, keep
+        self.guesses = _Guesses.nothing()
+        self._t: float | None = None
+        self._sightings = 0
+
+    def push(
+        self,
+        t: float,
+        places: np.ndarray,  # (m, 3): x, y, box width of each body, then of each tag
+        body: np.ndarray,  # (2, bodies): is this a fighter at all, and is this side's tag above it?
+        colour: np.ndarray,  # (2, bodies): do the colours fit this side better than the other?
+        tags: Sequence[int | None],  # per side: its row in `places`, or None
+        gone: Sequence[bool] = (False, False),  # per side: known to be off the screen
+        *,
+        motion: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """The chances `(2, m)` after one more picture."""
+        o = self.odds
+        places = np.asarray(places, float).reshape(-1, 3)
+        dt = 0.0 if self._t is None else t - self._t
+        self._t = t
+        self._predict(t, dt, motion)
+        self._exchange()
+        g = self.guesses
+        m, n, bodies = len(places), len(g.logp), body.shape[1]
+        fade = math.exp(-(dt or 1 / 15) / o.colour_s)
+        colour = (1.0 - fade) * colour
+        area = np.log(SCREEN[0] * SCREEN[1] / places[:, 2] ** 2)  # chance of a place, against anywhere in the picture
+        near = np.full((2, n, m), -np.inf)  # how well each place lies on the path of each guess
+        cost = np.full((2, n, m + 2), -np.inf)  # each body or tag, then hidden, then gone
+        for k in (0, 1):
+            away = g.sighting[:, k] < 0
+            if not gone[k] and m:
+                size = np.maximum(g.size[:, k, None], places[:, 2])
+                r2 = ((places[None, :, :2] - g.pos[:, k, None]) ** 2).sum(-1) / size**2
+                s2 = np.clip(o.spread[1] * (t - g.seen_t[:, k]), o.spread[0], o.spread[2])[:, None] ** 2
+                on_path = area - o.steady - np.log(np.pi * s2) - 2.0 * np.log1p(r2 / s2)
+                near[k] = np.where(away[:, None], o.appear, np.maximum(on_path, o.jump))
+            if tags[k] is not None:
+                cost[k][:, tags[k]] = near[k][:, tags[k]]
+                continue
+            cost[k][:, :bodies] = near[k][:, :bodies] + body[k] + colour[k]
+            fresh = g.seen_t[:, k] >= t - 1.5 * dt
+            outside = ((g.pos[:, k] < 0) | (g.pos[:, k] > SCREEN)).any(axis=1)
+            hidden = np.where(outside, 0.0, np.where(fresh, *o.miss))
+            cost[k][:, m] = np.where(away | gone[k], -np.inf, hidden)
+            cost[k][:, m + 1] = np.where(away | gone[k], 0.0, o.vanish)
+        total = (g.logp - (1.0 - fade) * g.colour)[:, None, None] + cost[0][:, :, None] + cost[1][:, None, :]
+        total[:, :m, :m] += self._together(places, body, colour, area, tags)
+        self._choose(t, dt, places, total, fade * g.colour, np.pad(colour, ((0, 0), (0, m + 2 - bodies))))
+        chance = np.zeros((2, m))
+        p = np.exp(self.guesses.logp)
+        for k in (0, 1):
+            here = self.guesses.at[:, k] >= 0
+            np.add.at(chance[k], self.guesses.at[here, k], p[here])
+        return chance
+
+    def _predict(self, t: float, dt: float, motion: np.ndarray | None) -> None:
+        g = self.guesses
+        if motion is not None:
+            g.pos = g.pos @ motion[:, :2].T + motion[:, 2]
+            g.vel, g.size = float(motion[0, 0]) * g.vel, float(motion[0, 0]) * g.size
+        # A body that is not seen has mostly just stopped: do not let it fly far.
+        g.pos = g.pos + dt * g.vel * np.exp(-np.maximum(t - dt - g.seen_t, 0.0) / 0.1)[..., None]
+
+    def _exchange(self) -> None:
+        """Where the two touch, each guess is joined by the one with exchanged names."""
+        o, g = self.odds, self.guesses
+        close = np.linalg.norm(g.pos[:, 0] - g.pos[:, 1], axis=1) < o.touch * g.size.max(axis=1)
+        close &= (g.sighting >= 0).all(axis=1)
+        if not close.any():
+            return
+        swapped = {name: getattr(g, name)[close][:, ::-1] for name in ("pos", "vel", "size", "seen_t", "sighting", "at")}
+        swapped |= {"logp": g.logp[close] + o.exchange, "colour": g.colour[close]}
+        g.logp = np.where(close, g.logp + math.log1p(-math.exp(o.exchange)), g.logp)
+        self.guesses = _Guesses(**{name: np.concatenate([getattr(g, name), more]) for name, more in swapped.items()})
+
+    def _together(
+        self, places: np.ndarray, body: np.ndarray, colour: np.ndarray, area: np.ndarray, tags: Sequence[int | None]
+    ) -> np.ndarray:
+        """What it says about two places that each has one of the fighters."""
+        o, bodies = self.odds, body.shape[1]
+        size = np.maximum(places[:, None, 2], places[None, :, 2]).clip(1.0)
+        apart = np.linalg.norm(places[:, None, :2] - places[None, :, :2], axis=-1) / size
+        extra = np.where(apart < o.crowd_width, o.crowd, 0.0)
+        most = area - o.steady - math.log(math.pi * o.spread[0] ** 2)  # what a place right on the path would add
+        for i in range(bodies):
+            extra[i, i] = o.cover - most[i] - body[:, i].mean() - colour[:, i].sum()  # one peak proves one body, not two
+        for k, tag in enumerate(tags):
+            if tag is None or not bodies:
+                continue
+            under = int(apart[tag, :bodies].argmin())
+            if apart[tag, under] < 0.6:  # the body of the tagged fighter
+                extra[(tag, under) if k == 0 else (under, tag)] = o.cover - most[under] - body[1 - k, under] - colour[1 - k, under]
+        return extra
+
+    def _choose(self, t: float, dt: float, places: np.ndarray, total: np.ndarray, old: np.ndarray, new: np.ndarray) -> None:
+        """The likeliest continuations. Those that end at the same two sightings are one guess."""
+        g, m = self.guesses, len(places)
+        flat = total.ravel()
+        order = np.argsort(-flat, kind="stable")[: 8 * self.keep]
+        order = order[flat[order] > flat[order[0]] - 16.0]
+        parent, *chosen = np.unravel_index(order, total.shape)
+        chosen = np.stack(chosen, axis=1)
+        fresh = self._sightings + np.arange(m + 2)
+        sighting = np.where(chosen < m, fresh[chosen], np.where(chosen == m, g.sighting[parent], -1))
+        self._sightings += m
+        merged: dict[tuple[int, int], int] = {}
+        rows, weight = [], []
+        for row, key in enumerate(map(tuple, sighting.tolist())):
+            if key in merged:
+                weight[merged[key]] = np.logaddexp(weight[merged[key]], flat[order[row]])
+            else:
+                merged[key] = len(rows)
+                rows.append(row)
+                weight.append(flat[order[row]])
+        best = np.argsort(-np.array(weight), kind="stable")[: self.keep]
+        rows, logp = np.array(rows)[best], np.array(weight)[best]
+        logp = logp - logp.max()
+        logp = logp - math.log(np.exp(logp).sum())
+        parent, chosen = parent[rows], chosen[rows]
+        pos, vel, size, seen_t = (a[parent].copy() for a in (g.pos, g.vel, g.size, g.seen_t))
+        known = g.sighting[parent] >= 0
+        for k in (0, 1):
+            here = chosen[:, k] < m
+            to = places[chosen[here, k]]
+            moved = (to[:, :2] - pos[here, k]) / np.maximum(max(dt, 1e-3), t - seen_t[here, k])[:, None]
+            vel[here, k] = np.where(known[here, k, None], vel[here, k] + 0.5 * moved, 0.0)
+            size[here, k] = np.where(known[here, k], 0.5 * (size[here, k] + to[:, 2]), to[:, 2])
+            pos[here, k], seen_t[here, k] = to[:, :2], t
+        self.guesses = _Guesses(
+            logp, pos, vel, size, seen_t, sighting[rows], np.where(chosen < m, chosen, -1),
+            old[parent] + new[0, chosen[:, 0]] + new[1, chosen[:, 1]],
+        )  # fmt: skip
+
+
 class HybridFighterTracker:
     """`FighterTracker` for tags and bubbles, and a detector for bodies without one.
 
     It has the `push` of `FighterTracker`, so `observe_tracking` takes it as `fighter_tracker`. The
     detector runs only while a tag is missing.
 
-    `detect` may also give bodies below `min_score`. They count only where a fighter hangs from a ledge,
-    and from `min_ledge_score` on.
-
-    `margin` is how much better the colours must fit one way round than the other before they
-    decide who is who. It has not been tuned on real footage yet.
+    A `NameFilter` weighs which body is whose. A body is reported once its name is right with a chance of
+    at least `min_sure`, and no sooner. `detect` should also give bodies with a low score, down to
+    `min_score`: next to a known path they are mostly right, and the filter knows how little they prove.
     """
 
     def __init__(
@@ -387,29 +588,24 @@ class HybridFighterTracker:
         tags: FighterTracker | None = None,
         *,
         version: str = "learned",
-        need: int = 3,
-        gate: tuple[float, float] = (0.7, 1.6),  # box widths: seen in the last picture, and about to be lost
-        lost_s: float = 0.4,
         max_hidden_s: float = 15.0,
-        touching: float = 1.0,  # box widths
-        margin: float = 0.15,
-        min_score: float = 0.3,
-        min_ledge_score: float = 0.1,
-        apart: float = 0.5,  # box widths from the other fighter, for a body named by elimination
+        min_score: float = 0.1,
+        min_sure: float = 0.9,
+        odds: NameOdds = NameOdds(),
     ):
         self.detect = detect
         self.tags = tags or FighterTracker(follow_bodies=False)
         if self.tags.follow_bodies:
             raise ValueError("bodies are followed here: use FighterTracker(follow_bodies=False)")
         self.version = f"{FIGHTER_VERSION}+{version}"
-        self.need, self.gate, self.lost_s, self.max_hidden_s = need, gate, lost_s, max_hidden_s
-        self.touching, self.margin = touching, margin
-        self.min_score, self.min_ledge_score, self.apart = min_score, min_ledge_score, apart
-        self._who: dict[Side, _Identity] = {side: _Identity() for side in SIDES}
-        self._doubt = False  # the two have touched since they were last told apart
-        self._evidence: deque[float] = deque(maxlen=need)
-        self._last_t: float | None = None
+        self.max_hidden_s, self.min_score, self.min_sure, self.odds = max_hidden_s, min_score, min_sure, odds
         self._swapped = self.tags.swapped
+        self._forget()
+
+    def _forget(self) -> None:
+        self._who: dict[Side, _Identity] = {side: _Identity() for side in SIDES}
+        self.names = NameFilter(self.odds)
+        self._ratio = 1.0  # box width of the detector over that of `_Body`
 
     def push(
         self,
@@ -427,264 +623,115 @@ class HybridFighterTracker:
         if self.tags.swapped != self._swapped:
             # The HUD has shown that the names were the wrong way round. What was learned went with them.
             self._swapped = self.tags.swapped
-            self._who = {side: _Identity() for side in SIDES}
-            self._doubt = False
-            self._evidence.clear()
-        dt = 0.0 if self._last_t is None else t - self._last_t
-        self._last_t = t
-        for who in self._who.values():
-            self._predict(who, t, dt, motion)
-        tagged = [side for side in SIDES if out[side][0] is not None and not out[side][0].offscreen]
-        self._see_tags(t, dt, out, tagged, width_px)
-        hidden = [side for side in SIDES if out[side][0] is None and self._who[side].tag_t is not None]
-        if hidden:
-            bodies = self._unclaimed(self._credible(self.detect(picture), stage), tagged)
-            looks = [body_colours(picture, d.x, d.y, d.size) for d in bodies]
-            self._follow(t, dt, hidden, bodies, looks, out, stage)
-            self._eliminate(t, hidden, bodies, looks, out, stage)
-        self._learn(picture, out, tagged)
+            self._forget()
+        if width_px:
+            self._width = width_px * _Body.BOX[0] / _Body.UNIT
+        seen = {side: out[side][0] for side in SIDES}
+        for side in SIDES:
+            if seen[side] is not None:
+                self._who[side].tag_t = t
+        hidden = [side for side in SIDES if seen[side] is None and self._who[side].tag_t is not None]
+        bodies = [d for d in self.detect(picture) if d.kind == "body" and d.size > 0 and d.quality >= self.min_score] if hidden else []
+        looks = [body_colours(picture, d.x, d.y, d.size) for d in bodies]
+        tagged = {side: s for side, s in seen.items() if s is not None and not s.offscreen}
+        boxes = {side: (s.x, s.y, 0.0) for side, s in tagged.items()}  # where to learn the colours
+        for side, s in tagged.items():
+            under = min(bodies, key=lambda d: math.dist((d.x, d.y), (s.x, s.y)), default=None)
+            if under is not None and under.quality >= 0.3 and math.dist((under.x, under.y), (s.x, s.y)) < 0.3 * under.size:
+                self._ratio += 0.1 * (float(np.clip(under.size / self._width, 0.4, 1.6)) - self._ratio)
+                boxes[side] = (under.x, under.y, under.size)
+        places = [(d.x, d.y, d.size) for d in bodies] + [(s.x, s.y, self._ratio * self._width) for s in tagged.values()]
+        rows = {side: len(bodies) + k for k, side in enumerate(tagged)}
+        body, colour = self._evidence(bodies, looks, stage)
+        chance = self.names.push(
+            t, np.array(places), body, colour, [rows.get(side) for side in SIDES],
+            [seen[side] is not None and seen[side].offscreen for side in SIDES], motion=motion,
+        )  # fmt: skip
+        self._report_sure(t, hidden, bodies, looks, chance, colour, out, stage)
+        self._learn(picture, out, {side: (x, y, size or self._ratio * self._width) for side, (x, y, size) in boxes.items()})
         return out
 
-    # ---- state
+    # ---- cues
 
-    def _predict(self, who: _Identity, t: float, dt: float, motion: np.ndarray | None) -> None:
-        if motion is not None:
-            scale = float(motion[0, 0])
-            who.pending = [motion[:, :2] @ p + motion[:, 2] for p in who.pending]
-            who.vel, who.size = scale * who.vel, scale * who.size
-            if who.pos is not None:
-                who.pos = motion[:, :2] @ who.pos + motion[:, 2]
-        if who.pos is None:
-            return
-        if t - who.seen_t > self.lost_s:
-            who.pos = None
-        else:  # A body that is not seen has mostly just stopped: do not let it fly far.
-            who.pos = who.pos + dt * who.vel * math.exp(-(t - dt - who.seen_t) / 0.1)
+    _width = 900.0 * _Body.BOX[0] / _Body.UNIT  # a common body, until the stage has been seen
 
-    def _see_tags(self, t: float, dt: float, out: dict, tagged: list[Side], width_px: float | None) -> None:
-        for side in SIDES:
-            seen, me, other = out[side][0], self._who[side], self._who[_OTHER[side]]
-            if seen is None:
-                continue
-            if seen.offscreen:
-                me.pos, me.tag_t, self._doubt = None, t, False
-                continue
-            tip = np.array([seen.x, seen.y])
-            back = me.tag_t is not None and t - me.tag_t > 1.5 * dt  # it was hidden until now
-            if self._doubt and back and other.pos is not None and out[_OTHER[side]][0] is None:
-                # The names came out of the contact the wrong way round, and this tag says so.
-                if me.pos is None or math.dist(me.pos, tip) > math.dist(other.pos, tip):
-                    self._swap_places()
-        for side in tagged:
-            me, seen = self._who[side], out[side][0]
-            tip = np.array([seen.x, seen.y])
-            if me.pos is not None and me.seen_t < t and dt > 0:
-                me.vel = me.vel + 0.4 * (tip - me.pos) / dt
-            else:
-                me.vel = np.zeros(2)
-            if width_px:
-                me.size = width_px * _Body.BOX[0] / _Body.UNIT
-            me.pos, me.seen_t, me.tag_t = tip, t, t
-            me.pending.clear()
-        if len(tagged) == 2:
-            self._doubt = False
-        elif tagged and self._doubt and not self._close():
-            self._doubt = False  # One name is certain, and the other body is somewhere else.
-        if not self._doubt:
-            self._evidence.clear()
-
-    def _swap_places(self) -> None:
-        """Each name takes the other's body. What belongs to the name, its colours and tag, stays."""
-        a, b = (self._who[side] for side in SIDES)
-        for name in ("pos", "vel", "size", "seen_t"):
-            mine, theirs = getattr(a, name), getattr(b, name)
-            setattr(a, name, theirs)
-            setattr(b, name, mine)
-
-    def _close(self) -> bool:
-        a, b = (self._who[side] for side in SIDES)
-        if a.pos is None or b.pos is None:
-            return False
-        return math.dist(a.pos, b.pos) < self.touching * max(a.size, b.size)
-
-    def _credible(self, bodies: Iterable[MarkerDetection], stage: StageGeometry) -> list[MarkerDetection]:
-        """Bodies with a good score, and those with a lower one that hang from a ledge.
-
-        A hanging fighter is half hidden by the stage and in a pose of its own, so the network is less
-        sure there. Little else looks like a body at just that place.
-        """
-        return [
-            d for d in bodies
-            if d.quality >= self.min_score or (d.quality >= self.min_ledge_score and hangs_at_ledge(d, stage))
-        ]  # fmt: skip
-
-    def _unclaimed(self, bodies: Sequence[MarkerDetection], tagged: list[Side]) -> list[MarkerDetection]:
-        """Bodies that are not simply the one under a visible tag."""
-        bodies = [d for d in bodies if d.kind == "body" and d.size > 0]
-        for side in tagged:
-            tip = self._who[side].pos
-            near = min(bodies, key=lambda d: math.dist((d.x, d.y), tip), default=None)
-            if near is not None and math.dist((near.x, near.y), tip) < 0.6 * near.size:
-                bodies.remove(near)
-        return bodies
-
-    def _learn(self, picture: np.ndarray, out: dict, tagged: list[Side]) -> None:
-        """Colours are learned under readable tags only, so that a wrong track cannot teach itself."""
-        a, b = (self._who[side] for side in SIDES)
-        if a.pos is not None and b.pos is not None and box_iou(a.pos, a.size, b.pos, b.size) > 0.05:
-            return
-        for side in tagged:
-            me = self._who[side]
-            if out[side][1].get("label", 0.0) < self.tags.min_label:
-                continue
-            fresh = body_colours(picture, me.pos[0], me.pos[1], me.size)
-            me.lessons += 1
-            rate = max(0.08, 1.0 / me.lessons)
-            me.look = fresh if me.look is None else me.look + rate * (fresh - me.look)
-
-    # ---- bodies without a tag
+    def _evidence(self, bodies: list[MarkerDetection], looks: list[np.ndarray], stage: StageGeometry) -> tuple[np.ndarray, np.ndarray]:
+        """What score, place, and colours say: is this a fighter, and does it fit one side better?"""
+        o, body, colour = self.odds, np.zeros((2, len(bodies))), np.zeros((2, len(bodies)))
+        ports = [m for m in self.tags.markers if m.source == PORT_TAG]
+        # A look with many colours fits every body a little. What counts is the middle between the two fighters.
+        leans = [who.lean for who in self._who.values() if who.lean is not None]
+        centre = sum(leans) / 2 if len(leans) == 2 else 0.0
+        differ = leans[0] - leans[1] if len(leans) == 2 else 0.0
+        weight = o.colour * float(np.interp(differ, o.apart, (0.0, 1.0)))
+        for i, (d, look) in enumerate(zip(bodies, looks)):
+            body[:, i] = o.score_slope * (min(d.quality, 0.5) - o.score_even) + o.hang_bonus * hangs_at_ledge(d, stage)
+            fits = [likeness(who.look, look) for who in self._who.values() if who.look is not None]
+            if fits:
+                body[:, i] += o.fit * (max(fits) - o.fit_even)
+            for k, side in enumerate(SIDES):
+                favour = self._favours(side, look)
+                favour = 0.0 if favour is None else favour - (centre if side == "left" else -centre)
+                colour[k, i] = weight * favour - 3.0 * (d.side not in (None, side))
+                if any(m.side == side and math.dist((m.x, m.y), (d.x, d.y)) < 0.35 * d.size for m in ports):
+                    body[k, i] += o.port
+        return body, colour
 
     def _favours(self, side: Side, look: np.ndarray) -> float | None:
         """How much better these colours fit this player than the other one."""
         mine, theirs = self._who[side].look, self._who[_OTHER[side]].look
         return None if mine is None or theirs is None else likeness(mine, look) - likeness(theirs, look)
 
-    def _follow(
+    def _learn(self, picture: np.ndarray, out: dict, tagged: Mapping[Side, tuple[float, float, float]]) -> None:
+        """Colours are learned under readable tags only, so that a wrong track cannot teach itself."""
+        best = self.names.guesses
+        for k, side in enumerate(SIDES):
+            if side not in tagged or out[side][1].get("label", 0.0) < self.tags.min_label:
+                continue
+            (x, y, size), me = tagged[side], self._who[side]
+            if best.sighting[0, 1 - k] >= 0 and box_iou((x, y), size, best.pos[0, 1 - k], best.size[0, 1 - k]) > 0.05:
+                continue
+            fresh = body_colours(picture, x, y, size)
+            left, right = (self._who[s].look for s in SIDES)
+            if left is not None and right is not None:
+                lean = likeness(left, fresh) - likeness(right, fresh)
+                me.lean = lean if me.lean is None else me.lean + 0.05 * (lean - me.lean)
+            me.lessons += 1
+            me.look = fresh if me.look is None else me.look + max(0.08, 1.0 / me.lessons) * (fresh - me.look)
+
+    # ---- answers
+
+    def _report_sure(
         self,
         t: float,
-        dt: float,
         hidden: list[Side],
         bodies: list[MarkerDetection],
         looks: list[np.ndarray],
+        chance: np.ndarray,
+        colour: np.ndarray,
         out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
         stage: StageGeometry,
     ) -> None:
-        followed = [side for side in hidden if self._who[side].pos is not None]
-        self._doubt = self._doubt or self._close()
-        costs = np.full((2, len(bodies)), math.inf)
-        for row, side in enumerate(SIDES):
-            if side in followed:
-                for column, (d, look) in enumerate(zip(bodies, looks)):
-                    costs[row, column] = self._cost(t, side, d, look)
-        chosen = dict(zip(SIDES, assign_pair(costs, skip=4.0)))
-        # Not measured in this picture, whatever the reason.
+        chance = chance[:, : len(bodies)]
         for side in hidden:
-            if chosen[side] is None:
+            k = SIDES.index(side)
+            if not bodies or chance[k].sum() < 0.5:
                 out[side][1].setdefault("why", "tag hidden, no body found for it")
-        taken = {side: column for side, column in chosen.items() if column is not None}
-        for side, column in taken.items():
-            me, d = self._who[side], bodies[column]
-            at = np.array([d.x, d.y])
-            if dt > 0:
-                me.vel = me.vel + 0.5 * (at - me.pos) / max(dt, t - me.seen_t)
-            me.pos, me.seen_t = at, t
-            me.size += 0.5 * (d.size - me.size)
-        sure = {side: True for side in taken}
-        if self._doubt and taken:
-            sure = self._settle(taken, looks)
-        for side, column in taken.items():
-            if not sure[side]:
-                out[side][1]["why"] = "two bodies touched, and nothing says yet which is which"
                 continue
-            self._report(t, side, bodies[column], looks[column], stage, out)
-        self._find_lost(t, [s for s in hidden if s not in followed], bodies, looks, set(taken.values()), stage, out)
-
-    def _cost(self, t: float, side: Side, d: MarkerDetection, look: np.ndarray) -> float:
-        me = self._who[side]
-        if t - me.tag_t > self.max_hidden_s or not 0.4 < d.size / me.size < 2.5:
-            return math.inf
-        size = max(d.size, me.size)
-        away = math.dist((d.x, d.y), me.pos) / size
-        gate = float(np.interp(t - me.seen_t, [0.05, self.lost_s], self.gate))
-        if away > gate:
-            return math.inf
-        cost = 2.0 * away / gate + 0.5 * (1.0 - box_iou(np.array([d.x, d.y]), d.size, me.pos, me.size))
-        cost += 0.5 * (1.0 - d.quality) + 0.5 * (d.side not in (None, side))
-        favour = self._favours(side, look)
-        if favour is not None:
-            # While the two touch, colours count for more than places.
-            cost -= float(np.clip(favour / self.margin, -1.0, 1.0)) * (1.0 if self._doubt else 0.2)
-        return cost
-
-    def _settle(self, taken: dict[Side, int], looks: list[np.ndarray]) -> dict[Side, bool]:
-        """After a contact: which names do the colours confirm? Swaps the two tracks if they say so."""
-        favours = {side: self._favours(side, looks[column]) for side, column in taken.items()}
-        if any(f is None for f in favours.values()):
-            return dict.fromkeys(taken, False)
-        if len(taken) == 2 and not self._close():
-            self._evidence.append(sum(favours.values()))
-            mean = sum(self._evidence) / len(self._evidence)
-            if len(self._evidence) == self.need and abs(mean) >= self.margin:
-                if mean < 0:
-                    self._swap_places()
-                    taken["left"], taken["right"] = taken["right"], taken["left"]
-                self._doubt = False
-                self._evidence.clear()
-                return dict.fromkeys(taken, True)
-        return {side: f >= 0.5 * self.margin for side, f in favours.items()}
-
-    def _find_lost(
-        self,
-        t: float,
-        lost: list[Side],
-        bodies: list[MarkerDetection],
-        looks: list[np.ndarray],
-        used: set[int],
-        stage: StageGeometry,
-        out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
-    ) -> None:
-        """Pick a lost fighter up again by its colours alone, once they have fitted `need` times in a row."""
-        for side in lost:
-            me = self._who[side]
-            best: tuple[float, int] | None = None
-            if t - me.tag_t <= self.max_hidden_s:
-                for column, look in enumerate(looks):
-                    favour = None if column in used else self._favours(side, look)
-                    if favour is not None and favour >= 0.5 * self.margin and (best is None or favour > best[0]):
-                        best = favour, column
-            if best is None:
-                me.pending.clear()
+            i = int(chance[k].argmax())
+            if self.tags.hud_disagrees:
+                out[side][1]["why"] = "the colours of the HUD speak against the names"
                 continue
-            d = bodies[best[1]]
-            at = np.array([d.x, d.y])
-            if me.pending and math.dist(me.pending[-1], at) > self.gate[0] * d.size:
-                me.pending.clear()
-            me.pending.append(at)
-            out[side][1]["why"] = "body found again, not steady yet"
-            if len(me.pending) >= self.need:
-                me.pos, me.vel, me.size, me.seen_t = at, np.zeros(2), d.size, t
-                me.pending.clear()
-                self._report(t, side, d, looks[best[1]], stage, out)
-
-    def _eliminate(
-        self,
-        t: float,
-        hidden: list[Side],
-        bodies: list[MarkerDetection],
-        looks: list[np.ndarray],
-        out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
-        stage: StageGeometry,
-    ) -> None:
-        """There are only two fighters: with one accounted for, a body that hangs from a ledge is the other."""
-        missing = [side for side in SIDES if out[side][0] is None]
-        if len(missing) != 1 or missing[0] not in hidden:
-            return
-        side = missing[0]
-        me, other = self._who[side], out[_OTHER[side]][0]
-        if t - me.tag_t > self.max_hidden_s or other.offscreen:
-            return
-        best: tuple[float, int] | None = None
-        for column, (d, look) in enumerate(zip(bodies, looks)):
-            if not hangs_at_ledge(d, stage) or math.dist((d.x, d.y), (other.x, other.y)) < self.apart * d.size:
-                continue
-            favour = self._favours(side, look)
-            if (favour is None or favour > -self.margin) and (best is None or d.quality > best[0]):
-                best = d.quality, column
-        if best is not None:
-            d = bodies[best[1]]
-            me.pos, me.vel, me.size, me.seen_t = np.array([d.x, d.y]), np.zeros(2), d.size, t
-            me.pending.clear()
-            self._report(t, side, d, looks[best[1]], stage, out)
+            if t - self._who[side].tag_t > self.max_hidden_s:
+                out[side][1]["why"] = "tag hidden for too long"
+            elif colour[k, i] < self.odds.veto:
+                out[side][1]["why"] = "the body in view has the colours of the other fighter"
+            elif chance[k, i] >= self.min_sure and chance[1 - k, i] < chance[k, i]:
+                self._report(t, side, bodies[i], looks[i], stage, out, float(chance[k, i]))
+            elif chance[1 - k, i] >= chance[k, i] and chance[k, i] >= self.min_sure:
+                out[side][1]["why"] = "covered by the other fighter"
+            else:
+                out[side][1]["why"] = "body in view, but nothing says yet which is which"
 
     def _report(
         self,
@@ -694,8 +741,9 @@ class HybridFighterTracker:
         look: np.ndarray,
         stage: StageGeometry,
         out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
+        sure: float,
     ) -> None:
-        me = self._who[side]
+        me, best = self._who[side], self.names.guesses
         rel_x = rel_y = None
         near: Side | None = None
         if stage.status == "ok":
@@ -707,13 +755,13 @@ class HybridFighterTracker:
             "source": LEARNED_BODY,
             "unseen_tag_s": round(t - me.tag_t, 3),
             "box_width": round(d.size, 1),
+            "name_chance": round(sure, 3),
         }
         if me.look is not None:
             meta["likeness"] = round(likeness(me.look, look), 3)
+        vx, vy = (float(v) for v in best.vel[0, SIDES.index(side)])
         # The score of the network. It is no calibrated chance of being right.
-        seen = FighterObservation(
-            side, d.x, d.y, float(me.vel[0]), float(me.vel[1]), False, near, rel_x, rel_y, round(d.quality, 4)
-        )
+        seen = FighterObservation(side, d.x, d.y, vx, vy, False, near, rel_x, rel_y, round(d.quality, 4))
         out[side] = (seen, meta)
         self.tags.note_body(t, side, d.x, d.y, d.size * _Body.UNIT / _Body.BOX[0])
 
@@ -840,7 +888,6 @@ class HybridTrackingReader:
         self.geometry = geometry
         self.fighter_tracker = None
         if fighters:
-            options = {"min_score": fighters.min_score} | options
             weak = partial(fighters.fighters, min_score=min(fighters.min_score, fighters.WEAKEST))
             self.fighter_tracker = HybridFighterTracker(weak, version=fighters.version, **options)
         self.stage_tracker = HybridStageTracker(stage.detect, version=stage.version) if stage else None
@@ -866,7 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--crop", help="gameplay box 'x,y,w,h'")
     parser.add_argument("--corners", help="four-corner file of a filmed screen")
     parser.add_argument("--source-id", help="name of the video in the rows, as in the truth")
-    parser.add_argument("--min-score", type=float, default=0.3)
+    parser.add_argument("--min-score", type=float, default=0.3, help="of a ledge; weaker bodies are weighed, not cut off")
     parser.add_argument("--threads", type=int, default=4, help="for the network only")
     parser.add_argument("--runtime", choices=("opencv", "onnxruntime"), default="opencv")
     args = parser.parse_args(argv)

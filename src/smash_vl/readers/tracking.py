@@ -1242,6 +1242,7 @@ class FighterTracker:
         self.read_hud_sides = read_hud_sides
         self.need_hud = need_hud
         self.swapped = False  # blue has the left HUD panel
+        self.hud_disagrees = False  # the last readable panel, one or both, spoke against `swapped`
         self._against = 0  # pictures since the HUD last agreed with `swapped`, in which it did not
         self._port_seen: dict[Side, deque[bool]] = {side: deque(maxlen=8) for side in SIDES}  # by colour
         self._port: dict[Side, bool] = dict.fromkeys(SIDES, False)
@@ -1252,6 +1253,7 @@ class FighterTracker:
         self._scene: np.ndarray | None = None
         self._last: np.ndarray | None = None
         self._last_t: float | None = None
+        self.markers: list[MarkerDetection] = []  # all that was found in the last picture, accepted or not
         self._tracks: dict[Side, _Track] = {side: _Track() for side in SIDES}
         self._stage: StageGeometry | None = None
 
@@ -1278,11 +1280,14 @@ class FighterTracker:
     def _read_hud(self, picture: np.ndarray) -> None:
         """Whose panel is on the left? Changes `swapped` only on clear and repeated evidence."""
         colours = hud_colours(picture)
+        said = {(side == "left") == (colour == "blue") for side, colour in colours.items() if colour}
+        if len(said) == 1:
+            self.hud_disagrees = said != {self.swapped}
         if set(colours.values()) != {"red", "blue"}:
             return
         self._against = self._against + 1 if (colours["left"] == "blue") != self.swapped else 0
         if self._against >= self.need_hud:
-            self.swapped, self._against = not self.swapped, 0
+            self.swapped, self._against, self.hud_disagrees = not self.swapped, 0, False
             self._tracks = {side: _Track(segment=track.segment) for side, track in self._tracks.items()}
             self._bodies = {side: _Body() for side in SIDES}
             self._merged_t = None
@@ -1313,6 +1318,7 @@ class FighterTracker:
             found = self.detect(picture)
             if self.swapped:
                 found = [replace(d, side="right" if d.side == "left" else "left") for d in found]
+        self.markers = found
         out = self.update(t, found, stage)
         if self.follow_bodies:
             self._width = width_px or self._width

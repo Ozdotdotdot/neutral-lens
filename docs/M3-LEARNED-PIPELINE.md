@@ -173,15 +173,17 @@ A CenterNet: MobileNetV3-Small, two upsampling steps with skip connections (thre
 The network finds bodies without names. With its tag hidden, P1 looks like P2, and in a mirror match nothing in the picture tells them apart. So `HybridFighterTracker` does it:
 
 1. **A readable tag always wins.** Under it, the colours of the body are learned.
-2. **When the tag goes**, the body that continues the track keeps the name: by distance, overlap, and colours. These rows have status `weak` and `meta["source"] = "learned_body"`.
-3. **After two bodies touch**, colours must confirm the names. Until they do, both are `unknown`. If they say the names are the wrong way round, the tracks are swapped back.
-4. **In a mirror match with the same costume** the colours never decide. Both stay `unknown` until one tag is back.
-5. **A lost body** is picked up again only by its colours, three pictures in a row, and at most 15 s after its last tag.
-6. **A body that hangs from a ledge** needs a score of only 0.1, not 0.3. A hanging fighter is half hidden by the stage, and the network is unsure there. In DEV matches such a peak was at the right place in 2 of 3 pictures of unseen hangs, and in under 1 % of the pictures without anybody there.
-7. **Elimination.** If the other fighter is reported somewhere else, that body gets the missing name at once, unless the colours speak clearly against it. Nothing else is named this way: elsewhere a second body may be an assist, a Pokémon, or scenery.
-8. **When the tag returns** next to the body, it takes over in the same picture and on the same segment.
+2. **When a tag goes**, `NameFilter` takes over. It carries up to 32 joint guesses about where P1 and P2 are, and each picture weighs them. Rows that come from it have status `weak`, `meta["source"] = "learned_body"`, and the chance of the name in `meta["name_chance"]`.
+3. **What counts**: the score of the peak, how well it lies on the path, whose colours it shows, a `P1` or `P2` above it that the tag reader has not accepted yet, and whether it hangs from a ledge. Two peaks closer than a body width are mostly one fighter. `NameOdds` holds the weights, all read off DEV matches with known positions.
+4. **Elimination needs no rule of its own.** If the other fighter is known to be elsewhere, a lone body is most likely the missing one. If its colours clearly fit the other fighter better, it gets no name, however sure all the rest is.
+5. **A name is given at a chance of 0.9 or more**, and not before. Below that the row is `unknown`, and `why` says so.
+6. **After two bodies touch**, every guess goes on next to its twin with exchanged names. Colours decide between them over the next pictures, or the next tag does.
+7. **In a mirror match with the same costume** the colours count for nothing: their weight falls to zero when the two learned looks are alike. After a contact both stay `unknown` until one tag is back.
+8. **A weak peak** (from 0.1) counts little by itself, but next to a known path it is mostly right. Where nothing explains it, it needs several pictures or a second cue.
+9. **If the HUD panels show the colours the other way round** than the names, no body gets a name until that is settled. A name also ends 15 s after the last tag.
+10. **When the tag returns** next to the body, it takes over in the same picture and on the same segment.
 
-The confidence of these rows is the score of the network, **not** a calibrated chance of being right. The colour margin (0.15) was set on drawn scenes. Both need real footage.
+The confidence of these rows is the score of the network, **not** a calibrated chance of being right. `name_chance` is one, but only about the name: on DEV matches, names at 0.90–0.95 were wrong in about 6%, and above 0.999 in about 1%. Names still go wrong in the first seconds of a game with exchanged HUD panels, while two fighters overlap, and when a contact leaves the colours misleading for several seconds.
 
 ### One ledge in view
 
