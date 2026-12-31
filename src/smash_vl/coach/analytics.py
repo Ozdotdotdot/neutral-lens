@@ -4,7 +4,9 @@
     answer_question(summary, "What changed between the games left won and lost?")
 
 Input is a folder written by `smash_vl.dataset`: `games.jsonl`, `stock_losses.jsonl`,
-`observations.jsonl.gz` and, if there is one, `ledge_departures.jsonl`. No video is opened.
+`observations.jsonl.gz` and, if there are any, `ledge_departures.jsonl` and `tracking.jsonl`
+(`fighter_pos` and `stage_ledges` rows, which may also be among the observations; see
+`smash_vl.coach.stage_control`). No video is opened.
 
 Every `Statement` carries at least one `Citation` (game, match clock or video time, clip), and
 one without raises. The rows are checked against each other first, because a confirmed row can be wrong:
@@ -28,15 +30,29 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, NamedTuple
 
+from smash_vl.coach.evidence import SIDES, Citation, Side, Statement, cite as _cite, clock
+from smash_vl.coach.stage_control import (
+    STAGE_INTENTS,
+    DamageRecord,
+    GameStageControl,
+    Rise,
+    SetStageControl,
+    StageControlConfig,
+    StageScope,
+    StageTrack,
+    answer_stage,
+    combine_stage,
+    pressured_side,
+    stage_topic,
+    summarize_stage,
+)
 from smash_vl.dataset.builder import read_observations
 from smash_vl.dataset.segment import GameSegment
 from smash_vl.game_clock import GameClockIndex
 from smash_vl.readers.ledge import OPTIONS, OUTCOMES, LedgeDepartureEvent
-from smash_vl.schema import StockLossEvent
+from smash_vl.schema import Observation, StockLossEvent
 
 COACH_VERSION = "coach-grounded-v1"
-Side = Literal["left", "right"]
-SIDES: tuple[Side, Side] = ("left", "right")
 DeathCategory = Literal["zero_or_sd", "early_ko", "standard", "late_survival", "unknown"]
 CATEGORIES: tuple[str, ...] = ("zero_or_sd", "early_ko", "standard", "late_survival", "unknown")
 
@@ -44,6 +60,7 @@ RESPAWN_S = 1.0  # a new stock's number never shows this soon after the loss
 NEW_CLOCK_SLACK_S = 10  # a clock starting further below a fresh one started in mid-match
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 _CODE = re.compile(r"[a-z0-9_]{1,40}")
+_VERSION = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._+-]{0,127}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,54 +81,7 @@ class CoachConfig:
     max_heal: int = 15  # a larger fall without a stock loss is a misreading
     stocks_per_game: int = 3
     low_coverage: float = 0.8
-
-
-# --------------------------------------------------------------------------- evidence
-
-
-def clock(t: float) -> str:
-    """Video time as `M:SS.s`, as in the stock-loss report."""
-    tenths = int(round(max(0.0, t) * 10))
-    return f"{tenths // 600}:{tenths % 600 // 10:02d}.{tenths % 10}"
-
-
-@dataclass(frozen=True, slots=True)
-class Citation:
-    """Where to look: a moment in one game and the clip around it, in video seconds.
-
-    `game_clock` is what the match timer on the screen read at `t`, such as `6:24`. It counts
-    down, and is `None` where no timer reading is near.
-    """
-
-    game_index: int
-    t: float
-    clip_start: float
-    clip_end: float
-    kind: str  # stock_loss, damage_run, ledge_departure or game
-    game_clock: str | None = None
-
-    def __str__(self) -> str:
-        clip = f"{clock(self.clip_start)}, {clock(self.clip_end)}"
-        if self.game_clock is not None:
-            return f"G{self.game_index} {self.game_clock} [video {clip}]"
-        return f"G{self.game_index} {clock(self.t)} [{clip}]"
-
-
-def _cite(game: int, t: float, start: float, end: float, kind: str, game_clock: str | None) -> Citation:
-    return Citation(game, round(t, 3), round(max(0.0, start), 3), round(end, 3), kind, game_clock)
-
-
-@dataclass(frozen=True, slots=True)
-class Statement:
-    text: str
-    citations: tuple[Citation, ...]
-
-    def __post_init__(self) -> None:
-        if not self.citations:
-            raise ValueError(f"statement without evidence: {self.text!r}")
-
-    def __str__(self) -> str:
-        return f"{self.text} ({'; '.join(map(str, self.citations))})"
+    stage: StageControlConfig = field(default_factory=StageControlConfig)
 
 
 # ---------------------------------------------------------------------------- results
@@ -217,6 +187,7 @@ class GameCoachingSummary:
     disputed: list[DisputedLoss]
     coverage: GameCoverage
     citation: Citation
+    stage_control: GameStageControl | None = None  # None: the set has no fighter tracking
 
 
 @dataclass(slots=True)
@@ -285,6 +256,7 @@ class SetCoachingSummary:
     model_versions: dict[str, str]
     config: CoachConfig = field(default_factory=CoachConfig)
     version: str = COACH_VERSION
+    stage_control: SetStageControl = field(default_factory=SetStageControl)
 
     @property
     def counted(self) -> list[GameCoachingSummary]:
@@ -341,6 +313,7 @@ class VodRows:
     observations: int
     model_versions: dict[str, str]
     clocks: GameClockIndex = field(default_factory=lambda: GameClockIndex([]))
+    track: StageTrack | None = None  # None: no `fighter_pos` rows
 
 
 def _rows(path: pathlib.Path, build: Callable[[dict[str, Any]], Any]) -> list[Any]:
@@ -371,6 +344,8 @@ def load_vod(folder: str | pathlib.Path, *, vod_id: str | None = None) -> VodRow
     traces: dict[str, dict[str, _Trace]] = {name: {s: _Trace() for s in SIDES} for name in ("damage_pct", "stocks")}
     versions: dict[str, str] = {}
     timer: list[tuple[float, float]] = []
+    track_file = folder / "tracking.jsonl"
+    track, own_track = StageTrack(), not track_file.is_file()
     count, last = 0, float("-inf")
     observations = folder / "observations.jsonl.gz"
     if not observations.is_file():
@@ -388,8 +363,14 @@ def load_vod(folder: str | pathlib.Path, *, vod_id: str | None = None) -> VodRow
                 # Only "ok" is confirmed. A blank or unknown display never becomes a number.
                 if obs.status == "ok" and obs.value is not None:
                     traces[obs.field][obs.screen_side].push(obs.t, int(obs.value))
+            elif own_track:
+                track.push(obs)
     except (ValueError, KeyError, TypeError, EOFError, OSError):
         raise ValueError(f"observations.jsonl.gz is damaged or out of order near row {count}") from None
+    if not own_track:  # tracking that was run on its own; it replaces any inside the observations
+        _rows(track_file, lambda data: track.push(Observation.from_dict(data)))
+    if track.fighters_seen:
+        versions |= track.versions
     if losses:
         versions["stock_losses"] = losses[0].model_version
     if ledge:
@@ -402,8 +383,9 @@ def load_vod(folder: str | pathlib.Path, *, vod_id: str | None = None) -> VodRow
         damage=traces["damage_pct"],
         stocks=traces["stocks"],
         observations=count,
-        model_versions={k: v if _NAME.fullmatch(v) else "unrecognized" for k, v in sorted(versions.items())},
+        model_versions={k: v if _VERSION.fullmatch(v) else "unrecognized" for k, v in sorted(versions.items())},
         clocks=GameClockIndex(timer),
+        track=track if track.fighters_seen else None,
     )
 
 
@@ -777,6 +759,25 @@ def _summarize_game(game: GameSegment, rows: VodRows, in_totals: bool, cfg: Coac
             issues=issues,
         ),
         citation=_cite(n, game.start_t, game.start_t, game.end_t, "game", clocks.lookup(game.start_t)),
+        stage_control=None
+        if rows.track is None
+        else summarize_stage(
+            n,
+            game.start_t,
+            game.end_t,
+            rows.track,
+            losses=losses,
+            damage={
+                s: DamageRecord(
+                    rises=[Rise(h.before_t, h.t, h.size) for h in damage[s].hits if h.usable],
+                    readable=[(x.start, x.end) for x in spans[s]],
+                )
+                for s in SIDES
+            },
+            ledge=rows.ledge,
+            clocks=clocks,
+            cfg=cfg.stage,
+        ),
     )
 
 
@@ -921,6 +922,9 @@ def summarize_rows(rows: VodRows, config: CoachConfig | None = None) -> SetCoach
         observations=rows.observations,
         model_versions=rows.model_versions,
         config=cfg,
+        stage_control=combine_stage([g.stage_control for g in games if g.in_totals and g.stage_control], cfg.stage)
+        if rows.track is not None
+        else SetStageControl(),
     )
 
 
@@ -933,6 +937,7 @@ def summarize_vod(
 
 # ------------------------------------------------------------------------- questions
 
+# Every set can answer these. `STAGE_INTENTS` need fighter tracking on top.
 INTENTS = ("stock_losses", "early_kos", "biggest_runs", "won_vs_lost", "ledge_departures", "stock_lead", "coverage")
 
 
@@ -1189,6 +1194,11 @@ def _say_coverage(s: SetCoachingSummary, scope: _Scope) -> tuple[list[Statement]
         notes.append("There are no ledge rows for this set.")
     elif s.ledge_outside_games:
         notes.append(f"{s.ledge_outside_games} ledge departure(s) lie outside every counted game and are not used.")
+    for g in scope.games:
+        if g.stage_control:
+            z = g.stage_control.zones
+            text = f"game {g.game_index}: place on the stage known for {100 * z['left'].coverage:.0f}% of the time for left"
+            out.append(Statement(f"{text} and {100 * z['right'].coverage:.0f}% for right", (g.citation,)))
     return out, notes
 
 
@@ -1241,17 +1251,27 @@ def _numbers(text: str) -> list[int]:
 def answer_question(summary: SetCoachingSummary, question: str) -> Answer:
     """Answer from the summary alone, by fixed rules. The same question gives the same answer.
 
-    `question` is one of `INTENTS` or plain English about one of them. It may name a side,
+    `question` is one of `INTENTS` or `STAGE_INTENTS`, or plain English about one of them. It may name a side,
     games ("game 2", "games 1 and 3") and a number of events ("the last three"). Anything
     else is not guessed at: `answered` is false and `notes` say why.
     """
     text = " ".join(question.lower().replace("’", "'").split())
     key = text.replace(" ", "_").replace("-", "_").strip("?._")
-    intent = key if key in INTENTS else next((name for name, p in _TOPICS if p.search(text)), None)
-    if intent is None:
-        return Answer(question, None, False, [], [f"No verified rows cover this. Topics: {', '.join(INTENTS)}."])
-    plain = key != intent
+    tracked = summary.stage_control.available
+    place = stage_topic(text)
     notes: list[str] = []
+    if key in INTENTS or key in STAGE_INTENTS:
+        intent: str | None = key
+    else:
+        intent = next((name for name, p in _TOPICS if p.search(text)), None)
+        if place and (tracked or intent is None):
+            intent = place
+        elif place:
+            notes.append("This set has no fighter tracking, so nothing here says where on the stage it happened.")
+    if intent is None:
+        topics = ", ".join([*INTENTS, *(STAGE_INTENTS if tracked else ())])
+        return Answer(question, None, False, [], [f"No verified rows cover this. Topics: {topics}."])
+    plain = key != intent
 
     games = summary.counted
     named = re.search(rf"\b(?:games? ?|g){_NUMBER}(?:(?:,| and|, and| or| vs\.?) {_NUMBER})*", text) if plain else None
@@ -1279,6 +1299,10 @@ def answer_question(summary: SetCoachingSummary, question: str) -> Answer:
         ):
             side, attacker = None, side
         notes.append(f"Read as damage {'by ' + attacker if attacker else 'to ' + str(side)}.")
+    elif side and intent in STAGE_INTENTS:
+        side = pressured_side(intent, side, text)
+        if intent != "stage_control":
+            notes.append(f"Read as about {side} being under pressure or losing the stock.")
     elif side and intent in ("stock_losses", "early_kos"):
         verb, noun = r"\b(get|got|take|took|taken|score\w*|land\w*|secure\w*)\b", r"\b(kos?|kills?|stocks?)\b"
         takes = rf"{verb}.*{noun}|{noun}.*{verb}"
@@ -1294,5 +1318,8 @@ def answer_question(summary: SetCoachingSummary, question: str) -> Answer:
     count = _numbers(last[1])[0] if last else 1 if plain and re.search(r"\blast time\b", text) else None
     options = [name for name, p in _OPTION_WORDS if re.search(p, text)] if plain and intent == "ledge_departures" else []
 
-    statements, more = _SAY[intent](summary, _Scope(side, attacker, games, count, options))
+    if intent in STAGE_INTENTS:
+        statements, more = answer_stage(intent, StageScope(side, games, count), summary.config.stage)
+    else:
+        statements, more = _SAY[intent](summary, _Scope(side, attacker, games, count, options))
     return Answer(question, intent, bool(statements), statements, notes + more)

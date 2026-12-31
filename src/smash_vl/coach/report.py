@@ -1,12 +1,14 @@
-"""Write a `SetCoachingSummary` as a Markdown brief or as JSON for a language model.
+"""Write a `SetCoachingSummary` as a Markdown or HTML brief, or as JSON for a language model.
 
-Nothing is computed here: both formats repeat what `smash_vl.coach.analytics` found, and
+Nothing is computed here: all formats repeat what `smash_vl.coach.analytics` found, and
 every fact keeps its citation. The JSON also holds the rules a summarizer has to follow.
 """
 
 from __future__ import annotations
 
+import html
 import json
+import re
 from dataclasses import fields, is_dataclass
 from typing import Any
 
@@ -22,6 +24,7 @@ from smash_vl.coach.analytics import (
     describe_death,
     describe_run,
 )
+from smash_vl.coach.stage_control import STAGE_INTENTS, StageScope, answer_stage, worst_first
 
 REPORT_VERSION = "coach-report-v2"
 GROUNDING_RULES = (
@@ -55,17 +58,26 @@ def _plain(value: Any) -> Any:
 
 
 def to_dict(summary: SetCoachingSummary) -> dict[str, Any]:
-    """The whole summary as plain JSON types, plus the cited `facts` of every topic."""
+    """The whole summary as plain JSON types, plus the cited `facts` of every topic.
+
+    A set without fighter tracking has no key about stage control at all.
+    """
+    tracked = summary.stage_control.available
     facts = {}
-    for intent in INTENTS:
+    for intent in (*INTENTS, *(STAGE_INTENTS if tracked else ())):
         answer = answer_question(summary, intent)
         facts[intent] = {"statements": _plain(answer.statements), "notes": answer.notes}
+    data = _plain(summary)
+    if not tracked:
+        del data["stage_control"], data["config"]["stage"]
+        for game in data["games"]:
+            del game["stage_control"]
     return {
         "report_version": REPORT_VERSION,
         "grounding_rules": list(GROUNDING_RULES),
         "caveats": list(CAVEATS),
         "facts": facts,
-        **_plain(summary),
+        **data,
     }
 
 
@@ -122,6 +134,81 @@ def _key_moments(s: SetCoachingSummary) -> list[Statement]:
     return out
 
 
+_SITUATION_NAMES = {
+    "ledge_trap": "at the ledge",
+    "offstage_edgeguard": "offstage",
+    "corner_pressure": "in the corner",
+    "center_stage": "center stage",
+    "unknown": "unknown",
+}
+
+
+def _stage_section(s: SetCoachingSummary, max_spans: int) -> list[str]:
+    games = [(g, g.stage_control) for g in s.games if g.stage_control]
+    cfg = s.config.stage
+    lines = ["", "## Stage control", ""]
+    said, notes = answer_stage("stage_control", StageScope(None, s.counted, None), cfg)
+    lines += [f"- {x}" for x in said]
+    lines += [f"- *{n}*" for n in notes]
+    rows = []
+    for g, c in games:
+        for side in SIDES:
+            z = c.zones[side]
+            share = z.share or {}
+            rows.append(
+                [g.game_index if g.in_totals else f"{g.game_index} (not counted)", side, _share(z.coverage)]
+                + [_share(share.get(k)) for k in ("center_stage", "mid_corner", "offstage")]
+                + [_share((c.center.share or {}).get(side))]
+            )
+    lines += ["", "Shares are of the time in which the fighter was tracked:", ""]
+    lines += _table(["Game", "Side", "Tracked", "Center stage", "Toward a corner", "Offstage", "Closer to center"], rows)
+
+    spans = worst_first(x for g, c in games if g.in_totals for x in c.spans if c.zones[x.side].enough)
+    if spans:
+        shown = spans[:max_spans]
+        which = f"The {len(shown)} worst of {len(spans)}" if len(shown) < len(spans) else "All"
+        lines += [
+            "",
+            f"{which} stretches of at least {cfg.span_min_s:g} s in the corner or offstage. Damage counts until "
+            f"{cfg.span_after_s:g} s after, without the hit that began the stretch:",
+            "",
+        ]
+        lines += _table(
+            ["Game", "Side", "Where", "Length", "Damage taken", "Stock lost", "Start", "Clip"],
+            [
+                [
+                    x.game_index,
+                    x.side,
+                    f"{x.kind}, {x.ledge} ledge",
+                    f"{x.duration_s:.1f} s",
+                    _pct(x.damage_taken),
+                    f"yes, {x.ko_citation.game_clock or clock(x.ko_citation.t)}" if x.ko_citation else "no",
+                    x.citation.game_clock or clock(x.start_t),
+                    _clip(x.citation),
+                ]
+                for x in shown
+            ],
+        )
+    losses = [x for g, c in games if g.in_totals for x in c.situations]
+    if losses:
+        lines += ["", "Where each stock was lost:", ""]
+        lines += _table(
+            ["Game", "Side", "Where", "Seen", "Time", "Clip"],
+            [
+                [
+                    x.game_index,
+                    x.side,
+                    _SITUATION_NAMES[x.situation],
+                    x.why,
+                    x.citation.game_clock or clock(x.t),
+                    _clip(x.citation),
+                ]
+                for x in losses
+            ],
+        )
+    return lines
+
+
 def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10) -> str:
     """A brief to read next to the video.
 
@@ -168,6 +255,9 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
     moments = _key_moments(s)
     if moments:
         lines += ["", "## Key moments", "", *(f"- {m}" for m in moments)]
+
+    if s.stage_control.available:
+        lines += _stage_section(s, max_runs)
 
     lines += ["", "## Stock losses", ""]
     rows = []
@@ -269,3 +359,53 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
     versions = ", ".join(f"{k} `{v}`" for k, v in s.model_versions.items())
     lines += ["", f"Made by `{s.version}` from {s.observations} observations. Readers: {versions}."]
     return "\n".join(lines) + "\n"
+
+
+render_markdown = format_coaching_markdown
+
+
+# ------------------------------------------------------------------------------- HTML
+
+_CSS = """
+:root { color-scheme: light dark; }
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 62rem; margin: 2rem auto; padding: 0 1rem; }
+h2 { margin-top: 2.2rem; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; font-size: .9rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: .35rem .7rem; border-bottom: 1px solid #8884; }
+li { margin: .35rem 0; }
+"""
+
+
+def _inline(text: str) -> str:
+    text = html.escape(text)
+    text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+    return re.sub(r"^\*(.+)\*$", r"<em>\1</em>", text)
+
+
+def render_html(summary: SetCoachingSummary, *, max_runs: int = 10) -> str:
+    """The Markdown brief as one HTML page that loads nothing else."""
+    out: list[str] = []
+    block = ""  # the open element: ul, table or nothing
+    for line in format_coaching_markdown(summary, max_runs=max_runs).splitlines():
+        kind = "ul" if line.startswith("- ") else "table" if line.startswith("| ") else ""
+        if kind != block:
+            out += {"ul": ["</ul>"], "table": ["</table></div>"]}.get(block, [])
+            out += {"ul": ["<ul>"], "table": ['<div class="scroll"><table>']}.get(kind, [])
+        if kind == "ul":
+            out.append(f"<li>{_inline(line[2:])}</li>")
+        elif kind == "table":
+            cells = [c.strip() for c in line[2:-2].split(" | ")]
+            if set(cells) != {"---"}:
+                tag = "td" if block == "table" else "th"
+                out.append("<tr>" + "".join(f"<{tag}>{_inline(c)}</{tag}>" for c in cells) + "</tr>")
+        elif line.startswith("#"):
+            marks, title = line.split(" ", 1)
+            out.append(f"<h{len(marks)}>{_inline(title)}</h{len(marks)}>")
+        elif line:
+            out.append(f"<p>{_inline(line)}</p>")
+        block = kind
+    out += {"ul": ["</ul>"], "table": ["</table></div>"]}.get(block, [])
+    head = f'<meta charset="utf-8"><title>Coaching brief: {html.escape(summary.vod_id)}</title><style>{_CSS}</style>'
+    viewport = '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    return "\n".join(['<!doctype html>', '<html lang="en">', f"<head>{head}{viewport}</head>", "<body>", *out, "</body>", "</html>"]) + "\n"
