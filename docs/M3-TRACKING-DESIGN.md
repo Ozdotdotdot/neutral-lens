@@ -88,7 +88,9 @@ Such rows have `status="weak"` and `meta["source"]="body_track"`, with `unseen_t
 
 Distances are in stage widths: `out` is beyond the corner, `y` is below the deck.
 
-- **Hang:** the marker rests at least 0.1 s with `out` −0.04…0.06 and `y` −0.085…0.12. A departure undone within 0.1 s counts as a wobble of the estimate, not as a regrab.
+- **Hang** (`ledge-departure-v3`): the marker rests at least 0.1 s with `out` −0.035…0.06 and `y` −0.06…0.12, and without a hole of more than 0.2 s before that rest is shown. The tag of a hanging fighter is about level with the deck. That of one who stands at the corner is a head higher, and v2 took many of those for hangs. A departure undone within 0.1 s counts as a wobble of the estimate, not as a regrab.
+- **A pass is no hang** (v3): real hangs last about 0.3 s or more. A rest shorter than 0.17 s, with the fighter seen both just before and just after it, gives no event. If either end was not seen, the hang may have been longer, and it counts.
+- **To grab again, one must first let go** (v3): a "departure" that never leaves the hang zone, and goes less than 0.1 down, is undone if the fighter still hangs there within 1.0 s. The grab itself pulls a fighter in by about 0.05.
 - **One hang, one event** (`ledge-departure-v2`): a marker lost while hanging and found at the same ledge within 1.0 s, without being seen elsewhere, is still the same hang. And since a hang is one fixed pose, a "hang" that rests ≥ 0.08 lower than one that starts within 1.0 s was only the way up to it, and is dropped. A regrab with an `unknown` option is kept: `unknown` means that the departure was badly seen, not that there was no hang.
 - **Option**, from the path in the next 0.7 s, in this order:
 
@@ -104,7 +106,7 @@ Distances are in stage widths: `out` is beyond the corner, `y` is below the deck
 
 - **Outcome** within 2 s: `ko` if the departing fighter loses a stock, else `interrupted_clip` if the footage stops or damage cannot be read, else whichever of `hit_taken` / `hit_dealt` came first, else `escaped_no_hit`. A leading chip of ≤ 2 % is passed over if the first larger hit's side lands one of ≥ 5 % (`meta["chip_ignored"]`); the damage totals keep it. All hits are kept in `meta["hits"]`.
 - These are descriptions of movement. **No button press or intent is inferred.** A `getup_attack` that misses looks like a `normal_getup` here.
-- The hang zone and the arc rule come from a few real hangs in the DEV clip. **All other option thresholds are first guesses, tested on synthetic paths only.**
+- The hang zone and the shortest hang were set on 8 DEV matches of one stage with telemetry, and checked on `dev_evo`. From the same rows at 30 pictures per second, v3 gives the same seven events as v2. At 60 it keeps three of five; the two it drops were never reviewed. The arc rule comes from one jump in the DEV clip. **All other option thresholds are first guesses, tested on synthetic paths only.**
 
 ## 3. Results on the DEV clips
 

@@ -6,6 +6,7 @@ The network (`smash_vl.m3.train_detector`) says where a body is, never whose it 
 
 - a readable tag always wins, and is the only thing that gives a fighter a name;
 - when the tag goes, as at close zoom, the detected body that continues the track keeps the name;
+- when one fighter is known to be elsewhere, a body that hangs from a ledge is the other one;
 - when two bodies have touched, position proves nothing any more. Colours learned under the tags
   must then confirm who is who, and until they do both are `unknown`. In a mirror match with the
   same costume they never do, and the next tag decides.
@@ -28,6 +29,7 @@ import math
 import pathlib
 from collections import deque
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 import cv2
@@ -206,7 +208,12 @@ class LearnedDetector:
 
     The last picture is remembered with its answer. One model that serves as both the fighter and the
     stage detector therefore runs once per picture.
+
+    `detect` and `stage` keep to `min_score`. `fighters(picture, min_score=...)` can ask for less sure
+    bodies too, down to `WEAKEST`, for a caller that knows where to trust them.
     """
+
+    WEAKEST = 0.1
 
     def __init__(self, backend: Backend, meta: ModelMeta, *, min_score: float = 0.3, version: str = "learned"):
         self.backend, self.meta, self.min_score, self.version = backend, meta, min_score, version
@@ -234,16 +241,19 @@ class LearnedDetector:
         make = {"opencv": _opencv_backend, "onnxruntime": _onnxruntime_backend}[runtime]
         return cls(make(data, threads), meta, min_score=min_score, version=f"learned-{digest[:12]}")
 
-    def detect(self, picture: np.ndarray) -> list[Detection]:
+    def detect(self, picture: np.ndarray, *, min_score: float | None = None) -> list[Detection]:
+        least = self.min_score if min_score is None else min_score
         # The same array may hold another picture by now, if a caller reuses its buffer: compare some pixels.
         some = picture[::16, ::16]
         if self._last is None or self._last[0] is not picture or not np.array_equal(self._last[1], some):
             maps = self.backend(preprocess(picture, self.meta))
-            self._last = picture, some.copy(), decode_maps(maps, self.meta, min_score=self.min_score)
-        return list(self._last[2])
+            self._last = picture, some.copy(), decode_maps(
+                maps, self.meta, min_score=min(self.min_score, self.WEAKEST)
+            )
+        return [d for d in self._last[2] if d.score >= least]
 
-    def fighters(self, picture: np.ndarray) -> list[MarkerDetection]:
-        return body_markers(self.detect(picture))
+    def fighters(self, picture: np.ndarray, *, min_score: float | None = None) -> list[MarkerDetection]:
+        return body_markers(self.detect(picture, min_score=min_score))
 
     def stage(self, picture: np.ndarray) -> StageGeometry:
         return stage_from_ledges(self.detect(picture))
@@ -344,11 +354,28 @@ def likeness(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.sqrt(a * b).sum())
 
 
+def hangs_at_ledge(
+    d: MarkerDetection,
+    stage: StageGeometry,
+    *,
+    out: tuple[float, float] = (-0.02, 0.06),
+    y: tuple[float, float] = (-0.06, 0.05),
+) -> bool:
+    """Is this body where a fighter hangs: just outside the corner, its tip about level with the deck?"""
+    if stage.status != "ok":
+        return False
+    rel_x, rel_y = stage.relative(d.x, d.y)
+    return out[0] <= (abs(rel_x) - 1.0) / 2.0 <= out[1] and y[0] <= rel_y <= y[1]
+
+
 class HybridFighterTracker:
     """`FighterTracker` for tags and bubbles, and a detector for bodies without one.
 
     It has the `push` of `FighterTracker`, so `observe_tracking` takes it as `fighter_tracker`. The
     detector runs only while a tag is missing.
+
+    `detect` may also give bodies below `min_score`. They count only where a fighter hangs from a ledge,
+    and from `min_ledge_score` on.
 
     `margin` is how much better the colours must fit one way round than the other before they
     decide who is who. It has not been tuned on real footage yet.
@@ -366,6 +393,9 @@ class HybridFighterTracker:
         max_hidden_s: float = 15.0,
         touching: float = 1.0,  # box widths
         margin: float = 0.15,
+        min_score: float = 0.3,
+        min_ledge_score: float = 0.1,
+        apart: float = 0.5,  # box widths from the other fighter, for a body named by elimination
     ):
         self.detect = detect
         self.tags = tags or FighterTracker(follow_bodies=False)
@@ -374,6 +404,7 @@ class HybridFighterTracker:
         self.version = f"{FIGHTER_VERSION}+{version}"
         self.need, self.gate, self.lost_s, self.max_hidden_s = need, gate, lost_s, max_hidden_s
         self.touching, self.margin = touching, margin
+        self.min_score, self.min_ledge_score, self.apart = min_score, min_ledge_score, apart
         self._who: dict[Side, _Identity] = {side: _Identity() for side in SIDES}
         self._doubt = False  # the two have touched since they were last told apart
         self._evidence: deque[float] = deque(maxlen=need)
@@ -407,9 +438,10 @@ class HybridFighterTracker:
         self._see_tags(t, dt, out, tagged, width_px)
         hidden = [side for side in SIDES if out[side][0] is None and self._who[side].tag_t is not None]
         if hidden:
-            bodies = self._unclaimed(self.detect(picture), tagged)
+            bodies = self._unclaimed(self._credible(self.detect(picture), stage), tagged)
             looks = [body_colours(picture, d.x, d.y, d.size) for d in bodies]
             self._follow(t, dt, hidden, bodies, looks, out, stage)
+            self._eliminate(t, hidden, bodies, looks, out, stage)
         self._learn(picture, out, tagged)
         return out
 
@@ -474,6 +506,17 @@ class HybridFighterTracker:
         if a.pos is None or b.pos is None:
             return False
         return math.dist(a.pos, b.pos) < self.touching * max(a.size, b.size)
+
+    def _credible(self, bodies: Iterable[MarkerDetection], stage: StageGeometry) -> list[MarkerDetection]:
+        """Bodies with a good score, and those with a lower one that hang from a ledge.
+
+        A hanging fighter is half hidden by the stage and in a pose of its own, so the network is less
+        sure there. Little else looks like a body at just that place.
+        """
+        return [
+            d for d in bodies
+            if d.quality >= self.min_score or (d.quality >= self.min_ledge_score and hangs_at_ledge(d, stage))
+        ]  # fmt: skip
 
     def _unclaimed(self, bodies: Sequence[MarkerDetection], tagged: list[Side]) -> list[MarkerDetection]:
         """Bodies that are not simply the one under a visible tag."""
@@ -612,6 +655,36 @@ class HybridFighterTracker:
                 me.pos, me.vel, me.size, me.seen_t = at, np.zeros(2), d.size, t
                 me.pending.clear()
                 self._report(t, side, d, looks[best[1]], stage, out)
+
+    def _eliminate(
+        self,
+        t: float,
+        hidden: list[Side],
+        bodies: list[MarkerDetection],
+        looks: list[np.ndarray],
+        out: dict[Side, tuple[FighterObservation | None, dict[str, Any]]],
+        stage: StageGeometry,
+    ) -> None:
+        """There are only two fighters: with one accounted for, a body that hangs from a ledge is the other."""
+        missing = [side for side in SIDES if out[side][0] is None]
+        if len(missing) != 1 or missing[0] not in hidden:
+            return
+        side = missing[0]
+        me, other = self._who[side], out[_OTHER[side]][0]
+        if t - me.tag_t > self.max_hidden_s or other.offscreen:
+            return
+        best: tuple[float, int] | None = None
+        for column, (d, look) in enumerate(zip(bodies, looks)):
+            if not hangs_at_ledge(d, stage) or math.dist((d.x, d.y), (other.x, other.y)) < self.apart * d.size:
+                continue
+            favour = self._favours(side, look)
+            if (favour is None or favour > -self.margin) and (best is None or d.quality > best[0]):
+                best = d.quality, column
+        if best is not None:
+            d = bodies[best[1]]
+            me.pos, me.vel, me.size, me.seen_t = np.array([d.x, d.y]), np.zeros(2), d.size, t
+            me.pending.clear()
+            self._report(t, side, d, looks[best[1]], stage, out)
 
     def _report(
         self,
@@ -765,9 +838,11 @@ class HybridTrackingReader:
         if stage and len({LEDGE_NAMES[c] for c in stage.meta.classes if c in LEDGE_NAMES}) < 2:
             raise ValueError("the stage model has not both ledge classes")
         self.geometry = geometry
-        self.fighter_tracker = (
-            HybridFighterTracker(fighters.fighters, version=fighters.version, **options) if fighters else None
-        )
+        self.fighter_tracker = None
+        if fighters:
+            options = {"min_score": fighters.min_score} | options
+            weak = partial(fighters.fighters, min_score=min(fighters.min_score, fighters.WEAKEST))
+            self.fighter_tracker = HybridFighterTracker(weak, version=fighters.version, **options)
         self.stage_tracker = HybridStageTracker(stage.detect, version=stage.version) if stage else None
 
     def observe(

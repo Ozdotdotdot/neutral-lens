@@ -386,3 +386,74 @@ def test_the_hybrid_tracker_forgets_what_it_learned_under_the_wrong_names():
         looks.append({side: who.lessons for side, who in tracker._who.items()})
     assert looks[6]["left"] > 0 and looks[7] == {"left": 0, "right": 0} and looks[-1]["left"] > 0
     assert abs(out["left"][0].x - (850 - 19)) <= 6
+
+
+# ------------------------------------------------------- a body that hangs from a ledge
+
+
+LEDGES = StageGeometry((300.0, 430.0), (1100.0, 430.0), 430.0, 800.0, 0.9, "ok")
+AT_LEDGE = (1112.0, 410.0)  # 0.015 stage widths outside the corner, its tip just above the deck
+
+
+def body(at, quality, size=100.0):
+    return MarkerDetection(*at, None, "body", quality, size=size, source="learned_body")
+
+
+def tag(at, side):
+    return MarkerDetection(*at, side, "tag", 0.9, 0.9, 14.0)
+
+
+def after_the_tag(bodies, *, other=(600.0, 330.0), stage=LEDGES, pictures=4, **options):
+    """Both tags are seen, then the one of `left` is gone for a second, then `bodies` are detected."""
+    now = []
+    tracker = HybridFighterTracker(lambda picture: list(now), **options)
+    for n in range(8):
+        out = tracker.push(n * DT, PICTURE, stage, found=[tag((900.0, 300.0), "left"), tag((600.0, 330.0), "right")])
+    assert out["left"][0] and out["right"][0]
+    found = [] if other is None else [tag(other, "right")]
+    for n in range(8, 23):
+        out = tracker.push(n * DT, PICTURE, stage, found=found)
+    assert out["left"][0] is None and (out["right"][0] is None) == (other is None)
+    now[:] = bodies
+    return [tracker.push(n * DT, PICTURE, stage, found=found)["left"] for n in range(23, 23 + pictures)]
+
+
+def test_a_weak_body_at_the_ledge_is_the_fighter_who_is_missing():
+    for seen, meta in after_the_tag([body(AT_LEDGE, 0.12)]):
+        assert (seen.x, seen.y) == AT_LEDGE and seen.near_ledge == "right"
+        assert meta["source"] == "learned_body" and seen.confidence == 0.12  # its confidence hides nothing
+
+
+@pytest.mark.parametrize(
+    ("bodies", "options"),
+    [
+        ([body(AT_LEDGE, 0.05)], {}),  # too weak even there
+        ([body((900.0, 300.0), 0.2)], {}),  # a weak body anywhere else is nothing
+        ([body((1095.0, 350.0), 0.2)], {}),  # standing at the corner is not hanging
+        ([body(AT_LEDGE, 0.2)], {"other": None}),  # it could be either of the two
+        ([body(AT_LEDGE, 0.2)], {"other": (1090.0, 380.0)}),  # it is the other one, seen twice
+        ([body(AT_LEDGE, 0.2)], {"stage": StageGeometry.unknown()}),  # no ledge to hang from
+        ([body(AT_LEDGE, 0.2)], {"max_hidden_s": 0.5}),
+    ],
+)
+def test_a_weak_body_is_not_named_without_good_reason(bodies, options):
+    assert all(seen is None for seen, _ in after_the_tag(bodies, **options))
+
+
+def test_colours_can_veto_the_elimination(monkeypatch):
+    for favour, named in ((-0.5, False), (-0.05, True), (None, True)):
+        monkeypatch.setattr(HybridFighterTracker, "_favours", lambda self, side, look, favour=favour: favour)
+        assert [seen is not None for seen, _ in after_the_tag([body(AT_LEDGE, 0.2)])] == [named] * 4
+
+
+def test_weak_detections_are_given_only_to_who_asks():
+    maps = np.zeros((1, 7, 48, 80), np.float32)
+    maps[0, 0, 20, 30], maps[0, 0, 20, 60], maps[0, 0, 5, 5], maps[0, 1, 30, 10] = 0.8, 0.15, 0.05, 0.2
+    detector = LearnedDetector(lambda blob: maps, META)
+    picture = no_stage(1)
+    assert [round(d.score, 2) for d in detector.detect(picture)] == [0.8]
+    assert [round(d.quality, 2) for d in detector.fighters(picture)] == [0.8]
+    assert [round(d.quality, 2) for d in detector.fighters(picture, min_score=0.1)] == [0.8, 0.15]
+    reader = HybridTrackingReader(ScreenGeometry.full(), fighters=detector)
+    assert [round(d.quality, 2) for d in reader.fighter_tracker.detect(picture)] == [0.8, 0.15]
+    assert reader.fighter_tracker.min_score == detector.min_score

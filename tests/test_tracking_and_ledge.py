@@ -644,6 +644,87 @@ def test_passing_below_the_ledge_on_the_way_up_is_not_a_hang():
     assert e.observed_option == "roll" and e.t_grab == pytest.approx(GRAB + 0.7, abs=0.05)
 
 
+def corner(place, seconds, *, before=(0.3, -0.25), after=(-0.25, -0.12)):
+    """All rows of a fighter who is at one `place` for a while, seen elsewhere before and after."""
+    rows = []
+    for r in ledge_rows(lambda dt: None):
+        if r.field == "fighter_pos" and r.screen_side == "left":
+            r = position(r.t, "left", before if r.t < 1.0 else place if r.t < 1.0 + seconds - 1e-6 else after)
+        rows.append(r)
+    return rows
+
+
+@pytest.mark.parametrize("place", [(0.0, -0.075), (-0.005, -0.09), (0.004, -0.12), (-0.036, -0.045)])
+def test_standing_at_the_corner_is_not_a_hang(place):
+    """The tag of a standing fighter is a head above the deck; crouching, it is lower but over the stage."""
+    assert decide(corner(place, 1.5, before=(-0.25, -0.12))) == []
+    assert len(decide(corner(HANG, 1.5, before=(-0.25, -0.12)))) == 1
+
+
+def test_a_brief_rest_at_the_ledge_is_a_pass_unless_part_of_it_was_unseen():
+    assert decide(corner(HANG, 0.15)) == []
+    assert len(decide(corner(HANG, 0.3))) == 1
+    # First seen when it already hung there, it may have hung for longer than that.
+    assert len(decide(corner(HANG, 0.15, before=None))) == 1
+    assert len(decide(corner(HANG, 0.15, after=None))) == 1
+
+
+def test_small_first_steps_do_not_make_a_hang_brief():
+    """The departure is dated to the first small step, but the fighter was still at the ledge then."""
+    for n in (1, 3, 5):  # steps of 0.03, less than `moved`, that began soon after the grab
+        step = (HANG[0], HANG[1] + 0.03)
+        rows = [
+            position(r.t, "left", step) if r.field == "fighter_pos" and r.screen_side == "left"
+            and 1.3 - n / FPS - 1e-6 < r.t < 1.3 - 1e-6 else r
+            for r in corner(HANG, 0.3)
+        ]  # fmt: skip
+        assert len(decide(rows)) == 1
+
+
+def test_a_pass_just_before_the_grab_adds_no_event():
+    def path(dt):  # stops for a moment at the ledge, dips away, then really grabs it
+        if dt < 0.15:
+            return 0.005, -0.01
+        if dt < 0.45:
+            return -0.06, 0.09
+        return HANG if dt < 0.95 else PATHS["roll"](dt - 0.95)
+
+    rows = [
+        position(r.t, "left", (0.12, 0.2) if r.t < 1.0 else path(r.t - 1.0))
+        if r.field == "fighter_pos" and r.screen_side == "left" else r
+        for r in ledge_rows(PATHS["roll"])
+    ]  # fmt: skip
+    (e,) = decide(rows)
+    assert e.t_grab == pytest.approx(1.45, abs=0.05) and e.observed_option == "roll"
+
+
+def test_a_slide_along_the_ledge_does_not_split_a_hang():
+    """The grab pulls the fighter in. Only one that has left the ledge can grab it again."""
+
+    def slide(dt):
+        return (0.055, -0.045) if dt < 0.3 else HANG if dt < 0.7 else PATHS["roll"](dt - 0.7)
+
+    def jitter(dt):  # for longer than a wobble
+        swing = (0.055, 0.0) if round(dt * FPS) % 2 else (0.0, 0.03)
+        return swing if 0.3 <= dt < 0.55 else HANG if dt < 0.9 else PATHS["roll"](dt - 0.9)
+
+    for path, leaves in ((slide, 0.7), (jitter, 0.9)):
+        (e,) = decide(ledge_rows(path, end=8.0))
+        assert e.t_grab == pytest.approx(GRAB, abs=0.05) and e.t_depart == pytest.approx(LEAVE + leaves, abs=0.1)
+        assert e.observed_option == "roll"
+
+
+def test_two_sightings_far_apart_do_not_show_a_hang():
+    rows = corner(None, 1.0, before=(-0.25, -0.12))
+    for shown, count in (((1.2, 1.6), 0), ((1.2, 1.3, 1.4, 1.5, 1.6), 1)):
+        seen = [
+            position(r.t, "left", HANG) if r.field == "fighter_pos" and r.screen_side == "left"
+            and any(abs(r.t - t) < 0.5 / FPS for t in shown) else r
+            for r in rows
+        ]  # fmt: skip
+        assert len(decide(seen)) == count
+
+
 def test_a_regrab_with_an_unseen_departure_is_kept():
     """`unknown` says that the departure was not seen well, not that there was no hang."""
 

@@ -19,7 +19,7 @@ from typing import Any, Iterable, Iterator, Literal, get_args
 
 from smash_vl.schema import Observation, StockLossEvent
 
-MODEL_VERSION = "ledge-departure-v2"
+MODEL_VERSION = "ledge-departure-v3"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 LedgeOption = Literal[
@@ -88,22 +88,24 @@ class LedgeDepartureEvent:
 class LedgeThresholds:
     """Distances in stage widths, times in seconds.
 
-    The hang zone comes from a few real hangs in one DEV clip, and the arc rule from the jump
-    after one of them. The other option distances are first guesses, checked on synthetic
-    paths only (docs/M3-TRACKING-DESIGN.md).
+    The hang zone and `brief_s` were set on DEV matches with telemetry, and checked on one broadcast
+    clip. The arc rule comes from the jump after one real hang. The other option distances are first
+    guesses, checked on synthetic paths only (docs/M3-TRACKING-DESIGN.md).
     """
 
     # Hang: the marker rests just outside the corner, about level with the deck.
-    hang_out: tuple[float, float] = (-0.04, 0.06)
-    hang_y: tuple[float, float] = (-0.085, 0.12)
+    hang_out: tuple[float, float] = (-0.035, 0.06)
+    hang_y: tuple[float, float] = (-0.06, 0.12)  # the tag of a fighter who stands at the corner is higher
     hang_speed: float = 0.35
     min_hang_s: float = 0.1
+    brief_s: float = 0.17  # seen to arrive and to leave again within this: it only passed the ledge
     leave: float = 0.02  # how far beyond the zone counts as gone
     still: float = 0.02  # distance from the resting place that is noise
     moved: float = 0.045  # distance from the resting place that is a departure
     wobble_s: float = 0.1  # back at rest this soon after a departure: the same hang
     hang_gap_s: float = 0.6  # marker lost for longer: the departure itself was not seen
     lost_hang_s: float = 1.0  # lost no longer than this, then found hanging again: the same hang
+    regrab_drop: float = 0.1  # less far down than this, and still at the ledge: it never let go
     # A hang is one fixed pose. A "hang" this much lower, this shortly before one, was the way up to it.
     approach_s: float = 1.0
     approach_low: float = 0.08
@@ -170,6 +172,7 @@ class _Hang:
     last: float
     ledge: Side
     samples: list[_Sample]
+    arrived: bool = False  # seen just before it: the hang is not longer than what was seen of it
 
 
 @dataclass(slots=True)
@@ -182,6 +185,7 @@ class _Episode:
     t_depart: float
     level: float
     seen_leaving: bool
+    passing: bool  # too brief for a hang: no event, unless a wobble turns out to have cut it short
     source_id: str | None
     path: list[_Sample] = field(default_factory=list)
     pictures: int = 0
@@ -212,6 +216,7 @@ class LedgeDepartureDetector:
         self._losses: list[StockLossEvent] = []
         self._resets: list[tuple[Side, float]] = []  # (side, start of the blank before a lower number)
         self._pictures: dict[Side, int | None] = {side: None for side in SIDES}
+        self._seen_t: dict[Side, float] = dict.fromkeys(SIDES, -math.inf)  # last place relative to the stage
 
     # ---- streaming interface
 
@@ -247,7 +252,7 @@ class LedgeDepartureDetector:
     def _cut(self, now: float) -> list[LedgeDepartureEvent]:
         """The footage stops here: open windows cannot be completed."""
         end = self.clock
-        events = [self._decide(e, now, interrupted=not self._settled(e, end)) for e in self._episodes]
+        events = [self._decide(e, now, interrupted=not self._settled(e, end)) for e in self._episodes if not e.passing]
         self._episodes = []
         self._hangs = {side: None for side in SIDES}
         self._damage = {side: _Damage() for side in SIDES}
@@ -280,6 +285,7 @@ class LedgeDepartureDetector:
             if e.side == side:
                 e.path.append(sample)
         self._follow_hang(side, hang, sample, row)
+        self._seen_t[side] = row.t
 
     def _sample(self, row: Observation) -> _Sample | None:
         v = row.value
@@ -298,9 +304,10 @@ class LedgeDepartureDetector:
 
     def _follow_hang(self, side: Side, hang: _Hang | None, s: _Sample, row: Observation) -> None:
         k = self.k
+        arrived = s.t - self._seen_t[side] <= k.max_gap_s
         if hang is None:
             if self._in_zone(s):
-                self._hangs[side] = _Hang(s.t, s.t, s.ledge, [s])
+                self._hangs[side] = _Hang(s.t, s.t, s.ledge, [s], arrived)
             return
         settled = hang.last - hang.first >= k.min_hang_s
         if not settled:
@@ -308,8 +315,10 @@ class LedgeDepartureDetector:
             start = hang.samples[0]
             dt = s.t - start.t
             speed = math.hypot(s.out - start.out, s.y - start.y) / dt if dt > 0 else 0.0
-            if not self._in_zone(s) or s.ledge != hang.ledge or speed > k.hang_speed:
-                self._hangs[side] = _Hang(s.t, s.t, s.ledge, [s]) if self._in_zone(s) else None
+            # Nor do two sightings far apart show that it rested in between.
+            unwatched = s.t - hang.last > k.max_gap_s
+            if not self._in_zone(s) or s.ledge != hang.ledge or speed > k.hang_speed or unwatched:
+                self._hangs[side] = _Hang(s.t, s.t, s.ledge, [s], arrived) if self._in_zone(s) else None
                 return
             hang.samples.append(s)
             hang.last = s.t
@@ -341,9 +350,11 @@ class LedgeDepartureDetector:
             away = hang.first - e.t_depart
             if e.side != side or e.ledge != hang.ledge or away < 0:
                 continue
-            # Nobody saw it leave, and it was seen nowhere else since: it still hangs there.
-            unseen = not e.seen_leaving and all(s.ledge == e.ledge and self._in_zone(s, k.leave) for s in e.path)
-            if away <= k.wobble_s or (unseen and away <= k.lost_hang_s):
+            # It was seen nowhere else since: it still hangs there. To grab a ledge again, it must first leave it.
+            stayed = all(
+                s.ledge == e.ledge and self._in_zone(s, k.leave) and s.y - e.level < k.regrab_drop for s in e.path
+            )
+            if away <= k.wobble_s or (stayed and away <= k.lost_hang_s):
                 hang.first = e.t_grab  # No fighter regrabs a ledge as fast as a wobble.
             elif away > k.approach_s or e.level - self._rest(hang)[1] < k.approach_low:
                 continue
@@ -360,8 +371,11 @@ class LedgeDepartureDetector:
         self, side: Side, hang: _Hang, t: float, path: list[_Sample], row: Observation, *, seen_leaving: bool
     ) -> None:
         level = self._rest(hang)[1]
+        # The small steps that date the departure were still made at the ledge.
+        there = path[-2].t if len(path) > 1 else hang.last
+        passing = hang.arrived and seen_leaving and there - hang.first < self.k.brief_s
         self._episodes.append(
-            _Episode(side, hang.ledge, hang.first, t, level, seen_leaving, row.source_id, path, len(path))
+            _Episode(side, hang.ledge, hang.first, t, level, seen_leaving, passing, row.source_id, path, len(path))
         )
 
     # ---- damage
@@ -425,7 +439,7 @@ class LedgeDepartureDetector:
     def _close_due(self) -> list[LedgeDepartureEvent]:
         due = [e for e in self._episodes if self._settled(e, self.clock)]
         self._episodes = [e for e in self._episodes if e not in due]
-        events = [self._decide(e, self.clock) for e in due]
+        events = [self._decide(e, self.clock) for e in due if not e.passing]
         oldest = min((e.t_grab for e in self._episodes), default=self.clock) - 10.0
         self._hits = [h for h in self._hits if h.t >= oldest]
         self._losses = [x for x in self._losses if x.t >= oldest]
