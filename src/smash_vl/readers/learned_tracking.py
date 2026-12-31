@@ -202,10 +202,15 @@ def _onnxruntime_backend(data: bytes, threads: int | None) -> Backend:
 
 
 class LearnedDetector:
-    """A network with its decoding: `fighters(picture)` and `stage(picture)` in canonical pixels."""
+    """A network with its decoding: `fighters(picture)` and `stage(picture)` in canonical pixels.
+
+    The last picture is remembered with its answer. One model that serves as both the fighter and the
+    stage detector therefore runs once per picture.
+    """
 
     def __init__(self, backend: Backend, meta: ModelMeta, *, min_score: float = 0.3, version: str = "learned"):
         self.backend, self.meta, self.min_score, self.version = backend, meta, min_score, version
+        self._last: tuple[np.ndarray, np.ndarray, list[Detection]] | None = None  # picture, some pixels, answer
 
     @classmethod
     def from_onnx(
@@ -230,7 +235,12 @@ class LearnedDetector:
         return cls(make(data, threads), meta, min_score=min_score, version=f"learned-{digest[:12]}")
 
     def detect(self, picture: np.ndarray) -> list[Detection]:
-        return decode_maps(self.backend(preprocess(picture, self.meta)), self.meta, min_score=self.min_score)
+        # The same array may hold another picture by now, if a caller reuses its buffer: compare some pixels.
+        some = picture[::16, ::16]
+        if self._last is None or self._last[0] is not picture or not np.array_equal(self._last[1], some):
+            maps = self.backend(preprocess(picture, self.meta))
+            self._last = picture, some.copy(), decode_maps(maps, self.meta, min_score=self.min_score)
+        return list(self._last[2])
 
     def fighters(self, picture: np.ndarray) -> list[MarkerDetection]:
         return body_markers(self.detect(picture))
@@ -247,18 +257,24 @@ def body_markers(found: Iterable[Detection]) -> list[MarkerDetection]:
     ]
 
 
+def _best_ledges(found: Iterable[Detection]) -> dict[Side, Detection]:
+    best: dict[Side, Detection] = {}
+    for d in found:
+        side = LEDGE_NAMES.get(d.name)
+        if side and (side not in best or d.score > best[side].score):
+            best[side] = d
+    return best
+
+
 def stage_from_ledges(
     found: Iterable[Detection], *, min_width: float = 300.0, max_slope: float = 0.08
 ) -> StageGeometry:
     """The stage between the best left and the best right ledge.
 
     With one ledge the width is not known, and nothing here can be relative to it: `unknown`.
+    `HybridStageTracker` remembers the width, and then goes on with `stage_from_one_ledge`.
     """
-    best: dict[str, Detection] = {}
-    for d in found:
-        side = LEDGE_NAMES.get(d.name)
-        if side and (side not in best or d.score > best[side].score):
-            best[side] = d
+    best = _best_ledges(found)
     if len(best) < 2:
         return StageGeometry.unknown("only one ledge detected" if best else "no ledge detected")
     left, right = best["left"], best["right"]
@@ -269,6 +285,23 @@ def stage_from_ledges(
     return StageGeometry(
         (left.x, left.y), (right.x, right.y), 0.5 * (left.y + right.y), width, confidence, "ok",
         why="both ledges detected",
+    )  # fmt: skip
+
+
+def stage_from_one_ledge(
+    side: Side, ledge: Detection, width: float, *, extrapolated_s: float, confidence: float, why: str
+) -> StageGeometry:
+    """The stage from its only ledge in view, exactly where it was detected, and a width known from elsewhere.
+
+    A place near this ledge hardly depends on the width: an error of 10% there moves a hanging fighter,
+    some 0.03 stage widths away, by 0.003.
+    """
+    here = (ledge.x, ledge.y)
+    there = (ledge.x + width if side == "left" else ledge.x - width, ledge.y)
+    left, right = (here, there) if side == "left" else (there, here)
+    return StageGeometry(
+        left, right, ledge.y, width, round(min(1.0, confidence), 4), "ok",
+        visible=(side == "left", side == "right"), extrapolated_s=round(extrapolated_s, 3), why=why,
     )  # fmt: skip
 
 
@@ -345,6 +378,7 @@ class HybridFighterTracker:
         self._doubt = False  # the two have touched since they were last told apart
         self._evidence: deque[float] = deque(maxlen=need)
         self._last_t: float | None = None
+        self._swapped = self.tags.swapped
 
     def push(
         self,
@@ -359,6 +393,12 @@ class HybridFighterTracker:
         """Advance by one distinct picture, like `FighterTracker.push`. `found` replaces the tag reader only."""
         stage = stage or StageGeometry.unknown()
         out = self.tags.push(t, picture, stage, motion=motion, width_px=width_px, found=found)
+        if self.tags.swapped != self._swapped:
+            # The HUD has shown that the names were the wrong way round. What was learned went with them.
+            self._swapped = self.tags.swapped
+            self._who = {side: _Identity() for side in SIDES}
+            self._doubt = False
+            self._evidence.clear()
         dt = 0.0 if self._last_t is None else t - self._last_t
         self._last_t = t
         for who in self._who.values():
@@ -606,24 +646,93 @@ class HybridFighterTracker:
 
 
 class HybridStageTracker:
-    """`StageLedgeTracker`, and detected ledges where it has no answer. For `observe_tracking`."""
+    """`StageLedgeTracker`, and detected ledges where it has no answer. For `observe_tracking`.
 
-    def __init__(self, detect: Callable[[np.ndarray], StageGeometry], deck: StageLedgeTracker | None = None, *, version: str = "learned"):  # fmt: skip
+    `detect` gives the `Detection`s of a picture, or a finished `StageGeometry`.
+
+    At close zoom, as at most ledge hangs, the other ledge is out of view. The stage width is therefore
+    remembered from the last picture with both ledges, and zoomed along with the camera. One detected
+    ledge of at least `min_single` then gives the stage, with the hidden ledge `visible` false and
+    `extrapolated_s` since both were last seen. After `carry_s`, or before both were ever seen, a
+    `usual_width` takes its place, at a much lower confidence. It is wider than most full views, for the
+    camera is closer when a ledge is out of view.
+    """
+
+    WIDTHS = (300.0, 1600.0)
+
+    def __init__(
+        self,
+        detect: Callable[[np.ndarray], StageGeometry | Iterable[Detection]],
+        deck: StageLedgeTracker | None = None,
+        *,
+        version: str = "learned",
+        min_single: float = 0.35,
+        carry_s: float = 15.0,
+        usual_width: float = 1100.0,
+        settle_s: float = 1.0,
+    ):
         self.detect = detect
         self.deck = deck or StageLedgeTracker()
         self.version = f"{STAGE_VERSION}+{version}"
+        self.min_single, self.carry_s = min_single, carry_s
+        self.usual_width, self.settle_s = usual_width, settle_s
         self._width: float | None = None
+        self._carried: float | None = None  # stage width in the present picture
+        self._full_t: float | None = None  # when both ledges were last seen
+        self._start_t: float | None = None
 
     def push(self, t: float, picture: np.ndarray) -> StageGeometry:
+        self._start_t = t if self._start_t is None else self._start_t
         geometry = self.deck.push(t, picture)
         self._width = self.deck.width_px
-        if geometry.status != "ok":
-            found = self.detect(picture)
-            if found.status == "ok":
-                self._width = found.stage_width_px
-                return found
-            geometry = replace(geometry, why=f"{geometry.why}; {found.why}")
-        return geometry
+        if self._carried is not None and self.motion is not None:
+            self._carried = float(np.clip(self._carried * float(self.motion[0, 0]), *self.WIDTHS))
+        if geometry.status == "ok":
+            self._remember(t - geometry.extrapolated_s, geometry.stage_width_px, 1.0)
+            return geometry
+        answer = self.detect(picture)
+        if isinstance(answer, StageGeometry):
+            found, single = answer, None
+        else:
+            answer = list(answer)
+            found, single = stage_from_ledges(answer), self._single(t, answer)
+        if found.status == "ok":
+            self._remember(t, found.stage_width_px, 0.5)
+        elif single is not None:
+            found = single
+        else:
+            return replace(geometry, why=f"{geometry.why}; {found.why}")
+        self._width = found.stage_width_px
+        return found
+
+    def _remember(self, seen_t: float, width: float, rate: float) -> None:
+        """Both ledges were seen: smooth over the jitter of the detector, but not over a jump."""
+        before, width = self._carried, float(np.clip(width, *self.WIDTHS))
+        jump = before is None or abs(width / before - 1.0) > 0.15
+        self._carried = width if jump else before + rate * (width - before)
+        self._full_t = seen_t
+
+    def _single(self, t: float, answer: Iterable[Detection]) -> StageGeometry | None:
+        best = _best_ledges(answer)
+        if len(best) != 1:
+            return None
+        ((side, ledge),) = best.items()
+        if ledge.score < self.min_single:
+            return None
+        away = t - (self._start_t if self._full_t is None else self._full_t)
+        known = self._full_t is not None and away <= self.carry_s
+        width = self._carried if known else self.usual_width
+        if not known or away > self.settle_s:
+            # The other ledge is not in the picture, so the stage reaches at least to its border.
+            width = max(width, SCREEN[0] - ledge.x if side == "left" else ledge.x)
+        width = float(np.clip(width, *self.WIDTHS))
+        if known:
+            self._carried = width
+        return stage_from_one_ledge(
+            side, ledge, width, extrapolated_s=away,
+            confidence=ledge.score * (0.8 * math.exp(-away / 10.0) if known else 0.15),
+            why=f"single ledge + {'carried' if known else 'usual'} width",
+        )  # fmt: skip
 
     @property
     def motion(self) -> np.ndarray | None:
@@ -659,7 +768,7 @@ class HybridTrackingReader:
         self.fighter_tracker = (
             HybridFighterTracker(fighters.fighters, version=fighters.version, **options) if fighters else None
         )
-        self.stage_tracker = HybridStageTracker(stage.stage, version=stage.version) if stage else None
+        self.stage_tracker = HybridStageTracker(stage.detect, version=stage.version) if stage else None
 
     def observe(
         self, frames: Iterable[tuple[int, float, np.ndarray]], *, source_id: str | None = None

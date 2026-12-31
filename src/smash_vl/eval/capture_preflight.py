@@ -40,7 +40,16 @@ from smash_vl.eval.stage_camera import StageCamera, StageMap, similarity_camera
 from smash_vl.readers.damage import DamageReader, observe_damage
 from smash_vl.readers.localize import LocalizationResult, localize_video
 from smash_vl.readers.timer import TimerReader, observe_timer
-from smash_vl.readers.tracking import MARKER_HSV, SCREEN, SIDES, Side, _colour_mask, _in_hud, observe_tracking
+from smash_vl.readers.tracking import (
+    HUD_LINE,
+    SCREEN,
+    SIDES,
+    FighterTracker,
+    Side,
+    hud_colours,
+    observe_tracking,
+    port_tags,
+)
 
 PREFLIGHT_VERSION = "capture-preflight-v2"
 FPS = 60.0
@@ -190,54 +199,8 @@ def _seats(state_rows: Iterable[StateRow]) -> dict[int, list[StateRow]]:
 # ------------------------------------------------------------------------------- tags
 
 
-def port_tags(picture: np.ndarray) -> list[tuple[Side, float, float]]:
-    """`(side, x, y)` of the triangle tip under every coloured `P1` or `P2` on a canonical picture.
-
-    A player without a name gets these coloured letters. The classical tag reader looks for the
-    white letters of a name, so it takes such a tag for scenery. This check needs both the triangle
-    and the letters in the player's colour, so it is strict: what it gives can serve as truth.
-    """
-    hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV)
-    out: list[tuple[Side, float, float]] = []
-    for side in SIDES:
-        mask = _colour_mask(hsv, MARKER_HSV[side])
-        for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
-            x, y, w, h = cv2.boundingRect(contour)
-            middle, tip = x + w / 2, y + h
-            if not (12 <= w <= 20 and 6 <= h <= 12) or tip < 40 or _in_hud(middle, tip - h / 2):
-                continue
-            blob = mask[y:tip, x : x + w] > 0
-            yy, xx = np.mgrid[0:h, 0:w] + 0.5
-            ideal = np.abs(xx - w / 2) <= w / 2 * (1 - yy / h) + 0.8
-            if (blob & ideal).sum() < 0.6 * (blob | ideal).sum():
-                continue
-            left = max(0, round(middle) - 18)
-            letters = mask[tip - 37 : tip - 14, left : round(middle) + 18] > 0
-            around = mask[max(0, tip - 46) : tip - 11, max(0, left - 10) : round(middle) + 28] > 0
-            if letters.mean() >= 0.35 and around.sum() - letters.sum() <= 0.25 * letters.sum():
-                out.append((side, middle, float(tip)))
-    return out
-
-
-# The thin line under each fighter's percentage has the player's colour. Canonical `x, y, w, h`.
-HUD_LINE: dict[Side, tuple[int, int, int, int]] = {"left": (395, 667, 75, 3), "right": (888, 667, 75, 3)}
 # `port_tags` and the classical reader call red `left` and blue `right`, the usual order.
 SIDE_OF_COLOUR: dict[str, Side] = {"red": "left", "blue": "right"}
-
-
-def hud_colours(picture: np.ndarray) -> dict[Side, str | None]:
-    """The player colour of each HUD panel on a canonical picture; `None` where it is not clearly red or blue."""
-    out: dict[Side, str | None] = {}
-    for side, (x, y, w, h) in HUD_LINE.items():
-        hue, full, bright = np.moveaxis(cv2.cvtColor(picture[y : y + h, x : x + w], cv2.COLOR_BGR2HSV), 2, 0)
-        strong = (full > 120) & (bright > 90)
-        share = {
-            "red": float((strong & ((hue >= 170) | (hue <= 6))).mean()),
-            "blue": float((strong & (hue >= 99) & (hue <= 116)).mean()),
-        }
-        best = max(share, key=share.get)
-        out[side] = best if share[best] >= 0.8 and sum(share.values()) - share[best] <= 0.1 else None
-    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -1684,7 +1647,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         sides = tag_sides(track)
 
         def tracked() -> list[Any]:
-            return [r for r in observe_tracking(iter_frames(args.video), hud.geometry) if r.frame % args.every == 0]
+            # By colour, like `port_tags`: `sides` moves both to their HUD side later.
+            by_colour = FighterTracker(read_hud_sides=False)
+            rows = observe_tracking(iter_frames(args.video), hud.geometry, fighter_tracker=by_colour)
+            return [r for r in rows if r.frame % args.every == 0]
 
         reader = tracked() if args.tracker else None
         source, track = choose_tags(track, tracked if reader is None else lambda: reader, style_tags)

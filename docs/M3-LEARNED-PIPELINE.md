@@ -181,7 +181,17 @@ The network finds bodies without names. With its tag hidden, P1 looks like P2, a
 
 The confidence of these rows is the score of the network, **not** a calibrated chance of being right. The colour margin (0.15) was set on drawn scenes. Both need real footage.
 
-With only one ledge detected the stage stays `unknown`, because its width is not known.
+### One ledge in view
+
+At close zoom the other ledge is mostly out of view, and that is where hangs happen. `HybridStageTracker` therefore remembers the stage width from the last picture with both ledges, and zooms it along with the camera. One ledge with a score of at least 0.35 then gives the stage:
+
+- The visible ledge stays exactly where it was detected. The other one is placed one width away, with `visible` false and `extrapolated_s` since both were last seen.
+- After 1 s, the hidden ledge is no longer placed inside the picture: the stage reaches at least to the border.
+- After 15 s, or before both ledges were ever seen, a usual width of 1100 px takes its place, at a much lower confidence. `why` says `usual width`.
+
+The remembered width can be some 25% off after several seconds of zooming. Close to the visible ledge this hardly matters: a hanging fighter is about 0.03 stage widths away from it. **Far from it, `stage_rel_x` is only a rough number.** `stage_from_ledges` alone still answers `unknown` for one ledge.
+
+One model for both fighters and ledges runs once per picture, not twice.
 
 ### Licence
 

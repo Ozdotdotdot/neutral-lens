@@ -2,8 +2,9 @@
 
 Three cues need no character sprites and no game assets:
 
-- the small red (P1) or blue (P2) triangle below each fighter's name tag, and the coloured
-  ring of the magnifying bubble that replaces it when a fighter leaves the screen;
+- the small red (P1) or blue (P2) triangle below each fighter's name tag, or below a `P1` or `P2`
+  where there is no name, and the coloured ring of the magnifying bubble that replaces it when a
+  fighter leaves the screen;
 - what the fighter below a visible tag looks like, learned online. The game hides both tags when
   the camera is close; the body is then followed for up to three seconds;
 - the main stage deck: the longest straight horizontal edge, whose two ends are the ledges.
@@ -22,7 +23,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Literal
 
 import cv2
@@ -35,7 +36,7 @@ from smash_vl.schema import Observation
 cv2.setNumThreads(1)
 
 STAGE_VERSION = "stage-ledges-v2"
-FIGHTER_VERSION = "fighter-marker-body-v2"
+FIGHTER_VERSION = "fighter-marker-body-v3"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 SCREEN = (1280, 720)
@@ -52,6 +53,9 @@ RING_HSV: dict[Side, list[tuple[tuple[int, int, int], tuple[int, int, int]]]] = 
 }
 # HUD boxes `x, y, w, h`: portraits, damage, series icon, broadcast name bar and clock.
 HUD_BOXES = [(255, 585, 235, 135), (745, 585, 235, 135), (585, 620, 112, 90), (185, 0, 1080, 70)]
+# The thin line under each fighter's percentage has the player's colour. Canonical `x, y, w, h`.
+HUD_LINE: dict[Side, tuple[int, int, int, int]] = {"left": (395, 667, 75, 3), "right": (888, 667, 75, 3)}
+PORT_TAG = "port_tag"  # `MarkerDetection.source` of a tag that says P1 or P2 instead of a name
 
 
 # ----------------------------------------------------------------------------- stage
@@ -858,11 +862,67 @@ def _label_score(picture: np.ndarray, x: float, tip: float) -> float:
     return best
 
 
+def _is_port_tag(mask: np.ndarray, x: int, y: int, w: int, h: int) -> bool:
+    """Is this blob of a player's colour the triangle under a `P1` or `P2` of the same colour?
+
+    It needs both the triangle and the letters in the player's colour, so it is strict: scenery that
+    passes for the white letters of a name does not pass here.
+    """
+    middle, tip = x + w / 2, y + h
+    if not (12 <= w <= 20 and 6 <= h <= 12) or tip < 40 or _in_hud(middle, tip - h / 2):
+        return False
+    blob = mask[y:tip, x : x + w] > 0
+    yy, xx = np.mgrid[0:h, 0:w] + 0.5
+    ideal = np.abs(xx - w / 2) <= w / 2 * (1 - yy / h) + 0.8
+    if (blob & ideal).sum() < 0.6 * (blob | ideal).sum():
+        return False
+    left = max(0, round(middle) - 18)
+    letters = mask[tip - 37 : tip - 14, left : round(middle) + 18] > 0
+    around = mask[max(0, tip - 46) : tip - 11, max(0, left - 10) : round(middle) + 28] > 0
+    return bool(letters.mean() >= 0.35 and around.sum() - letters.sum() <= 0.25 * letters.sum())
+
+
+def port_tags(picture: np.ndarray) -> list[tuple[Side, float, float]]:
+    """`(side, x, y)` of the triangle tip under every coloured `P1` or `P2` on a canonical picture.
+
+    A player without a name gets these coloured letters. `side` goes by colour: red is `left`.
+    """
+    hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV)
+    out: list[tuple[Side, float, float]] = []
+    for side in SIDES:
+        mask = _colour_mask(hsv, MARKER_HSV[side])
+        for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, w, h = cv2.boundingRect(contour)
+            if _is_port_tag(mask, x, y, w, h):
+                out.append((side, x + w / 2, float(y + h)))
+    return out
+
+
+def hud_colours(picture: np.ndarray) -> dict[Side, str | None]:
+    """The player colour of each HUD panel on a canonical picture; `None` where it is not clearly red or blue.
+
+    Only the line under the percentage counts. The rest of a panel proves nothing: the digits turn
+    red with damage, and the portrait has the colours of the character.
+    """
+    out: dict[Side, str | None] = {}
+    for side, (x, y, w, h) in HUD_LINE.items():
+        hue, full, bright = np.moveaxis(cv2.cvtColor(picture[y : y + h, x : x + w], cv2.COLOR_BGR2HSV), 2, 0)
+        strong = (full > 120) & (bright > 90)
+        share = {
+            "red": float((strong & ((hue >= 170) | (hue <= 6))).mean()),
+            "blue": float((strong & (hue >= 99) & (hue <= 116)).mean()),
+        }
+        best = max(share, key=share.get)
+        out[side] = best if share[best] >= 0.8 and sum(share.values()) - share[best] <= 0.1 else None
+    return out
+
+
 def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape: float = 0.6) -> list[MarkerDetection]:
     """Downward player-coloured triangles, about 7 to 26 px wide on the canonical plane.
 
     `min_shape` is the overlap with an ideal triangle. With clear letters above, a worse
-    overlap is enough: compression and effects eat into a shape this small.
+    overlap is enough: compression and effects eat into a shape this small. A `P1` or `P2` in the
+    player's colour is as good as a name, and marked by `source`.
     """
     hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV) if hsv is None else hsv
     out: list[MarkerDetection] = []
@@ -882,10 +942,13 @@ def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape
             if shape < 0.75 * min_shape:
                 continue
             cx = x + bw / 2
-            label = _label_score(picture, cx, y + bh)
+            port = _is_port_tag(mask, x, y, bw, bh)
+            label = 1.0 if port else _label_score(picture, cx, y + bh)
             if shape < min_shape and label < 0.5:
                 continue
-            out.append(MarkerDetection(cx, float(y + bh), side, "tag", 0.4 * shape + 0.6 * label, label, float(bw)))
+            source = PORT_TAG if port else "marker"
+            quality = 0.4 * shape + 0.6 * label
+            out.append(MarkerDetection(cx, float(y + bh), side, "tag", quality, label, float(bw), source))
     return out
 
 
@@ -1121,7 +1184,15 @@ def _body_confidence(cues: np.ndarray, unseen: float) -> float:
 
 
 class FighterTracker:
-    """Follows P1 (`left`) and P2 (`right`) by marker colour, position, and motion.
+    """Follows the fighters of the left and the right HUD panel by marker colour, position, and motion.
+
+    P1 is red and usually has the left panel. The game may give it to P2 blue instead, so the colour of
+    the line in each panel decides, once both say so in `need_hud` pictures without a contradiction
+    (`read_hud_sides`). Until then, and where the lines are not clearly red and blue, red is `left`.
+    After such a change both tracks start anew, for they were kept under the wrong names.
+
+    A colour whose tag says `P1` or `P2` has no name to show. Once that is clear, white letters above
+    a blob of this colour are scenery, and count no more.
 
     Colour alone names the player, so two crossing fighters cannot swap. Motion picks the
     right one among several blobs of the same colour, and decides how long a lost fighter
@@ -1151,6 +1222,8 @@ class FighterTracker:
         min_body_confidence: float = 0.85,
         min_match: float = 0.2,
         need_stage: bool = True,
+        read_hud_sides: bool = True,
+        need_hud: int = 8,
     ):
         self.need = need
         self.min_label = min_label
@@ -1166,6 +1239,12 @@ class FighterTracker:
         self.min_body_confidence = min_body_confidence
         self.min_match = min_match
         self.need_stage = need_stage
+        self.read_hud_sides = read_hud_sides
+        self.need_hud = need_hud
+        self.swapped = False  # blue has the left HUD panel
+        self._against = 0  # pictures since the HUD last agreed with `swapped`, in which it did not
+        self._port_seen: dict[Side, deque[bool]] = {side: deque(maxlen=8) for side in SIDES}  # by colour
+        self._port: dict[Side, bool] = dict.fromkeys(SIDES, False)
         self.relock_px: list[tuple[float, Side, float, float]] = []  # (t, side, error in stage widths, unseen s)
         self._bodies: dict[Side, _Body] = {side: _Body() for side in SIDES}
         self._width = 900.0  # a common stage width, until the stage has been seen
@@ -1178,13 +1257,35 @@ class FighterTracker:
 
     def detect(self, picture: np.ndarray) -> list[MarkerDetection]:
         hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV)
-        found = detect_tags(picture, hsv)
+        found = self._without_look_alikes(detect_tags(picture, hsv))
         if self.find_bubbles:
             named = {d.side for d in found if d.label >= self.min_label}
             missing = [side for side in SIDES if side not in named]
             if missing:
                 found += detect_bubbles(picture, hsv, sides=missing)
         return found
+
+    def _without_look_alikes(self, found: list[MarkerDetection]) -> list[MarkerDetection]:
+        """Takes the letters from tags that are no `P1` or `P2` where this colour is known to have one."""
+        for side in SIDES:
+            self._port_seen[side].append(any(d.source == PORT_TAG for d in found if d.side == side))
+            self._port[side] = self._port[side] or sum(self._port_seen[side]) >= 5
+        return [
+            replace(d, label=0.0, quality=d.quality - 0.6 * d.label) if self._port[d.side] and d.source != PORT_TAG else d
+            for d in found
+        ]
+
+    def _read_hud(self, picture: np.ndarray) -> None:
+        """Whose panel is on the left? Changes `swapped` only on clear and repeated evidence."""
+        colours = hud_colours(picture)
+        if set(colours.values()) != {"red", "blue"}:
+            return
+        self._against = self._against + 1 if (colours["left"] == "blue") != self.swapped else 0
+        if self._against >= self.need_hud:
+            self.swapped, self._against = not self.swapped, 0
+            self._tracks = {side: _Track(segment=track.segment) for side, track in self._tracks.items()}
+            self._bodies = {side: _Body() for side in SIDES}
+            self._merged_t = None
 
     def _gate(self, track: _Track) -> float:
         return float(np.clip(4.0 * math.sqrt(track.filter.spread), *self.gate_px))
@@ -1202,10 +1303,17 @@ class FighterTracker:
         """Advance by one distinct picture. A side that was not seen maps to `(None, meta)`.
 
         `motion` and `width_px` come from the stage tracker: how the plane of the fighters moved
-        since the last picture, and the stage width, which sets the size of a body.
+        since the last picture, and the stage width, which sets the size of a body. The markers in
+        `found` keep the side they come with; those found here get theirs from colour and HUD.
         """
         stage = stage or StageGeometry.unknown()
-        out = self.update(t, self.detect(picture) if found is None else found, stage)
+        if found is None:
+            if self.read_hud_sides:
+                self._read_hud(picture)
+            found = self.detect(picture)
+            if self.swapped:
+                found = [replace(d, side="right" if d.side == "left" else "left") for d in found]
+        out = self.update(t, found, stage)
         if self.follow_bodies:
             self._width = width_px or self._width
             self._follow_bodies(t, picture, stage, motion, self._width, out)

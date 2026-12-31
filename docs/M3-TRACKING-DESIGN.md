@@ -45,6 +45,10 @@ frames ─ canonical 1280×720 picture ─┬─ StageLedgeTracker ─ StageGeom
 3. **Letter layout:** white strokes 21–31 px above the tip, clean rows above and below, at least two groups of columns. The text is not read. This is what separates tags from fire, water, and hit effects.
 4. A new track needs 3 pictures in a row with letters and a triangle 9–20 px wide. A bare triangle may only continue a track, close to the prediction, for at most 0.15 s after the last picture with letters.
 
+**Tags without a name (v3).** A player without a name gets a `P1` or `P2` in the player's colour instead of white letters. Such a tag needs both the triangle and the coloured letters, so it is strict, and it counts as a full label. Once a colour has shown one in 5 of 8 pictures, white letters above a blob of that colour are scenery and count no more. On two DEV replays nine in ten "certain" blue tags had been scenery: crystals, platform trim, and waterfalls.
+
+**Whose side (v3).** Red is `left` and blue is `right`, unless the HUD says otherwise. The thin line under each percentage has the player's colour. When both lines are clear and say that blue has the left panel, in 8 pictures without a contradiction, the sides are exchanged and both tracks start anew. Nothing else in the panels is used: the digits turn red with damage, and the portrait has the character's colours. `FighterTracker(read_hud_sides=False)` goes by colour alone, as the capture preflight needs.
+
 ### 2.2 Off-screen bubbles
 
 Thin player-coloured rings, radius 34–58 px, within 112 px of the border. At least 60 % of the circle must be covered, and rings filled with their own colour are rejected. Such rows say `offscreen: true` and have no stage-relative position.
