@@ -188,6 +188,42 @@ def test_tags_are_told_from_look_alikes():
         assert abs(d.x - x) <= 2 and abs(d.y - y) <= 2
 
 
+def test_blue_scenery_and_coloured_glow_are_rejected_as_tags():
+    """Pale cyan crystals, clustered blue scenery, vertical slivers, and orange glows must not pass as blue tags."""
+    img = Camera().view()
+    # Real isolated royal-blue tag with white letters, sitting above a same-colour blue fighter body (must be kept).
+    draw_tag(img, 300, 300, BLUE, "Bo7")
+    cv2.rectangle(img, (280, 306), (320, 398), BLUE, -1)
+    # 1. Pale cyan crystal (H~103, S~145) with white specks above it.
+    cyan = (205, 175, 90)
+    draw_tag(img, 500, 300, cyan, "Bo7")
+    # 2. Royal-blue triangle flanked by a surrounding blue scenery cluster.
+    draw_tag(img, 700, 300, BLUE, "Bo7")
+    cv2.rectangle(img, (682, 292), (690, 300), BLUE, -1)
+    cv2.rectangle(img, (710, 292), (718, 300), BLUE, -1)
+    # 3. Royal-blue triangle below bright orange/yellow glowing bars (high chroma, not white letters).
+    x, y = 900, 300
+    cv2.fillPoly(img, [np.int32([[x - 7, y - 8], [x + 7, y - 8], [x, y]])], BLUE)
+    cv2.rectangle(img, (x - 24, y - 35), (x + 24, y - 16), (30, 30, 30), -1)
+    for lx in range(x - 18, x + 18, 6):
+        cv2.rectangle(img, (lx, y - 30), (lx + 3, y - 22), (100, 200, 255), -1)
+    # 4. Tall vertical royal-blue sliver (aspect < 1.0) with white text above.
+    cv2.rectangle(img, (1080 - 40, 300 - 42), (1080 + 40, 300 - 14), (40, 40, 40), -1)
+    cv2.putText(img, "Bo7", (1065, 280), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1, cv2.LINE_AA)
+    cv2.fillPoly(img, [np.int32([[1076, 286], [1084, 286], [1080, 300]])], BLUE)
+
+    found = [d for d in detect_tags(img) if d.side == "right" and d.label >= 0.35]
+    assert len(found) == 1
+    assert abs(found[0].x - 300) <= 2 and abs(found[0].y - 300) <= 2
+
+    # 5. A single-frame distant tag (160 px from a reported body) must not bypass `need` via bridging.
+    tracker = FighterTracker(follow_bodies=False)
+    tracker.note_body(0.0, "left", 600.0, 300.0, 1400.0)
+    far_tag = MarkerDetection(440.0, 300.0, "left", "tag", 0.9, 0.9, 14.0)
+    out = tracker.update(1 / 15, [far_tag])
+    assert out["left"][0] is None
+
+
 def test_tags_at_the_picture_border():
     for x, y in ((60, 9), (60, 40), (3, 300), (1277, 300), (100, 719)):
         img = Camera().view()

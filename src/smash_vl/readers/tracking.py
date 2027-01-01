@@ -857,8 +857,10 @@ def _label_score(picture: np.ndarray, x: float, tip: float) -> float:
     y0 = int(tip) - 43
     if x1 - x0 < 30 or y0 < -20 or y0 + 32 > picture.shape[0]:
         return 0.0
-    strip = picture[max(0, y0) : y0 + 32, x0:x1].min(axis=2)
-    ink = cv2.morphologyEx(strip, cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8)) >= 45
+    patch = picture[max(0, y0) : y0 + 32, x0:x1]
+    strip = patch.min(axis=2)
+    # Real tag letters are white (low chroma); glowing coloured stage lights are not.
+    ink = (cv2.morphologyEx(strip, cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8)) >= 45) & (patch.max(axis=2) - strip <= 80)
     if y0 < 0:  # A tag at the upper border: what is cut off counts as clean.
         ink = np.pad(ink, ((-y0, 0), (0, 0)))
     rows = ink.mean(axis=1)
@@ -939,13 +941,14 @@ def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape
     player's colour is as good as a name, and marked by `source`.
     """
     hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV) if hsv is None else hsv
+    h, w = picture.shape[:2]
     out: list[MarkerDetection] = []
     for side in SIDES:
         mask = _colour_mask(hsv, MARKER_HSV[side])
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for contour in contours:
             x, y, bw, bh = cv2.boundingRect(contour)
-            if not (7 <= bw <= 26 and 4 <= bh <= 16) or _in_hud(x + bw / 2, y + bh / 2):
+            if not (8 <= bw <= 26 and 4 <= bh <= 16 and 1.0 <= bw / bh <= 2.6) or _in_hud(x + bw / 2, y + bh / 2):
                 continue
             blob = mask[y : y + bh, x : x + bw] > 0
             if blob.sum() < 22:
@@ -957,6 +960,26 @@ def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape
                 continue
             cx = x + bw / 2
             port = _is_port_tag(mask, x, y, bw, bh)
+            if not port:
+                # Blue scenery/crystals are paler cyan (H~102-104, S~135-165) than real P2 blue (H~104-108, S~185-215).
+                if side == "right":
+                    tri_hsv = hsv[y : y + bh, x : x + bw][blob]
+                    if float(np.median(tri_hsv[:, 0])) < 104.0 or float(np.median(tri_hsv[:, 1])) < 170.0:
+                        continue
+                # A real name-tag triangle sits isolated beside its flanks and below its dark bar
+                # (never check far below the tip, where a same-colour fighter head/body starts).
+                oy0, oy1 = max(0, y - 4), min(h, y + bh + 2)
+                ox0, ox1 = max(0, x - 12), min(w, x + bw + 12)
+                iy0, iy1 = max(oy0, y - 2), min(oy1, y + bh + 2)
+                ix0, ix1 = max(ox0, x - 2), min(ox1, x + bw + 2)
+                inner = int((mask[iy0:iy1, ix0:ix1] > 0).sum())
+                surr = int((mask[oy0:oy1, ox0:ox1] > 0).sum()) - inner
+                if surr >= 18 and surr > 0.35 * max(inner, 1):
+                    continue
+                by0, by1 = max(0, y + bh - 35), max(0, y + bh - 14)
+                bx0, bx1 = max(0, int(cx) - 24), min(w, int(cx) + 25)
+                if by1 > by0 and bx1 > bx0 and float((mask[by0:by1, bx0:bx1] > 0).mean()) > 0.12:
+                    continue
             label = 1.0 if port else _label_score(picture, cx, y + bh)
             if shape < min_shape and label < 0.5:
                 continue
@@ -1928,7 +1951,8 @@ class FighterTracker:
         # in silence does not count: it may sit on the very scenery that looks like a tag.
         body = self._bodies[side]
         reported = body.pos is not None and body.shown_t is not None and t - body.shown_t <= 0.15
-        bridged = d.kind == "tag" and reported and math.dist(body.pos, (d.x, d.y)) <= 0.15 * self._width
+        bridge_px = 0.15 * self._width if d.source == PORT_TAG else min(0.08 * self._width, 90.0)
+        bridged = d.kind == "tag" and reported and math.dist(body.pos, (d.x, d.y)) <= bridge_px
         if bridged and d.label >= self.min_label:
             need = 1
         if len(track.pending) < need:
