@@ -1,0 +1,555 @@
+"""The `mgpt_py.MatchEnv` physics engine as the `SimulatorBackend` of the closed loop (Pillar 2).
+
+    backend = MgptMatchEnvBackend.from_matchup("marth", "robot")
+    result = ClosedLoopReconstructor(backend).reconstruct(proposals, observations, seats=(0, 1))
+
+The engine is not part of this repository. It is imported in `from_matchup` only, so everything else
+here works without it. Four things about it are easy to get wrong, and decide how this file looks:
+
+- `take_state` copies the fight, and not the scorekeeper beside it. Stocks in `info`, the step count, and
+  `done` keep what happened in branches that were given up since. So the stocks are counted here and
+  saved with each snapshot, and `restore` resets the scorekeeper before it copies the fight.
+- `take_state` copies one environment into *all* of the target's, so each snapshot needs a `MatchEnv`
+  of its own. They come from a pool, and go back when the verifier drops the snapshot.
+- After the last stock `step_inputs` raises. A search may well try an input that loses the match, so a
+  finished match stands still here instead.
+- GUARD_HOLD means that two shield buttons are held. It locks the shield: no roll, no dodge, and no jump
+  out of it. One shield button never sets it, so it is off unless asked for.
+
+Only Python and NumPy are used. Run `python -m smash_vl.m3.mgpt_backend --help` for the command line.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, get_args
+
+import numpy as np
+
+from smash_vl.eval.paired_ingest import DAMAGE_STATUS, STANDBY
+from smash_vl.m3.closed_loop_verifier import (
+    BackendError,
+    ClosedLoopReconstructor,
+    FighterFrame,
+    JointAction,
+    ReconstructionResult,
+    SimAction,
+    SimFrame,
+    VerifierConfig,
+    VideoObservationFrame,
+)
+from smash_vl.m3.eval_m3 import DEAD_STATUS
+from smash_vl.m3.inverse_dynamics import (
+    BUTTON_BITS,
+    STICK_9,
+    ActionProposal,
+    ExtractConfig,
+    Tolerance,
+    coarse_state,
+    stick_to_9,
+    stick_to_xy,
+)
+from smash_vl.schema import read_jsonl, write_jsonl
+
+FORMAT = "neutral-lens-mgpt-closed-loop-v1"
+
+Side = Literal["left", "right"]
+CoordMode = Literal["world", "stage_relative"]
+SIDES: tuple[Side, ...] = get_args(Side)  # seat 0 is the left side of the HUD, as in `ActionProposal`
+COORD_MODES: tuple[str, ...] = get_args(CoordMode)
+
+ATTACK, SPECIAL, JUMP, GUARD, CATCH = 0x1, 0x2, 0x4, 0x8, 0x10
+TAP_JUMP = 0x8000  # a setting of the player, sent with every input: the stick jumps too
+GUARD_HOLD = 0x10000
+STICK_MAX = 127
+# A grab button sends both bits. Alone, CATCH is a jab in the engine, and no pad can send it.
+_PRESS = {"jump": JUMP, "attack": ATTACK, "special": SPECIAL, "shield": GUARD, "grab": CATCH | GUARD}
+
+# Places in the tuples of `info["fighters"]`, and the time left in hitstun in those of `info["values"]`.
+_X, _Y, _DAMAGE, _STATUS, _GROUNDED, _STOCKS, _REBIRTH, _NAME = 2, 3, 5, 6, 8, 10, 11, 16
+_HITSTUN = 0
+_KO_STATUS = frozenset((DEAD_STATUS, STANDBY))  # entering one of them costs a stock
+# Catching the ledge, hanging, and the ways up, until he stands. On the way to the ledge (0x75) and in the
+# later part of a ledge jump (0x7C, 0x7D) the engine has him in the air, and so has the telemetry's `situation`.
+_LEDGE_STATUS = frozenset(range(0x76, 0x7C))
+
+
+# ------------------------------------------------------------------------------- inputs
+
+
+def stick_byte(value: float) -> int:
+    """An axis of -1 to 1 as the engine's signed byte."""
+    if not math.isfinite(value):
+        raise ValueError(f"no such stick: {value}")
+    return round(min(1.0, max(-1.0, value)) * STICK_MAX)
+
+
+def pack_input(buttons: int, lstick_x: int = 0, lstick_y: int = 0, rstick_x: int = 0, rstick_y: int = 0) -> int:
+    """The engine's 8-byte input as one number: the buttons in the low half, then four signed bytes."""
+    sticks = (lstick_x, lstick_y, rstick_x, rstick_y)
+    if not 0 <= buttons < 1 << 32 or any(not -128 <= s < 128 for s in sticks):
+        raise ValueError(f"does not fit: {buttons:#x}, {sticks}")
+    return buttons | sum((s & 0xFF) << 32 + 8 * i for i, s in enumerate(sticks))
+
+
+def unpack_input(word: int) -> tuple[int, int, int, int, int]:
+    """The reverse of `pack_input`."""
+    word = int(word)
+    signed = [((word >> shift & 0xFF) ^ 0x80) - 0x80 for shift in (32, 40, 48, 56)]
+    return (word & 0xFFFFFFFF, *signed)  # type: ignore[return-value]
+
+
+def pack_discrete_action(
+    action: SimAction, *, stick_xy: Sequence[float] | None = None, guard_hold_bit: bool = False, tap_jump: bool = False
+) -> int:
+    """A `SimAction` as the engine's input. `stick_xy` gives the exact tilt, in place of a full one."""
+    buttons = TAP_JUMP if tap_jump else 0
+    for name in action.buttons:
+        buttons |= _PRESS[name]
+    if guard_hold_bit and "shield" in action.buttons:
+        buttons |= GUARD_HOLD
+    x, y = action.stick_xy if stick_xy is None else stick_xy
+    return pack_input(buttons, stick_byte(x), stick_byte(y))
+
+
+def unpack_action_word(word: int) -> SimAction:
+    """What `inverse_dynamics` would call this input. A grab button reads as shield and grab there, and here."""
+    buttons, x, y, _, _ = unpack_input(word)
+    zone = STICK_9[int(stick_to_9(stick_to_xy(np.array([x, y]))))]
+    return SimAction(zone, tuple(b for b, bits in BUTTON_BITS.items() if buttons & bits))
+
+
+# ------------------------------------------------------------------------------- config
+
+
+@dataclass(frozen=True, slots=True)
+class MgptBackendConfig:
+    """How the engine's match lines up with the video.
+
+    With `stage_relative`, x is -1 at the left ledge and +1 at the right one, and y is in stage widths with
+    down positive, as in `StageGeometry.relative`. Then `VerifierConfig.tolerance` must be given in these
+    units too: see `tolerance`. `world` is the better choice for a search, as the beam rounds places to whole
+    units to tell its members apart.
+    """
+
+    coord_mode: CoordMode = "world"
+    ledge_x: float = ExtractConfig().ledge_x  # half the width of the stage, in stage units
+    side_of_port: tuple[Side, Side] = ("left", "right")  # where port 0 and port 1 are on the HUD
+    seats: tuple[int, ...] = (0, 1)  # who is reconstructed, in the order of the actions. 0 is the left side.
+    guard_hold_bit: bool = False  # True locks every shield: no roll, dodge, or jump out of it
+    tap_jump: bool = False  # True if the players had it on, as the game's default is: the stick jumps too
+    rebirth_is_standby: bool = False  # `coarse_state` calls a fighter on the revival platform airborne
+    stocks: int = 3
+    max_steps: int = 25_198
+    start_path: str | None = None
+    unfinished: bool = False
+    max_snapshots: int = 512  # alive at once. See `snapshots_needed`.
+
+    def __post_init__(self) -> None:
+        if self.coord_mode not in COORD_MODES:
+            raise ValueError(f"coord_mode must be one of {COORD_MODES}, got {self.coord_mode!r}")
+        if not (math.isfinite(self.ledge_x) and self.ledge_x > 0):
+            raise ValueError("ledge_x must be positive")
+        if sorted(self.side_of_port) != sorted(SIDES):
+            raise ValueError(f"side_of_port must name both of {SIDES}, got {self.side_of_port!r}")
+        if not self.seats or len(set(self.seats)) != len(self.seats) or not set(self.seats) <= {0, 1}:
+            raise ValueError(f"seats must be distinct and 0 or 1, got {self.seats!r}")
+        if min(self.stocks, self.max_steps, self.max_snapshots) < 1:
+            raise ValueError("stocks, max_steps, and max_snapshots must be at least 1")
+
+    def port_of(self, seat: int) -> int:
+        return self.side_of_port.index(SIDES[seat])
+
+    def from_world(self, x: float, y: float) -> tuple[float, float]:
+        """Stage units with y up, as the engine has them, in the coordinates of the observations."""
+        return (x, y) if self.coord_mode == "world" else (x / self.ledge_x, -y / (2 * self.ledge_x))
+
+    def to_world(self, x: float, y: float) -> tuple[float, float]:
+        return (x, y) if self.coord_mode == "world" else (x * self.ledge_x, -y * 2 * self.ledge_x)
+
+    def tolerance(self, world: Tolerance = Tolerance()) -> Tolerance:
+        """A tolerance in stage units, in the coordinates of the observations."""
+        x, y = self.from_world(world.x, world.y)
+        return replace(world, x=x, y=abs(y))
+
+
+@dataclass(frozen=True, slots=True)
+class Placement:
+    """Where a fighter stands before the first frame, in the coordinates of the observations."""
+
+    x: float
+    y: float = 0.0
+    damage: float = 0.0
+    facing: float | None = None  # +1 or -1. `None` looks to the middle of the stage.
+    stocks: int | None = None  # `None` keeps what he has
+
+
+# ------------------------------------------------------------------------------ readout
+
+
+def engine_state(info: Mapping[str, Any], port: int, *, rebirth_is_standby: bool = False) -> str:
+    """The `CoarseState` of one port. `inverse_dynamics.coarse_state` decides, as for the training labels."""
+    row = info["fighters"][port]
+    status = int(row[_STATUS])
+    if rebirth_is_standby and row[_REBIRTH]:
+        return "dead_or_standby"
+    values = info.get("values")
+    hitstun = float(values[port][_HITSTUN]) if values is not None else float(status in DAMAGE_STATUS)
+    situation = 0 if row[_GROUNDED] else 1 if status in _LEDGE_STATUS else 2  # ground, ledge, air
+    return coarse_state(status, situation, hitstun)
+
+
+def info_to_sim_frame(
+    info: Mapping[str, Any], config: MgptBackendConfig = MgptBackendConfig(), *, stocks: Sequence[int] | None = None, fighters: int | None = None
+) -> SimFrame:
+    """`MatchEnv.info(0)` as one `FighterFrame` per seat of `config`, or for the first `fighters` of them.
+
+    `stocks` are by port. Without them those of `info` are taken, which are wrong after a `take_state`.
+    """
+    out = []
+    for seat in config.seats[:fighters]:
+        port = config.port_of(seat)
+        row = info["fighters"][port]
+        x, y = config.from_world(float(row[_X]), float(row[_Y]))
+        state = engine_state(info, port, rebirth_is_standby=config.rebirth_is_standby)
+        out.append(FighterFrame(x, y, state, float(row[_DAMAGE]), int(row[_STOCKS] if stocks is None else stocks[port])))
+    return SimFrame(tuple(out))
+
+
+# ------------------------------------------------------------------------------ backend
+
+
+def snapshots_needed(config: VerifierConfig = VerifierConfig()) -> int:
+    """The most snapshots that `ClosedLoopReconstructor` holds at once.
+
+    The start, one before each frame that a window can reach back to or look ahead at, and those along
+    two tried sequences of a window: the next are taken before the last are dropped.
+    """
+    back, ahead = config.max_lookback_frames, config.horizon_frames
+    return 1 + (back + 4 * ahead) + 2 * (ahead + 1) + 2 * (back + ahead + 1)
+
+
+class _Pool:
+    """Environments of one match each, to keep a fight in. Made when needed, and used again."""
+
+    def __init__(self, make: Callable[[], Any], most: int) -> None:
+        self.make, self.most = make, most
+        self.free: list[Any] = []
+        self.made = 0
+
+    def take(self) -> Any:
+        if self.free:
+            return self.free.pop()
+        if self.made >= self.most:
+            raise BackendError(f"{self.most} snapshots are in use: release some, or raise max_snapshots (see snapshots_needed)")
+        env = self.make()
+        self.made += 1
+        return env
+
+
+@dataclass(slots=True, eq=False)
+class MgptSnapshot:
+    """One saved fight. Its environment goes back to the pool when nobody holds the snapshot any more."""
+
+    env: Any  # `None` once released
+    state_hash: int
+    stocks: tuple[int, int]  # by port
+    down: tuple[bool, bool]  # in a KO status, whose stock has been counted
+    last: dict[str, Any]  # the answer of `info`, for a match that is over
+    over: bool
+    pool: _Pool = field(repr=False)
+
+    def release(self) -> None:
+        env, self.env = self.env, None
+        if env is not None:
+            self.pool.free.append(env)
+
+    def __del__(self) -> None:
+        self.release()
+
+
+class MgptMatchEnvBackend:
+    """One `MatchEnv` of one match, for `ClosedLoopReconstructor`.
+
+    `make` returns another environment for the same fighters, to keep snapshots in. Two actions play the
+    `seats` of the config in their order. One action plays the first seat, and the opponent does nothing.
+    """
+
+    def __init__(self, env: Any, make: Callable[[], Any], config: MgptBackendConfig = MgptBackendConfig()) -> None:
+        self.config = config
+        self._env = env
+        self._pool = _Pool(make, config.max_snapshots)
+        self._words = np.zeros((1, 2), np.uint64)  # by port
+        self._packed: dict[SimAction, int] = {}
+        self._last = env.info(0)
+        self._over = bool(self._last["done"])
+        rows = self._last["fighters"]
+        self._stocks = (int(rows[0][_STOCKS]), int(rows[1][_STOCKS]))
+        self._down = self._in_ko()
+
+    @classmethod
+    def from_matchup(
+        cls, port0: str, port1: str, config: MgptBackendConfig = MgptBackendConfig(), *, seat_id: int | None = None, seed: int | None = None
+    ) -> MgptMatchEnvBackend:
+        """Start a match of two fighters, by the game's names (`marth`, `robot`, `captain`, ...) for port 0 and port 1.
+
+        `seat_id` is the engine's number of the pair. It is needed only if `mgpt_py` has no `seat_of`, and
+        then the engine's own names are checked against the two given.
+        """
+        import mgpt_py  # here and nowhere else: this repository works without the engine
+
+        if seat_id is None:
+            if not hasattr(mgpt_py, "seat_of"):
+                raise BackendError("this mgpt_py has no seat_of: give the engine's seat_id for the pair")
+            seat = int(mgpt_py.seat_of(port0, port1))
+        else:
+            seat = seat_id
+
+        def make() -> Any:
+            return mgpt_py.MatchEnv(
+                num_envs=1, threads=1, seats=[seat], stocks=config.stocks, max_steps=config.max_steps,
+                start_path=config.start_path, unfinished=config.unfinished,
+            )  # fmt: skip
+
+        env = make()
+        if seat_id is not None:
+            found = tuple(row[_NAME] for row in env.info(0)["fighters"])
+            if found != (port0, port1):
+                raise BackendError(f"seat_id {seat_id} is {found}, not {(port0, port1)}")
+        if seed is not None:
+            env.reset(seed)
+        return cls(env, make, config)
+
+    @property
+    def snapshots_made(self) -> int:
+        """Environments made for snapshots so far: the most that were alive at once."""
+        return self._pool.made
+
+    @property
+    def frame(self) -> SimFrame:
+        """The fighters as they are now."""
+        return self._read(len(self.config.seats))
+
+    def _in_ko(self) -> tuple[bool, bool]:
+        a, b = (int(row[_STATUS]) in _KO_STATUS for row in self._last["fighters"])
+        return a, b
+
+    def _read(self, fighters: int) -> SimFrame:
+        return info_to_sim_frame(self._last, self.config, stocks=self._stocks, fighters=fighters)
+
+    def snapshot(self) -> MgptSnapshot:
+        slot = self._pool.take()
+        slot.take_state(self._env, 0)
+        return MgptSnapshot(slot, self._env.state_hash(0), self._stocks, self._down, self._last, self._over, self._pool)
+
+    def release_snapshot(self, state: MgptSnapshot) -> None:
+        """Give the snapshot's environment back now. Dropping the last reference does the same."""
+        state.release()
+
+    def restore(self, state: MgptSnapshot) -> None:
+        if state.env is None:
+            raise BackendError("this snapshot was released")
+        # For the scorekeeper alone, see the top of this file. Everything that it does to the fight, random numbers
+        # included, is overwritten by the next line.
+        self._env.reset(0)
+        self._env.take_state(state.env, 0)
+        found = self._env.state_hash(0)
+        if found != state.state_hash:
+            raise BackendError(f"the restored fight has the hash {found:#x}, and the saved one {state.state_hash:#x}")
+        self._stocks, self._down, self._last, self._over = state.stocks, state.down, state.last, state.over
+
+    def step(self, action: JointAction | SimAction) -> SimFrame:
+        joint = (action,) if isinstance(action, SimAction) else tuple(action)
+        if not 1 <= len(joint) <= len(self.config.seats):
+            raise ValueError(f"got {len(joint)} actions for the seats {self.config.seats}")
+        if not self._over:
+            self._words[:] = self._word(SimAction())
+            for seat, one in zip(self.config.seats, joint):
+                self._words[0, self.config.port_of(seat)] = self._word(one)
+            self._env.step_inputs(self._words, 0.0, 0)
+            self._last, before = self._env.info(0), self._down
+            self._down = self._in_ko()
+            a, b = (max(0, n - (now and not was)) for n, now, was in zip(self._stocks, self._down, before))
+            self._stocks = a, b
+            self._over = bool(self._last["done"])
+        return self._read(len(joint))
+
+    def _word(self, action: SimAction) -> int:
+        if action not in self._packed:
+            self._packed[action] = pack_discrete_action(action, guard_hold_bit=self.config.guard_hold_bit, tap_jump=self.config.tap_jump)
+        return self._packed[action]
+
+    def place_fighters(self, places: Mapping[int, Placement]) -> SimFrame:
+        """Put fighters somewhere before a run, by seat. They stand, with no speed.
+
+        The engine leaves a placed fighter on the ground that he stood on before: taken from a platform to
+        the deck, he walks on over the ledge and does not fall. So first play both onto the deck. `stocks`
+        are counted here only. The engine ends the match by its own count.
+        """
+        stocks = list(self._stocks)
+        for seat, p in places.items():
+            port = self.config.port_of(seat)
+            x, y = self.config.to_world(p.x, p.y)
+            facing = p.facing if p.facing is not None else (1.0 if x <= 0 else -1.0)
+            self._env.place_fighter(0, port, x, y, p.damage, facing)
+            if p.stocks is not None:
+                stocks[port] = p.stocks
+        self._last, self._stocks = self._env.info(0), (stocks[0], stocks[1])
+        self._down, self._over = self._in_ko(), bool(self._last["done"])
+        return self.frame
+
+
+# ------------------------------------------------------------------ one bundle, one report
+
+
+@dataclass(slots=True)
+class Bundle:
+    """What a video gave: proposals, observations, and how to start.
+
+    `start` is by seat, for an engine that must not begin at its own start. Places there and in the
+    observations are in `coord_mode`. `first_frame` is the frame after the start, if nothing was seen in it.
+    """
+
+    proposals: list[ActionProposal]
+    observations: list[VideoObservationFrame]
+    coord_mode: CoordMode = "world"
+    start: dict[int, Placement] = field(default_factory=dict)
+    first_frame: int | None = None
+    last_frame: int | None = None
+
+    @property
+    def seats(self) -> tuple[int, ...]:
+        return tuple(sorted({r.seat for r in (*self.proposals, *self.observations)}))
+
+    def write(self, path: str | pathlib.Path) -> int:
+        """One header row, then the rest. Each row names its `kind`."""
+        header = {
+            "kind": "header", "coord_mode": self.coord_mode, "start": {str(s): asdict(p) for s, p in self.start.items()},
+            "first_frame": self.first_frame, "last_frame": self.last_frame,
+        }  # fmt: skip
+        rows = [{"kind": "proposal", **p.to_dict()} for p in self.proposals] + [{"kind": "observation", **asdict(o)} for o in self.observations]
+        return write_jsonl(path, [header, *rows])
+
+    @classmethod
+    def read(cls, *paths: str | pathlib.Path) -> Bundle:
+        """Rows without a `kind` are told by their fields, so a file of `write_proposals` can stand beside one of observations."""
+        out = cls([], [])
+        for row in (r for path in paths for r in read_jsonl(path)):
+            kind = row.pop("kind", "proposal" if "stick_probs" in row else "observation")
+            if kind == "proposal":
+                out.proposals.append(ActionProposal.from_dict(row))
+            elif kind == "observation":
+                out.observations.append(VideoObservationFrame(**row))
+            elif kind == "header":
+                out.coord_mode = row.get("coord_mode", "world")
+                out.start = {int(s): Placement(**p) for s, p in row.get("start", {}).items()}
+                out.first_frame, out.last_frame = row.get("first_frame"), row.get("last_frame")
+            else:
+                raise ValueError(f"no such kind of row: {kind!r}")
+        return out
+
+    def in_coordinates_of(self, config: MgptBackendConfig) -> Bundle:
+        """The same bundle with every place as `config` has it."""
+        source = replace(config, coord_mode=self.coord_mode)
+
+        def moved(row: Any) -> Any:
+            x, y = config.from_world(*source.to_world(math.nan if row.x is None else row.x, math.nan if row.y is None else row.y))
+            return replace(row, x=None if row.x is None else x, y=None if row.y is None else y)
+
+        if self.coord_mode == config.coord_mode:
+            return self
+        return replace(
+            self, coord_mode=config.coord_mode, observations=[moved(o) for o in self.observations], start={s: moved(p) for s, p in self.start.items()}
+        )
+
+
+def audit_report(result: ReconstructionResult, backend: MgptMatchEnvBackend) -> dict[str, Any]:
+    """What the engine made of the proposals. No path of this machine is in it."""
+    c = backend.config
+    inputs = result.reconstructed_inputs
+    frames = result.last_frame - result.first_frame + 1
+
+    def change(seat: int) -> dict[str, Any]:
+        before, after = result.open_loop_metrics[seat], result.closed_loop_metrics[seat]
+        names = ("position_mae", "position_p95", "state_accuracy", "damage_match", "stock_match", "divergent_frames", "compared_frames")
+        return {name: {"open_loop": getattr(before, name), "closed_loop": getattr(after, name)} for name in names}
+
+    return {
+        "format": FORMAT,
+        "engine": {
+            "coord_mode": c.coord_mode, "ledge_x": c.ledge_x, "side_of_port": list(c.side_of_port),
+            "guard_hold_bit": c.guard_hold_bit, "tap_jump": c.tap_jump, "stocks": c.stocks, "snapshots_made": backend.snapshots_made,
+        },
+        "frames": frames,
+        "fully_verified": result.fully_verified,
+        "open_loop_to_closed_loop": {str(s): change(s) for s in result.seats},
+        "unresolved_rate": sum(i.provenance == "unresolved" for i in inputs) / len(inputs),
+        "ambiguous_rate": sum(i.ambiguous for i in inputs) / len(inputs),
+        "sim_steps": result.sim_steps,
+        "sim_steps_per_frame": result.sim_steps / frames,
+        "reconstruction": result.to_dict(),
+    }  # fmt: skip
+
+
+def run_closed_loop_on_bundle(
+    bundle: Bundle | str | pathlib.Path | Iterable[str | pathlib.Path],
+    backend: MgptMatchEnvBackend,
+    report: str | pathlib.Path | None = None,
+    *,
+    verifier: VerifierConfig = VerifierConfig(),
+) -> dict[str, Any]:
+    """Reconstruct the seats of `backend` from a bundle, and write what came of it as JSON.
+
+    The backend must stand where the match begins, unless the bundle has a `start`. Places are converted to
+    the coordinates of the backend. `verifier.tolerance` is in stage units, whatever these are.
+    """
+    if not isinstance(bundle, Bundle):
+        bundle = Bundle.read(*([bundle] if isinstance(bundle, (str, pathlib.Path)) else bundle))
+    config = backend.config
+    if snapshots_needed(verifier) > config.max_snapshots:
+        raise ValueError(f"this search can hold {snapshots_needed(verifier)} snapshots, and max_snapshots is {config.max_snapshots}")
+    here = bundle.in_coordinates_of(config)
+    if here.start:
+        backend.place_fighters(here.start)
+    result = ClosedLoopReconstructor(backend, replace(verifier, tolerance=config.tolerance(verifier.tolerance))).reconstruct(
+        here.proposals, here.observations, seats=config.seats, first_frame=here.first_frame, last_frame=here.last_frame
+    )
+    out = audit_report(result, backend)
+    if report is not None:
+        pathlib.Path(report).write_text(json.dumps(out, indent=1, allow_nan=False) + "\n", encoding="utf-8")
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    defaults = MgptBackendConfig()
+    p = argparse.ArgumentParser(description="Replay proposed inputs in mgpt_py, search where the video disagrees, and write an audit (Pillar 2).")
+    p.add_argument("bundle", nargs="+", help="JSONL with proposals and observations, in one file or in several")
+    p.add_argument("--out", required=True, help="JSON report, in a private or gitignored folder")
+    p.add_argument("--fighters", nargs=2, required=True, metavar=("PORT0", "PORT1"), help="names in the game's files, such as marth robot")
+    p.add_argument("--seat-id", type=int, help="the engine's number of this pair, if mgpt_py has no seat_of")
+    p.add_argument("--seed", type=int)
+    p.add_argument("--port0-side", choices=SIDES, default="left", help="side of the HUD where port 0 is")
+    p.add_argument("--ledge-x", type=float, default=defaults.ledge_x, help="half the width of the stage, in stage units")
+    p.add_argument("--start-path", help="recorded start of the match, for the engine")
+    p.add_argument("--stocks", type=int, default=defaults.stocks)
+    p.add_argument("--tap-jump", action="store_true", help="the players had tap jump on")
+    p.add_argument("--guard-hold", action="store_true", help="lock every shield, as two shield buttons do")
+    p.add_argument("--max-sim-steps", type=int, default=VerifierConfig().max_total_sim_steps)
+    args = p.parse_args(argv)
+    bundle = Bundle.read(*args.bundle)
+    config = MgptBackendConfig(
+        ledge_x=args.ledge_x, side_of_port=("left", "right") if args.port0_side == "left" else ("right", "left"), seats=bundle.seats,
+        guard_hold_bit=args.guard_hold, tap_jump=args.tap_jump, stocks=args.stocks, start_path=args.start_path,
+    )  # fmt: skip
+    backend = MgptMatchEnvBackend.from_matchup(*args.fighters, config, seat_id=args.seat_id, seed=args.seed)
+    report = run_closed_loop_on_bundle(bundle, backend, args.out, verifier=VerifierConfig(max_total_sim_steps=args.max_sim_steps))
+    print(json.dumps({k: v for k, v in report.items() if k != "reconstruction"}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
