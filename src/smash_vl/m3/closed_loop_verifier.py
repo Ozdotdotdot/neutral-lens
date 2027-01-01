@@ -43,6 +43,7 @@ from smash_vl.m3.inverse_dynamics import (
     Tolerance,
     TracePoint,
     VerificationFeedback,
+    damage_residual,
     verify,
 )
 from smash_vl.schema import read_jsonl, write_jsonl
@@ -237,6 +238,7 @@ class VerifierConfig:
     stick_affinity_nats: float = 0.0  # penalty per unit L2 distance from the proposal's `stick_xy` (applied after `rest_nats`)
     stick_smoothness_nats: float = 0.0  # penalty per unit L2 stick change between adjacent frames (including window exit)
     tie_break_slack: float = 0.0  # among candidates within this residual of the best, prefer lower prior cost
+    cross_seat_proximity: float | None = None  # include opponent edits when min 2D seat distance in window is <= this
 
     @classmethod
     def analog(cls, **changes: Any) -> VerifierConfig:
@@ -249,18 +251,30 @@ class VerifierConfig:
 
     @classmethod
     def analog_guided(cls, **changes: Any) -> VerifierConfig:
-        """`analog()` plus proposal-affinity and temporal stick-smoothness tie-breaking on the 25-point grid.
+        """`analog()` plus proposal-affinity, stick-smoothness, integer-floor HUD damage, and proximity cross-seat edits.
 
         Among trajectories with nearly equal mismatch, prefers sticks close to the inverse-dynamics proposal's
-        `(lx, ly)` and smooth across adjacent frames rather than arbitrary mixed-axis tilts.
+        `(lx, ly)` and smooth across adjacent frames rather than arbitrary mixed-axis tilts. Enables integer-floor
+        HUD damage matching and close-quarters two-fighter cross-seat coordination.
         """
-        return cls.analog(**{"stick_affinity_nats": 2.0, "stick_smoothness_nats": 1.5, "tie_break_slack": 2.0, **changes})
+        return cls.analog(
+            **{
+                "tolerance": Tolerance(damage_integer_floor=True),
+                "stick_affinity_nats": 2.0,
+                "stick_smoothness_nats": 1.5,
+                "tie_break_slack": 2.0,
+                "cross_seat_proximity": 25.0,
+                **changes,
+            }
+        )
 
     def __post_init__(self) -> None:
         if not all(_STICK_DEAD <= v < 1 for v in self.stick_levels):
             raise ValueError("stick_levels must lie between the dead zone and 1")
         if any(not math.isfinite(v) or v < 0 for v in (self.stick_affinity_nats, self.stick_smoothness_nats, self.tie_break_slack)):
             raise ValueError("stick_affinity_nats, stick_smoothness_nats, and tie_break_slack must be finite and non-negative")
+        if self.cross_seat_proximity is not None and (not math.isfinite(self.cross_seat_proximity) or self.cross_seat_proximity < 0):
+            raise ValueError("cross_seat_proximity must be finite and non-negative")
         for name in ("lookback_frames", "horizon_frames", "beam_width", "beam_rounds", "top_k_candidates", "max_retries_per_window",
                      "max_candidates_per_round", "max_start_points", "max_sim_steps_per_window", "max_total_sim_steps"):  # fmt: skip
             if getattr(self, name) < 1:
@@ -498,15 +512,15 @@ def _residual(seen: FighterFrame | None, run: FighterFrame, c: VerifierConfig) -
     if seen is None:
         return 0.0, _UNSEEN
     total, away, known = 0.0, False, False
-    for a, b, limit, weight in (
-        (seen.x, run.x, c.tolerance.x, c.pos_weight),
-        (seen.y, run.y, c.tolerance.y, c.pos_weight),
-        (seen.damage, run.damage, c.tolerance.damage, c.damage_weight),
+    for name, a, b, limit, weight in (
+        ("x", seen.x, run.x, c.tolerance.x, c.pos_weight),
+        ("y", seen.y, run.y, c.tolerance.y, c.pos_weight),
+        ("damage", seen.damage, run.damage, c.tolerance.damage, c.damage_weight),
     ):
         if a is None or b is None:
             continue
         known = True
-        gap = abs(a - b)
+        gap = damage_residual(a, b, integer_floor=c.tolerance.damage_integer_floor) if name == "damage" else abs(a - b)
         inside = gap <= limit
         away |= not inside
         total += weight * _bend(gap / limit if gap < _HUGE * limit else _HUGE)  # a NaN is huge
@@ -547,7 +561,13 @@ def trajectory_metrics(
 
     def share(name: str, limit: float | None = None) -> float | None:
         both = [(a, b) for _, s, r in pairs if (a := getattr(s, name)) is not None and (b := getattr(r, name)) is not None]
-        return float(np.mean([a == b if limit is None else abs(a - b) <= limit for a, b in both])) if both else None
+        if not both:
+            return None
+        if limit is None:
+            return float(np.mean([a == b for a, b in both]))
+        if name == "damage":
+            return float(np.mean([damage_residual(a, b, integer_floor=config.tolerance.damage_integer_floor) <= limit for a, b in both]))
+        return float(np.mean([abs(a - b) <= limit for a, b in both]))
 
     def mean(values: np.ndarray) -> float | None:
         return float(values.mean()) if len(values) else None
@@ -891,12 +911,40 @@ class _Run:
         rank = sorted(range(w.lo, w.at + 1), key=lambda f: (-self.priors[who].uncertainty(f), f"{f - w.lo:016b}"[::-1]))
         return rank[: self.config.max_start_points]
 
+    def _seats_within_proximity(self, w: _Window, node: _Node) -> bool:
+        """Whether any pair of seats comes within `cross_seat_proximity` (simulated or observed) over `[w.lo - 2, w.hi]`."""
+        limit = self.config.cross_seat_proximity
+        if limit is None or len(self.seats) < 2:
+            return False
+        for f in range(w.lo - 2, w.hi + 1):
+            sim_frame = node.frames[f - w.lo] if 0 <= f - w.lo < len(node.frames) else self.trace.get(f)
+            if sim_frame is not None:
+                sim_pts = [(p.x, p.y) for p in sim_frame.fighters if math.isfinite(p.x) and math.isfinite(p.y)]
+                for i in range(len(sim_pts)):
+                    for j in range(i + 1, len(sim_pts)):
+                        if math.hypot(sim_pts[i][0] - sim_pts[j][0], sim_pts[i][1] - sim_pts[j][1]) <= limit:
+                            return True
+            obs_pts = [
+                (obs.x, obs.y)
+                for seat_seen in self.seen
+                if (obs := seat_seen.get(f)) is not None and obs.x is not None and obs.y is not None
+            ]
+            for i in range(len(obs_pts)):
+                for j in range(i + 1, len(obs_pts)):
+                    if math.hypot(obs_pts[i][0] - obs_pts[j][0], obs_pts[i][1] - obs_pts[j][1]) <= limit:
+                        return True
+        return False
+
     def edits(self, w: _Window, node: _Node) -> Iterator[Edit]:
         """Changes worth a try. The kinds take turns, and so do places and inputs, as a small budget ends early."""
         run = node.frames[w.at - w.lo].fighters[w.who]
         seen = self.seen[w.who][w.at]
         seats = [w.who]
-        if {"damage", "stocks"} & set(w.reasons) or "hitstun" in (run.state, seen.state):  # the other one may have hit, or missed
+        if (
+            {"damage", "stocks"} & set(w.reasons)
+            or "hitstun" in (run.state, seen.state)
+            or self._seats_within_proximity(w, node)
+        ):  # the other one may have hit, missed, or interacted at close quarters
             seats += [i for i in range(len(self.seats)) if i != w.who]
         families = []
         for who in seats:

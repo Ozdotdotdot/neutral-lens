@@ -76,7 +76,8 @@ class FakeMatchEnv:
         return hash((self.arena.snapshot(), self.clock, self.random)) & 0xFFFFFFFFFFFFFFFF
 
     def place_fighter(self, env_idx, port, x, y, damage, facing) -> None:
-        self.arena.fighters[port] = Fighter(x, y, facing=int(facing), damage=damage)
+        held = self.arena.fighters[port].held
+        self.arena.fighters[port] = Fighter(x, y, facing=int(facing), damage=damage, held=held)
         self.was_ko[port] = False
 
     def info(self, env_idx):
@@ -827,3 +828,81 @@ def test_frame_zero_corrupted_observation_and_strict_causality():
         mb.filter_stage_jumps(Bundle([], [], "stage_relative"))
     with pytest.raises(ValueError, match="non-negative"):
         mb.StageJumpGuard(common_base=-1.0)
+
+
+# ----------------------------------------- pure-Python/NumPy import & held_inputs preservation
+
+
+def test_mgpt_backend_imports_without_cv2_and_status_constants_match():
+    from smash_vl.eval import paired_ingest
+    from smash_vl.m3 import eval_m3
+
+    assert mb.DAMAGE_STATUS == paired_ingest.DAMAGE_STATUS
+    assert mb.STANDBY == paired_ingest.STANDBY
+    assert mb.DEAD_STATUS == eval_m3.DEAD_STATUS
+
+    code = """
+import sys
+sys.modules["cv2"] = None
+import smash_vl.m3.mgpt_backend as mb
+from smash_vl.m3.closed_loop_verifier import VerifierConfig
+cfg = VerifierConfig.analog_guided()
+assert cfg.tolerance.damage_integer_floor is True
+assert cfg.cross_seat_proximity == 25.0
+assert mb.DEAD_STATUS == 0xB5 and mb.STANDBY == 0x1D6
+print("cv2-free-ok")
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={"PYTHONPATH": ":".join(sys.path)})
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "cv2-free-ok\n"
+
+
+def test_tolerance_conversion_preserves_damage_integer_floor():
+    world = idm.Tolerance(damage_integer_floor=True)
+    rel = MgptBackendConfig(coord_mode="stage_relative", ledge_x=80.0).tolerance(world)
+    assert rel.damage_integer_floor is True and rel.damage == world.damage
+
+
+@pytest.mark.parametrize("sides", [("left", "right"), SWAPPED])
+def test_place_fighters_held_inputs_preserves_edge_trigger_memory_and_start_state(sides):
+    jump_word = mb.pack_discrete_action(SimAction(buttons=("jump",)))
+    attack_word = mb.pack_discrete_action(SimAction(buttons=("attack",)))
+    config = MgptBackendConfig(side_of_port=sides, ledge_x=80.0)
+    places = {0: Placement(-2.0, 0.0, damage=42.5, facing=1.0, stocks=2), 1: Placement(2.0, 0.0, damage=17.25, facing=-1.0, stocks=3)}
+
+    # Without held_inputs: holding jump on frame 0 fires a spurious jump (edge trigger from empty prev_pad).
+    b_unseeded = engine(config)
+    b_unseeded.place_fighters(places)
+    unseeded_frames = [b_unseeded.step((SimAction(buttons=("jump",)), SimAction(buttons=("attack",)))) for _ in range(6)]
+    assert any(f.fighters[0].state == "airborne" and f.fighters[0].y > 0 for f in unseeded_frames)
+    assert b_unseeded._env.arena.fighters[config.port_of(1)].swing > 0
+
+    # With held_inputs: fighters are parked far apart for 1 seed step, then placed at exact start positions/damage.
+    b_seeded = engine(config)
+    frame0 = b_seeded.place_fighters(places, held_inputs={0: jump_word, 1: attack_word})
+    f0, f1 = frame0.fighters
+    assert (f0.x, f0.y, f0.damage, f0.stocks, f0.state) == (-2.0, 0.0, 42.5, 2, "grounded")
+    assert (f1.x, f1.y, f1.damage, f1.stocks, f1.state) == (2.0, 0.0, 17.25, 3, "grounded")
+
+    # Snapshot + restore preserves seeded prev_pad edge-trigger memory.
+    snap = b_seeded.snapshot()
+    seeded_frames = [b_seeded.step((SimAction(buttons=("jump",)), SimAction(buttons=("attack",)))) for _ in range(6)]
+    assert all(f.fighters[0].state == "grounded" and f.fighters[0].y == 0.0 for f in seeded_frames)
+    assert all(f.fighters[0].damage == 42.5 and f.fighters[1].damage == 17.25 for f in seeded_frames)
+    assert b_seeded._env.arena.fighters[config.port_of(1)].swing == 0
+
+    # Releasing jump for 1 frame and pressing again triggers a genuine jump.
+    b_seeded.restore(snap)
+    b_seeded.step((SimAction(), SimAction()))
+    after_repress = [b_seeded.step((SimAction(buttons=("jump",)), SimAction())) for _ in range(6)]
+    assert any(f.fighters[0].state == "airborne" and f.fighters[0].y > 0 for f in after_repress)
+
+    # Partial placement with held_inputs restores the unplaced seat to its pre-seeding position/damage.
+    b_partial = engine(config)
+    b_partial.place_fighters({0: Placement(-10.0, 0.0, damage=11.0), 1: Placement(15.0, 0.0, damage=22.0)})
+    partial_frame = b_partial.place_fighters({0: Placement(-5.0, 0.0, damage=33.0)}, held_inputs={0: jump_word})
+    assert (partial_frame.fighters[0].x, partial_frame.fighters[0].damage) == (-5.0, 33.0)
+    assert (partial_frame.fighters[1].x, partial_frame.fighters[1].damage) == (15.0, 22.0)
+
+    with pytest.raises(ValueError, match="seats must be 0 or 1"):
+        b_seeded.place_fighters(places, held_inputs={2: jump_word})

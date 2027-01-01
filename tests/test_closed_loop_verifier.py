@@ -890,3 +890,145 @@ def test_proposal_guided_tie_breaking_prefers_proposed_stick_on_equal_residual_p
     r_walk = reconstruct(steady(40, "right", xy=(0.9, 0.0)), film(walk_real, 0), VerifierConfig.analog_guided(), Stroll())
     walk_trace = play(Stroll(), [i.action for i in r_walk.reconstructed_inputs])
     assert r_walk.fully_verified and scored(walk_trace, walk_real).position_mae < 1.5
+
+
+# ------------------------------------ integer-floor HUD damage & proximity cross-seat edits
+
+
+def test_integer_floor_damage_in_verifier_config_residual_and_metrics():
+    plain, analog, guided = VerifierConfig(), VerifierConfig.analog(), VerifierConfig.analog_guided()
+    assert plain.tolerance.damage_integer_floor is False and analog.tolerance.damage_integer_floor is False
+    assert guided.tolerance.damage_integer_floor is True
+    assert plain.cross_seat_proximity is None and analog.cross_seat_proximity is None
+    assert guided.cross_seat_proximity == 25.0
+    for bad in ({"cross_seat_proximity": -1.0}, {"cross_seat_proximity": math.nan}, {"cross_seat_proximity": math.inf}):
+        with pytest.raises(ValueError, match="cross_seat_proximity"):
+            VerifierConfig(**bad)
+
+    floor_cfg = VerifierConfig(tolerance=idm.Tolerance(damage=0.15, damage_integer_floor=True))
+    strict_cfg = VerifierConfig()
+    seen_134 = FighterFrame(0.0, 0.0, "grounded", 134.0, 3)
+
+    # 134.83 floors to 134 -> 0 residual under integer_floor=True, mismatch under default.
+    res_floor, flag_floor = clv._residual(seen_134, FighterFrame(0.0, 0.0, "grounded", 134.83, 3), floor_cfg)
+    assert res_floor == 0.0 and flag_floor == clv._AGREES
+    res_strict, flag_strict = clv._residual(seen_134, FighterFrame(0.0, 0.0, "grounded", 134.83, 3), strict_cfg)
+    assert res_strict > 0.0 and flag_strict == clv._DIFFERS
+
+    # Sub-tolerance boundary jitter (133.95 vs 134.0) passes; >= 1% overshoot (135.25 vs 134.0) fails.
+    res_jitter, flag_jitter = clv._residual(seen_134, FighterFrame(0.0, 0.0, "grounded", 133.95, 3), floor_cfg)
+    assert res_jitter > 0.0 and flag_jitter == clv._AGREES
+    _, flag_over = clv._residual(seen_134, FighterFrame(0.0, 0.0, "grounded", 135.25, 3), floor_cfg)
+    assert flag_over == clv._DIFFERS
+
+    # trajectory_metrics respects damage_integer_floor consistently.
+    run = {1: FighterFrame(0.0, 0.0, "grounded", 134.83, 3), 2: FighterFrame(0.0, 0.0, "grounded", 133.95, 3)}
+    obs = [VideoObservationFrame(1, 0, 0.0, 0.0, "grounded", 134.0, 3), VideoObservationFrame(2, 0, 0.0, 0.0, "grounded", 134.0, 3)]
+    m_floor = clv.trajectory_metrics(run, obs, floor_cfg)
+    m_strict = clv.trajectory_metrics(run, obs, strict_cfg)
+    assert m_floor.damage_match == 1.0 and m_floor.divergent_frames == 0
+    assert m_strict.damage_match == 0.5 and m_strict.divergent_frames == 1
+
+    # End-to-end reconstruction with fractional damage (134.83) and floored HUD (134.0) triggers zero spurious retries.
+    arena = Arena(0.0)
+    arena.fighters[0].damage = 134.83
+    actions = script((30, "neutral", ()))
+    real = play(arena, actions)
+    seen = [replace(o, damage_pct=math.floor(o.damage_pct)) for o in film(real, 0, noise=(0.0, 0.0))]
+
+    fresh_a = Arena(0.0)
+    fresh_a.fighters[0].damage = 134.83
+    r_floor = reconstruct(sure(actions), seen, floor_cfg, arena=fresh_a)
+    assert r_floor.fully_verified and r_floor.retry_log == [] and r_floor.closed_loop_metrics[0].damage_match == 1.0
+
+    fresh_b = Arena(0.0)
+    fresh_b.fighters[0].damage = 134.83
+    r_strict = reconstruct(sure(actions), seen, VerifierConfig(max_sim_steps_per_window=300), arena=fresh_b)
+    assert not r_strict.fully_verified and r_strict.closed_loop_metrics[0].damage_match == 0.0
+
+
+class ShieldPushArena(Arena):
+    """Arena with Smash-style shield pushback: attacking a shielding opponent pushes them back with 0 damage/hitstun."""
+
+    def step(self, action) -> SimFrame:
+        out = super().step(action)
+        if len(self.fighters) == 2:
+            a, b = self.fighters
+            for by, to in ((a, b), (b, a)):
+                ahead = (to.x - by.x) * by.facing
+                if by.swing == SWING - HIT_AT and -4 < ahead < REACH and abs(to.y - by.y) < 10 and to.guard and not to.gone:
+                    to.vx += by.facing * 2.5
+                    to.x += to.vx
+            return SimFrame(tuple(FighterFrame(f.x, f.y, f.state, f.damage, f.stocks) for f in self.fighters))
+        return out
+
+
+def test_proximity_gated_cross_seat_edits_recover_close_interaction_without_damage_or_hitstun():
+    # Seat 0 attacks Seat 1's shield at close range: Seat 1 slides right while staying grounded/shielding with 0 damage.
+    actions = [
+        script((10, "neutral", ()), (3, "neutral", ("attack",)), (30, "neutral", ())),
+        script((43, "neutral", ("shield",))),
+    ]
+    real = play(ShieldPushArena(-4.0, 4.0), *actions)
+    assert real[-1].fighters[1].x > 10.0  # pushed significantly by shield pushback
+    assert all(f.fighters[1].damage == 0.0 and f.fighters[1].state == "shielding" for f in real)
+
+    # Seat 0's attack is missed in proposals (and leaves Seat 0 stationary), so only Seat 1 diverges — on x alone!
+    proposals = sure(actions[0], f11=("neutral",), f12=("neutral",), f13=("neutral",)) + [
+        replace(p, seat=1) for p in sure(actions[1])
+    ]
+    seen = film(real, 0, seat=0, noise=(0.0, 0.0)) + film(real, 0, seat=1, noise=(0.0, 0.0))
+
+    # Without cross_seat_proximity, Seat 1 cannot explain its own shield pushback (no damage/stocks/hitstun flag).
+    r_off = reconstruct(
+        proposals,
+        seen,
+        VerifierConfig(cross_seat_proximity=None, max_sim_steps_per_window=1500),
+        arena=ShieldPushArena(-4.0, 4.0),
+        seats=(0, 1),
+    )
+    assert not r_off.fully_verified
+    assert r_off.retry_log and r_off.retry_log[0].seat == 1 and r_off.retry_log[0].window.reasons == ("x",)
+    assert not any(e.seat == 0 for log in r_off.retry_log for e in log.edits)
+
+    # With cross_seat_proximity=25.0, proximity enables Seat 0 edits and recovers the full two-fighter trajectory.
+    r_on = reconstruct(
+        proposals,
+        seen,
+        VerifierConfig(cross_seat_proximity=25.0),
+        arena=ShieldPushArena(-4.0, 4.0),
+        seats=(0, 1),
+    )
+    assert r_on.fully_verified
+    assert r_on.open_loop_metrics[1].position_mae > 3.0 and r_on.closed_loop_metrics[1].position_mae < 1.0
+    assert r_on.retry_log[0].seat == 1 and r_on.retry_log[0].window.reasons == ("x",)
+    assert any(e.seat == 0 and "attack" in e.press for e in r_on.retry_log[0].edits)
+
+    # Far-apart fighters (> 25.0) must NOT trigger opponent-seat edits when no damage/stocks/hitstun occurred,
+    # while observed-only proximity (simulated far apart, observed close) MUST trigger them.
+    far_actions = [script((30, "neutral", ())), script((30, "neutral", ("shield",)))]
+    far_real = play(ShieldPushArena(-40.0, 40.0), *far_actions)
+    far_seen = film(far_real, 0, seat=0, noise=(0.0, 0.0)) + [
+        replace(o, x=o.x + (15.0 if o.frame >= 15 else 0.0)) for o in film(far_real, 0, seat=1, noise=(0.0, 0.0))
+    ]
+    far_props = sure(far_actions[0]) + [replace(p, seat=1) for p in sure(far_actions[1])]
+    far_run = clv._Run(
+        ShieldPushArena(-40.0, 40.0),
+        VerifierConfig(cross_seat_proximity=25.0),
+        (0, 1),
+        range(1, 31),
+        far_props,
+        far_seen,
+        "m-1",
+    )
+    far_run.extend(25)
+    w = clv._Window(who=1, at=15, lo=7, hi=25, reasons=("x",))
+    base = [far_run.plan[f] for f in range(w.lo, w.hi + 1)]
+    node = clv._Node((), base, 0.0, frames=[far_run.trace[f] for f in range(w.lo, w.hi + 1)])
+    assert not far_run._seats_within_proximity(w, node)
+    assert all(e.seat == 1 for e in list(far_run.edits(w, node))[:40])
+
+    # Simulated seats stay 80 units apart, but observed positions come within 10 units at frame 15 -> proximity triggers.
+    far_run.seen[0][15] = FighterFrame(50.0, 0.0, "grounded", 0.0, 3)
+    assert far_run._seats_within_proximity(w, node)
+    assert any(e.seat == 0 for e in list(far_run.edits(w, node))[:20])

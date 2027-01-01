@@ -32,7 +32,6 @@ from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, get_args
 
 import numpy as np
 
-from smash_vl.eval.paired_ingest import DAMAGE_STATUS, STANDBY
 from smash_vl.m3.closed_loop_verifier import (
     BackendError,
     ClosedLoopReconstructor,
@@ -44,7 +43,6 @@ from smash_vl.m3.closed_loop_verifier import (
     VerifierConfig,
     VideoObservationFrame,
 )
-from smash_vl.m3.eval_m3 import DEAD_STATUS
 from smash_vl.m3.inverse_dynamics import (
     BUTTON_BITS,
     FPS,
@@ -61,6 +59,11 @@ from smash_vl.schema import Observation, read_jsonl, write_jsonl
 
 FORMAT = "neutral-lens-mgpt-closed-loop-v1"
 
+# SSBU common fighter status codes (game version 13.0.5), kept in sync with paired_ingest & eval_m3.
+DAMAGE_STATUS = frozenset(range(0x47, 0x4F))  # DAMAGE .. DAMAGE_FLY_REFLECT_D
+DEAD_STATUS = 0xB5
+STANDBY = 0x1D6
+
 Side = Literal["left", "right"]
 CoordMode = Literal["world", "stage_relative"]
 SIDES: tuple[Side, ...] = get_args(Side)  # seat 0 is the left side of the HUD, as in `ActionProposal`
@@ -74,7 +77,7 @@ STICK_MAX = 127
 _PRESS = {"jump": JUMP, "attack": ATTACK, "special": SPECIAL, "shield": GUARD, "grab": CATCH | GUARD}
 
 # Places in the tuples of `info["fighters"]`, and the time left in hitstun in those of `info["values"]`.
-_X, _Y, _DAMAGE, _STATUS, _GROUNDED, _STOCKS, _REBIRTH, _NAME = 2, 3, 5, 6, 8, 10, 11, 16
+_X, _Y, _FACING, _DAMAGE, _STATUS, _GROUNDED, _STOCKS, _REBIRTH, _NAME = 2, 3, 4, 5, 6, 8, 10, 11, 16
 _HITSTUN = 0
 _KO_STATUS = frozenset((DEAD_STATUS, STANDBY))  # entering one of them costs a stock
 # Catching the ledge, hanging, and the ways up, until he stands. On the way to the ledge (0x75) and in the
@@ -404,14 +407,41 @@ class MgptMatchEnvBackend:
             self._packed[action] = pack_discrete_action(action, guard_hold_bit=self.config.guard_hold_bit, tap_jump=self.config.tap_jump)
         return self._packed[action]
 
-    def place_fighters(self, places: Mapping[int, Placement]) -> SimFrame:
+    def place_fighters(
+        self,
+        places: Mapping[int, Placement],
+        *,
+        held_inputs: Mapping[int, int] | None = None,
+    ) -> SimFrame:
         """Put fighters somewhere before a run, by seat. They stand, with no speed.
 
         The engine leaves a placed fighter on the ground that he stood on before: taken from a platform to
         the deck, he walks on over the ledge and does not fall. So first play both onto the deck. `stocks`
         are counted here only. The engine ends the match by its own count.
+
+        When `held_inputs` (packed input words held on frame `-1`, by seat) is given, both fighters are
+        first parked far apart on the deck and stepped 1 frame with those words before being placed at
+        `places`. That seeds the engine's internal `prev_pad` edge-trigger memory so buttons or sticks
+        already held at the start of an excerpt do not fire spurious frame-0 dashes, jumps, or specials,
+        without altering the requested start positions, damage, facing, or stocks.
         """
+        if held_inputs is not None and not set(held_inputs) <= {0, 1}:
+            raise ValueError(f"seats must be 0 or 1, got {sorted(held_inputs)}")
         stocks = list(self._stocks)
+        if held_inputs is not None and not self._over:
+            saved_rows = self._last["fighters"]
+            park_x = 0.5 * self.config.ledge_x
+            self._env.place_fighter(0, 0, -park_x, 0.0, 0.0, -1.0)
+            self._env.place_fighter(0, 1, park_x, 0.0, 0.0, 1.0)
+            self._words[:] = self._word(SimAction())
+            for seat, word in held_inputs.items():
+                self._words[0, self.config.port_of(seat)] = word
+            self._env.step_inputs(self._words, 0.0, 0)
+            placed_ports = {self.config.port_of(seat) for seat in places}
+            for port in (0, 1):
+                if port not in placed_ports:
+                    row = saved_rows[port]
+                    self._env.place_fighter(0, port, float(row[_X]), float(row[_Y]), float(row[_DAMAGE]), float(row[_FACING]))
         for seat, p in places.items():
             port = self.config.port_of(seat)
             x, y = self.config.to_world(p.x, p.y)
@@ -952,6 +982,7 @@ def run_closed_loop_on_bundle(
     report: str | pathlib.Path | None = None,
     *,
     verifier: VerifierConfig = VerifierConfig(),
+    held_inputs: Mapping[int, int] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct the seats of `backend` from a bundle, and write what came of it as JSON.
 
@@ -964,8 +995,8 @@ def run_closed_loop_on_bundle(
     if snapshots_needed(verifier) > config.max_snapshots:
         raise ValueError(f"this search can hold {snapshots_needed(verifier)} snapshots, and max_snapshots is {config.max_snapshots}")
     here = bundle.in_coordinates_of(config)
-    if here.start:
-        backend.place_fighters(here.start)
+    if here.start or held_inputs is not None:
+        backend.place_fighters(here.start, held_inputs=held_inputs)
     result = ClosedLoopReconstructor(backend, replace(verifier, tolerance=config.tolerance(verifier.tolerance))).reconstruct(
         here.proposals, here.observations, seats=config.seats, first_frame=here.first_frame, last_frame=here.last_frame
     )

@@ -893,6 +893,51 @@ def test_feedback_survives_json():
     assert idm.VerificationFeedback.from_dict(json.loads(json.dumps(fb.to_dict()))) == fb
 
 
+def test_integer_floor_damage_tolerance_and_backward_compatibility():
+    # Exact helper residuals under integer_floor=True vs default integer_floor=False.
+    assert idm.damage_residual(134.0, 134.83, integer_floor=True) == 0.0
+    assert idm.damage_residual(134.0, 134.0, integer_floor=True) == 0.0
+    assert idm.damage_residual(134.0, 133.95, integer_floor=True) == pytest.approx(0.05)
+    assert idm.damage_residual(134.0, 135.25, integer_floor=True) == pytest.approx(0.25)
+    assert idm.damage_residual(134.0, 133.80, integer_floor=True) == pytest.approx(0.20)
+    assert math.isnan(idm.damage_residual(134.0, math.nan, integer_floor=True))
+    assert idm.damage_residual(134.0, 134.83, integer_floor=False) == pytest.approx(0.83)
+    assert idm.damage_residual(134.0, 134.83) == pytest.approx(0.83)
+
+    # Tolerance(damage=0.15, damage_integer_floor=True) in verify().
+    floor_tol = idm.Tolerance(damage=0.15, damage_integer_floor=True)
+    assert idm.Tolerance().damage_integer_floor is False
+    seen = trace(damage={f: 134.0 for f in range(1, 61)})
+    assert check(seen, trace(damage={f: 134.83 for f in range(1, 61)}), tolerance=floor_tol).reproduced
+    assert check(seen, trace(damage={f: 133.95 for f in range(1, 61)}), tolerance=floor_tol).reproduced
+
+    bad_hi = check(seen, trace(damage={f: 134.83 if f != 20 else 135.25 for f in range(1, 61)}), tolerance=floor_tol)
+    assert not bad_hi.reproduced and bad_hi.first_divergence == 20 and bad_hi.windows[0].reasons == ("damage",)
+
+    bad_lo = check(seen, trace(damage={f: 134.83 if f != 25 else 133.80 for f in range(1, 61)}), tolerance=floor_tol)
+    assert not bad_lo.reproduced and bad_lo.first_divergence == 25 and bad_lo.windows[0].reasons == ("damage",)
+
+    bad_nan = check([idm.TracePoint(5, damage=134.0)], [idm.TracePoint(5, damage=math.nan)], tolerance=floor_tol)
+    assert not bad_nan.reproduced and bad_nan.windows[0].reasons == ("damage",)
+
+    # Default damage_integer_floor=False keeps original strict behavior.
+    strict = check(seen, trace(damage={f: 134.83 for f in range(1, 61)}))
+    assert not strict.reproduced and strict.first_divergence == 1 and strict.windows[0].reasons == ("damage",)
+
+
+def test_local_status_and_screen_constants_match_canonical_sources():
+    from smash_vl.eval import paired_ingest
+    from smash_vl.m3 import eval_m3
+    from smash_vl.readers import tracking
+
+    assert idm.GUARD_STATUS == paired_ingest.GUARD_STATUS
+    assert idm.STANDBY == paired_ingest.STANDBY
+    assert idm.DEAD_STATUS == eval_m3.DEAD_STATUS
+    assert idm.SCREEN == tracking.SCREEN
+    assert idm.SIDES == tracking.SIDES
+    assert idm.HUD_BOXES == tracking.HUD_BOXES
+
+
 # ----------------------------------------------------------------------------- metrics
 
 

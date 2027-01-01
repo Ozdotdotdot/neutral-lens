@@ -38,17 +38,33 @@ import pathlib
 import re
 import time
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence, get_args
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence, get_args
 
-import cv2
 import numpy as np
 
-from smash_vl.eval.paired_ingest import GUARD_STATUS, STANDBY
-from smash_vl.geometry import ScreenGeometry
-from smash_vl.m3.eval_m3 import DEAD_STATUS
-from smash_vl.m3.pseudo_label import check_ignored
-from smash_vl.readers.tracking import HUD_BOXES, SCREEN, SIDES
 from smash_vl.schema import Observation, read_jsonl, write_jsonl
+
+try:
+    import cv2
+except ImportError:  # video/ONNX helpers need OpenCV; closed-loop replay & verification do not
+    cv2 = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:
+    from smash_vl.geometry import ScreenGeometry
+
+# SSBU fighter status & canonical screen constants (kept in sync with paired_ingest, eval_m3, and readers.tracking).
+GUARD_STATUS = frozenset((0x1B, 0x1C, 0x1E))
+DEAD_STATUS = 0xB5
+STANDBY = 0x1D6
+SCREEN = (1280, 720)
+SIDES: tuple[Literal["left", "right"], Literal["left", "right"]] = ("left", "right")
+HUD_BOXES = [(255, 585, 235, 135), (745, 585, 235, 135), (585, 620, 112, 90), (185, 0, 1080, 70)]
+
+
+def check_ignored(path: str | pathlib.Path) -> None:
+    from smash_vl.m3.pseudo_label import check_ignored as _check_ignored
+
+    _check_ignored(path)
 
 FORMAT = "neutral-lens-inverse-dynamics-v1"
 FPS = 60.0
@@ -330,6 +346,23 @@ class Tolerance:
     y: float = 5.0
     damage: float = 0.15  # the HUD shows tenths
     merge_gap: int = 3  # spans with at most this many quiet frames between them are one
+    damage_integer_floor: bool = False  # True when HUD damage readings are floored integers ([obs, obs + 1))
+
+
+def damage_residual(obs_damage: float, sim_damage: float, *, integer_floor: bool = False) -> float:
+    """Distance between observed and simulated damage.
+
+    When `integer_floor=True`, `obs_damage` is a floored integer HUD percentage representing the display
+    interval `[obs_damage, obs_damage + 1.0)`: any simulated damage inside that interval has residual `0.0`,
+    and anything outside is measured by continuous distance to the nearest endpoint.
+    """
+    if not (math.isfinite(obs_damage) and math.isfinite(sim_damage)):
+        return abs(sim_damage - obs_damage)
+    if integer_floor:
+        if obs_damage <= sim_damage < obs_damage + 1.0:
+            return 0.0
+        return min(abs(sim_damage - obs_damage), abs(sim_damage - (obs_damage + 1.0)))
+    return abs(sim_damage - obs_damage)
 
 
 @dataclass(slots=True)
@@ -391,8 +424,9 @@ def _differences(seen: TracePoint, run: TracePoint, tolerance: Tolerance) -> tup
         if a is None or b is None:
             continue
         compared = True
-        if not abs(a - b) <= getattr(tolerance, name):  # a NaN is a difference
-            out[name] = abs(a - b)
+        gap = damage_residual(a, b, integer_floor=tolerance.damage_integer_floor) if name == "damage" else abs(a - b)
+        if not gap <= getattr(tolerance, name):  # a NaN is a difference
+            out[name] = gap
     if seen.state is not None and run.state is not None:
         compared = True
         if seen.state != run.state:
@@ -1709,6 +1743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_ignored(args.out)
     out = pathlib.Path(args.out)
     if args.command == "propose":
+        from smash_vl.geometry import ScreenGeometry
         from smash_vl.readers.learned_tracking import HybridTrackingReader, LearnedDetector
 
         detector = LearnedDetector.from_onnx(args.tracker, threads=args.threads)
