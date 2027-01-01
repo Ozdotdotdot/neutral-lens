@@ -27,7 +27,7 @@ Given ordinary gameplay video—either **clean direct-capture / tournament VODs*
 - **Pillar 1 — Citation-backed AI coaching (`src/smash_vl/coach/`)** ([docs/M4-COACHING-V1.md](docs/M4-COACHING-V1.md)):
   - Summarizes stock losses, unanswered damage runs (`>=30%`), comebacks, ledge habits, **stage-control zone shares, corner/offstage pressure stretches, and spatial stock-loss situations**, citing every claim on the on-screen match clock (`G1 6:24 [video 2:47.4, 3:00.2]`) with explicit low-coverage honesty gates.
 - **Pillar 2 — Video-to-inputs inverse dynamics & closed-loop verifier (`src/smash_vl/m3/`)** ([docs/VIDEO-TO-INPUTS-DESIGN.md](docs/VIDEO-TO-INPUTS-DESIGN.md)):
-  - Temporal inverse-dynamics proposal network (`causal`, `offline_bidir`, and `+133 ms` `offline_vod` windows, strictly masking unstored inputs) achieving **`80.9%` end-to-end video-only proposal coverage** and beating overall priors on coarse state (`61.6%` vs `44.8%`), 9-way stick (`35.9%` vs `26.5%`), and top-1 input (`25.4%` vs `18.5%`) even when silent frames count as wrong.
+  - 5-stage temporal inverse-dynamics network (`offline_vod` `+133 ms` lookahead, optical-flow camera tracking, stick×button coupling, strict unstored-input masking) across **12 unseen 5-stage games (`51,310` video-only rows, `83.8%` coverage)**: **`79.5%`** covered / **`66.6%`** overall state accuracy (vs `42.3%` prior), **`47.3%`** / **`39.7%`** 9-way stick (vs `26.5%`), **`34.0%`** / **`28.6%`** top-1 input (vs `18.1%`), **`62.0%`** covered top-5 (beats both priors on every stage), **`0.370`** `jump` PR-AUC (`3.4×` prior), and **`0.518`** `shield` PR-AUC (`4.2×` prior).
   - Engine-agnostic **closed-loop verifier & retry reconstructor** (`closed_loop_verifier.py`, `SimulatorBackend` 3-method protocol ready for deterministic game engines): cuts trajectory error `25–32×` and lifts jump recovery from `3% → 92%` on noisy proposals with 50% missing video frames in synthetic platform-fighter benchmarks.
 
 ## Design Principles
@@ -38,7 +38,7 @@ Given ordinary gameplay video—either **clean direct-capture / tournament VODs*
    - `--crop x,y,w,h` (or automatic `neutral-lens localize`): gameplay sub-rectangle inside a tournament overlay
    - `--corners corners.txt`: 4-point perspective warp for oblique Switch webcam footage
 3. **Explicit uncertainty and causality.** Every observation emits `(frame, picture_id, t, seen_since, decided_t, screen_side, field, value, confidence, status, why, model_version)` with first-class `blank` vs. `unknown` states and duplicate-frame immunity.
-4. **No game assets or private footage in Git.** All 990+ automated tests run on synthetic OpenCV-drawn frames and synthetic physics fixtures; videos, trained weights, stage maps, and private datasets live outside Git.
+4. **No game assets or private footage in Git.** All 1,020+ automated tests run on synthetic OpenCV-drawn frames and synthetic physics fixtures; videos, trained weights, stage maps, and private datasets live outside Git.
 
 ## Quickstart
 
