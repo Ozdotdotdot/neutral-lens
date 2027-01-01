@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
+import html
 import json
+import pathlib
+import re
 import sys
 import time
 
@@ -14,10 +18,11 @@ from smash_vl.coach import (
     answer_question,
     format_coaching_json,
     format_coaching_markdown,
+    render_html,
     summarize_vod,
-    to_dict as coach_to_dict,
 )
-from smash_vl.dataset import DatasetConfig, build_dataset
+from smash_vl.dataset import DatasetConfig, VodEntry, build_dataset
+from smash_vl.dataset.builder import _VOD_ID
 from smash_vl.eval.damage_metrics import DamageTruth, report_damage
 from smash_vl.eval.metrics import match_stock_losses, report_timer
 from smash_vl.eval.truth import TimerTruth, about_offset, fit_offset, parse_clock
@@ -329,6 +334,8 @@ def cmd_build_dataset(args: argparse.Namespace) -> None:
     cfg = DatasetConfig(
         timer_model=args.timer_model,
         damage_model=args.damage_model,
+        m3_model=args.m3_model,
+        m3_min_score=args.m3_min_score,
         target_fps=None if args.target_fps <= 0 else args.target_fps,
         use_stocks=not args.no_stocks,
         use_signals=not args.no_signals,
@@ -343,26 +350,160 @@ def cmd_build_dataset(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2))
 
 
+def _sanitize_vod_id(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).lstrip(".").strip("_")[:128]
+    return cleaned if cleaned and _VOD_ID.fullmatch(cleaned) else "match"
+
+
+def _render_summary(summary, fmt: str) -> str:
+    if fmt == "json":
+        return format_coaching_json(summary)
+    if fmt == "html":
+        return render_html(summary)
+    return format_coaching_markdown(summary)
+
+
+def _answer_to_dict(ans) -> dict:
+    return {
+        "question": ans.question,
+        "intent": ans.intent,
+        "answered": ans.answered,
+        "statements": [
+            {
+                "text": st.text,
+                "citations": [
+                    {**dataclasses.asdict(c), "label": str(c)} if dataclasses.is_dataclass(c) else str(c)
+                    for c in st.citations
+                ],
+            }
+            for st in ans.statements
+        ],
+        "notes": list(ans.notes),
+    }
+
+
+def _format_answer(ans, fmt: str) -> str:
+    if fmt == "json":
+        return json.dumps(_answer_to_dict(ans), indent=2, ensure_ascii=False) + "\n"
+    if fmt == "html":
+        heading = f"{ans.intent}: {ans.question}"
+        body = [f"<h1>{html.escape(heading)}</h1>"]
+        if ans.statements:
+            body.append("<ul>")
+            for st in ans.statements:
+                cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
+                item = st.text + (f" ({cites})" if cites else "")
+                body.append(f"<li>{html.escape(item)}</li>")
+            body.append("</ul>")
+        for note in ans.notes:
+            body.append(f"<p><em>{html.escape(note)}</em></p>")
+        title = html.escape(f"Coaching answer: {ans.question}")
+        return (
+            '<!doctype html>\n<html lang="en">\n'
+            f'<head><meta charset="utf-8"><title>{title}</title></head>\n'
+            "<body>\n" + "\n".join(body) + "\n</body>\n</html>\n"
+        )
+    lines = [f"# {ans.intent}: {ans.question}", ""]
+    for st in ans.statements:
+        cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
+        lines.append(f"- {st.text}" + (f" ({cites})" if cites else ""))
+    if ans.notes:
+        lines.append("")
+        lines.extend(f"> {n}" for n in ans.notes)
+    return "\n".join(lines) + "\n"
+
+
 def cmd_coach(args: argparse.Namespace) -> None:
     summary = summarize_vod(args.vod_dir)
     if args.ask:
-        ans = answer_question(summary, args.ask)
-        if args.fmt == "json":
-            text = json.dumps(coach_to_dict(ans), indent=2) + "\n"
-        else:
-            lines = [f"# {ans.intent}: {ans.question}", ""]
-            for st in ans.statements:
-                cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
-                lines.append(f"- {st.text}" + (f" ({cites})" if cites else ""))
-            if ans.notes:
-                lines.append("")
-                lines.extend(f"> {n}" for n in ans.notes)
-            text = "\n".join(lines) + "\n"
+        text = _format_answer(answer_question(summary, args.ask), args.fmt)
     else:
-        text = format_coaching_json(summary) if args.fmt == "json" else format_coaching_markdown(summary)
+        text = _render_summary(summary, args.fmt)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+    else:
+        print(text, end="")
+
+
+def cmd_analyze(args: argparse.Namespace) -> None:
+    if args.corners and args.crop:
+        raise SystemExit("pass at most one of --corners or --crop")
+    if args.fmt == "all" and args.out:
+        raise SystemExit("--out cannot be used with --fmt all; use --out-dir instead")
+    video_path = pathlib.Path(args.video)
+    vod_id = args.vod_id if args.vod_id is not None else _sanitize_vod_id(video_path.stem)
+    try:
+        entry = VodEntry(
+            vod_id=vod_id,
+            path_or_url=str(args.video),
+            crop=args.crop,
+            corners=args.corners,
+            layout=args.layout,
+        )
+        cfg = DatasetConfig(
+            timer_model=args.timer_model,
+            damage_model=args.damage_model,
+            m3_model=args.m3_model,
+            m3_min_score=args.m3_min_score,
+            target_fps=None if args.target_fps <= 0 else args.target_fps,
+            use_stocks=not args.no_stocks,
+            use_signals=not args.no_signals,
+            localize_samples=args.localize_samples,
+        )
+    except ValueError as err:
+        raise SystemExit(str(err)) from None
+
+    out_dir = pathlib.Path(args.out_dir) if args.out_dir else pathlib.Path("neutral_lens_out") / vod_id
+    build_dataset([entry], out_dir, cfg, overwrite=args.overwrite)
+    vod_dir = out_dir / "vods" / vod_id
+    meta_path = vod_dir / "vod_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    if meta.get("status") != "ok":
+        status = meta.get("status", "failed")
+        reason = meta.get("error") or "unknown error"
+        raise SystemExit(f"analyze failed ({status}): {reason}")
+
+    summary = summarize_vod(vod_dir)
+    if args.fmt == "all":
+        md_path = vod_dir / "coaching.md"
+        html_path = vod_dir / "coaching.html"
+        json_path = vod_dir / "coaching.json"
+        md_path.write_text(format_coaching_markdown(summary), encoding="utf-8")
+        html_path.write_text(render_html(summary), encoding="utf-8")
+        json_path.write_text(format_coaching_json(summary), encoding="utf-8")
+        wins = {side: sum(g.winner == side for g in summary.counted) for side in ("left", "right")}
+        kos = sum(p.stocks_lost for p in summary.profiles.values())
+        lines = [
+            f"Analyzed `{summary.vod_id}`: {len(summary.counted)} game(s), {kos} stock loss(es) "
+            f"(left won {wins['left']}, right won {wins['right']}).",
+        ]
+        if summary.stage_control.available:
+            cov = summary.stage_control.zones
+            lines.append(
+                f"Stage control: tracked left {100 * cov['left'].coverage:.0f}%, "
+                f"right {100 * cov['right'].coverage:.0f}%."
+            )
+        if summary.ledge is not None:
+            n_ledge = sum(len(p.departures) for p in summary.ledge.values())
+            lines.append(f"Ledge departures: {n_ledge} event(s).")
+        lines += [
+            f"  markdown: {md_path}",
+            f"  html:     {html_path}",
+            f"  json:     {json_path}",
+        ]
+        print("\n".join(lines))
+        if args.ask:
+            print()
+            print(_format_answer(answer_question(summary, args.ask), "markdown"), end="")
+        return
+
+    text = _format_answer(answer_question(summary, args.ask), args.fmt) if args.ask else _render_summary(summary, args.fmt)
+    if args.out:
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
     else:
         print(text, end="")
 
@@ -373,8 +514,47 @@ def _add_geometry_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="smash-vl", description="Video-only Smash Ultimate observation pipeline.")
+    ap = argparse.ArgumentParser(
+        prog="neutral-lens",
+        description="Watch the match. See who won neutral and why. Video-only Smash Ultimate pipeline.",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_an = sub.add_parser(
+        "analyze",
+        help="Analyze a single match video end-to-end and write grounded coaching reports (Markdown, HTML, JSON).",
+    )
+    p_an.add_argument("video", help="Local video path to analyze.")
+    p_an.add_argument(
+        "-o",
+        "--out-dir",
+        default=None,
+        help="Output dataset/report directory (default: ./neutral_lens_out/<vod_id>).",
+    )
+    p_an.add_argument(
+        "--vod-id",
+        default=None,
+        help="Sanitized match identifier for outputs (default: derived safely from video filename stem).",
+    )
+    p_an.add_argument("--m3-model", default=None, help="Optional ONNX joint/stage/fighter detector for M3 tracking.")
+    p_an.add_argument("--m3-min-score", type=float, default=0.30, help="Minimum detection score for M3 ledges (default: 0.30).")
+    p_an.add_argument("--timer-model", default=None, help="Optional calibrated TimerReader .npz path.")
+    p_an.add_argument("--damage-model", default=None, help="Optional calibrated DamageReader .npz path.")
+    p_an.add_argument("--target-fps", type=float, default=15.0, help="Target sampling FPS (<=0 reads every frame).")
+    p_an.add_argument("--no-stocks", action="store_true", help="Disable self-templated stock counter.")
+    p_an.add_argument("--no-signals", action="store_true", help="Disable splash and GAME! detectors.")
+    p_an.add_argument("--localize-samples", type=int, default=40, help="Frames to sample for automatic HUD localization.")
+    _add_geometry_args(p_an)
+    p_an.add_argument("--layout", default="clean-1v1", help="HUD layout name (default: clean-1v1).")
+    p_an.add_argument(
+        "--fmt",
+        choices=("markdown", "json", "html", "all"),
+        default="all",
+        help="Output report format; 'all' writes coaching.{md,html,json} into <out-dir>/vods/<vod_id>/.",
+    )
+    p_an.add_argument("--out", default=None, help="Optional output file path when --fmt is not 'all'.")
+    p_an.add_argument("--ask", default=None, help="Optional coaching question to answer on the analyzed match.")
+    p_an.add_argument("--overwrite", action="store_true", help="Reprocess even if <out-dir>/vods/<vod_id>/ already succeeded.")
 
     p_cal = sub.add_parser("calibrate-timer", help="Calibrate timer digit templates and thresholds.")
     p_cal.add_argument("model", help="Output .npz model path.")
@@ -451,6 +631,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("out_dir", help="Output dataset directory (keep inside gitignored data/).")
     p_ds.add_argument("--timer-model", default=None, help="Optional calibrated TimerReader .npz path.")
     p_ds.add_argument("--damage-model", default=None, help="Optional calibrated DamageReader .npz path.")
+    p_ds.add_argument("--m3-model", default=None, help="Optional ONNX joint/stage/fighter detector for M3 tracking.")
+    p_ds.add_argument("--m3-min-score", type=float, default=0.30, help="Minimum detection score for M3 ledges (default: 0.30).")
     p_ds.add_argument("--target-fps", type=float, default=15.0, help="Target sampling FPS (<=0 reads every frame).")
     p_ds.add_argument("--no-stocks", action="store_true", help="Disable self-templated stock counter.")
     p_ds.add_argument("--no-signals", action="store_true", help="Disable splash and GAME! detectors.")
@@ -464,7 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_coach = sub.add_parser("coach", help="Generate a grounded coaching brief or answer a cited question on a processed VOD folder.")
     p_coach.add_argument("vod_dir", help="Processed VOD directory (e.g. data/tournament_dataset_v2/out/vods/bobc8_001).")
     p_coach.add_argument("--ask", default=None, help="Optional coaching question (e.g. 'biggest runs', 'early KOs', 'won vs lost').")
-    p_coach.add_argument("--fmt", choices=("markdown", "json"), default="markdown")
+    p_coach.add_argument("--fmt", choices=("markdown", "json", "html"), default="markdown")
     p_coach.add_argument("--out", default=None, help="Optional output file path (defaults to stdout).")
 
     return ap
@@ -473,6 +655,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     {
+        "analyze": cmd_analyze,
         "calibrate-timer": cmd_calibrate_timer,
         "read-timer": cmd_read_timer,
         "eval-timer": cmd_eval_timer,

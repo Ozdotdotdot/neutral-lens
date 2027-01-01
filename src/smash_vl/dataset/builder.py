@@ -34,6 +34,7 @@ import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Iterable, Iterator, Sequence
 
 import cv2
@@ -43,6 +44,14 @@ from smash_vl.dataset.segment import SEGMENT_VERSION, GameSegmenter, GameSegment
 from smash_vl.geometry import ScreenGeometry, parse_crop
 from smash_vl.layouts import load_stock_layout
 from smash_vl.readers.damage import DamageReader, observe_damage
+from smash_vl.readers.learned_tracking import (
+    FIGHTER_NAMES,
+    LEDGE_NAMES,
+    HybridFighterTracker,
+    HybridStageTracker,
+    LearnedDetector,
+)
+from smash_vl.readers.ledge import LedgeDepartureDetector, LedgeDepartureEvent
 from smash_vl.readers.localize import localize_video
 from smash_vl.readers.stock_loss import (
     GameEndDetector,
@@ -52,6 +61,7 @@ from smash_vl.readers.stock_loss import (
 )
 from smash_vl.readers.stocks import StockReader
 from smash_vl.readers.timer import TimerReader, observe_timer
+from smash_vl.readers.tracking import observe_tracking
 from smash_vl.schema import Observation, StockLossEvent, write_jsonl
 
 BUILDER_VERSION = "dataset-builder-v1"
@@ -123,10 +133,12 @@ def load_vod_manifest(path: str | pathlib.Path) -> list[VodEntry]:
 
 @dataclass(frozen=True)
 class DatasetConfig:
-    """Settings shared by all VODs. Without a timer or damage model that reader is off."""
+    """Settings shared by all VODs. Without a timer, damage, or M3 model that reader is off."""
 
     timer_model: str | pathlib.Path | None = None
     damage_model: str | pathlib.Path | None = None
+    m3_model: str | pathlib.Path | None = None  # ONNX joint/stage/fighter detector for LearnedDetector
+    m3_min_score: float = 0.30
     target_fps: float | None = 15.0  # None reads every frame
     use_stocks: bool = True
     use_signals: bool = True  # central stock splash and GAME! banner
@@ -142,8 +154,10 @@ class DatasetConfig:
     def __post_init__(self) -> None:
         if self.target_fps is not None and self.target_fps <= 0:
             raise ValueError(f"target_fps must be positive or None, got {self.target_fps}")
-        if not (self.timer_model or self.damage_model or self.use_stocks):
-            raise ValueError("nothing to read: enable stocks or give a timer or damage model")
+        if not (0.0 < self.m3_min_score <= 1.0):
+            raise ValueError(f"m3_min_score must be in (0, 1], got {self.m3_min_score}")
+        if not (self.timer_model or self.damage_model or self.use_stocks or self.m3_model):
+            raise ValueError("nothing to read: enable stocks or give a timer, damage, or m3 model")
 
 
 @dataclass(frozen=True)
@@ -152,12 +166,13 @@ class Models:
 
     timer: TimerReader | None = None
     damage: DamageReader | None = None
+    m3: LearnedDetector | None = None
     provenance: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, config: DatasetConfig) -> Models:
         loaded: dict[str, Any] = {}
-        provenance = {}
+        provenance: dict[str, dict[str, str]] = {}
         for name, path, reader in (
             ("timer", config.timer_model, TimerReader),
             ("damage", config.damage_model, DamageReader),
@@ -166,6 +181,11 @@ class Models:
                 loaded[name] = reader.load(path)
                 digest = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
                 provenance[name] = {"model_version": loaded[name].model_version, "sha256": digest}
+        if config.m3_model is not None:
+            detector = LearnedDetector.from_onnx(config.m3_model, min_score=config.m3_min_score)
+            digest = hashlib.sha256(pathlib.Path(config.m3_model).read_bytes()).hexdigest()
+            loaded["m3"] = detector
+            provenance["m3"] = {"model_version": detector.version, "sha256": digest}
         return cls(**loaded, provenance=provenance)
 
 
@@ -261,6 +281,37 @@ def observe_all(
     if models.damage is not None:
         slot = _OneFrame()
         pulled.append((slot, observe_damage(slot, models.damage, geometry, source_id=source_id), 2))
+    if models.m3 is not None:
+        detector = models.m3
+        detector._last = None
+        classes = set(detector.meta.classes)
+        has_fighters = bool(classes & set(FIGHTER_NAMES))
+        has_stage = len({LEDGE_NAMES[c] for c in classes if c in LEDGE_NAMES}) >= 2
+        if not has_fighters and not has_stage:
+            raise ValueError("m3_model has neither fighter nor both ledge classes")
+        fighter_tracker = (
+            HybridFighterTracker(
+                partial(detector.fighters, min_score=min(detector.min_score, detector.WEAKEST)),
+                version=detector.version,
+            )
+            if has_fighters
+            else None
+        )
+        stage_tracker = HybridStageTracker(detector.detect, version=detector.version) if has_stage else None
+        slot = _OneFrame()
+        pulled.append(
+            (
+                slot,
+                observe_tracking(
+                    slot,
+                    geometry,
+                    source_id=source_id,
+                    stage_tracker=stage_tracker,
+                    fighter_tracker=fighter_tracker,
+                ),
+                3,
+            )
+        )
     stocks = None
     if config.use_stocks:
         stocks = StockReader(geometry, layout=load_stock_layout(layout), source_id=source_id)
@@ -352,12 +403,18 @@ def _json(data: Any) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def _without_names(message: str, entry: VodEntry, video: pathlib.Path | None) -> str:
+def _without_names(
+    message: str, entry: VodEntry, video: pathlib.Path | None, config: DatasetConfig | None = None
+) -> str:
     """Remove paths, file names and URLs of this entry from an error message."""
     private = {str(entry.path_or_url)}
     paths = [pathlib.Path(str(entry.path_or_url)), *([video] if video else [])]
     if isinstance(entry.corners, str):
         paths.append(pathlib.Path(entry.corners))
+    if config is not None:
+        for model_path in (config.timer_model, config.damage_model, config.m3_model):
+            if model_path is not None:
+                paths.append(pathlib.Path(str(model_path)))
     for path in paths:
         private |= {str(path), str(path.absolute()), path.name}
         if len(path.stem) >= 4 and path.stem != entry.vod_id:
@@ -370,10 +427,13 @@ def _without_names(message: str, entry: VodEntry, video: pathlib.Path | None) ->
 def _settings_id(entry: VodEntry, config: DatasetConfig, models: Models) -> str:
     """Changes whenever the same video could give different rows or games."""
     keep = ("target_fps", "use_stocks", "use_signals", "gap_s", "min_game_s", "localize_samples")
+    cfg_parts: dict[str, Any] = {name: getattr(config, name) for name in keep}
+    if "m3" in models.provenance:
+        cfg_parts["m3_min_score"] = config.m3_min_score
     parts = {
         "builder": BUILDER_VERSION,
         "models": models.provenance,
-        "config": {name: getattr(config, name) for name in keep},
+        "config": cfg_parts,
         "entry": [entry.source_kind, entry.crop, entry.corners, entry.layout],
     }
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -408,6 +468,26 @@ def _locate(entry: VodEntry, video: pathlib.Path, config: DatasetConfig) -> tupl
     }
 
 
+def _ledge_observation(event: LedgeDepartureEvent, frame: int, geometry_id: str) -> Observation:
+    """Wrap one causally decided ledge departure as a streaming `Observation` row."""
+    return Observation(
+        frame=frame,
+        t=round(event.decided_t, 3),
+        seen_since=round(event.t_grab, 3),
+        screen_side=event.screen_side,
+        field="ledge_departure",
+        value=event.to_dict(),
+        confidence=event.confidence,
+        status="unknown" if event.observed_option == "unknown" else "ok",
+        why=str(event.meta.get("why") or event.observed_option),
+        model_version=event.model_version,
+        decided_t=round(event.decided_t, 3),
+        source_id=event.source_id,
+        geometry_id=geometry_id,
+        meta={"t_grab": event.t_grab, "t_depart": event.t_depart, "ledge_side": event.ledge_side},
+    )
+
+
 def _extract(
     video: pathlib.Path, out: pathlib.Path, entry: VodEntry, geometry: ScreenGeometry, config: DatasetConfig, models: Models
 ) -> dict[str, Any]:
@@ -415,11 +495,24 @@ def _extract(
     stats = FrameStats()
     detector = StockLossDetector()
     segmenter = GameSegmenter(gap_s=config.gap_s, min_game_s=config.min_game_s, source_id=entry.vod_id)
+    ledge_detector = LedgeDepartureDetector() if models.m3 is not None else None
     events: list[StockLossEvent] = []
+    ledge_events: list[LedgeDepartureEvent] = []
     versions: dict[str, str] = {}
     count = 0
+    last_frame = 0
     frames = iter_sampled_frames(video, config.target_fps, stats)
     rows = observe_all(frames, geometry, config, models, layout=entry.layout, source_id=entry.vod_id)
+
+    def _emit_ledge(new_ledge: list[LedgeDepartureEvent], fh: io.TextIOBase) -> None:
+        nonlocal count
+        for le in new_ledge:
+            ledge_events.append(le)
+            lobs = _ledge_observation(le, last_frame, geometry.mode)
+            fh.write(json.dumps(lobs.to_dict()) + "\n")
+            versions[lobs.field] = lobs.model_version
+            count += 1
+
     # No file name or time in the gzip header: equal rows give equal files.
     with (
         open(out / "observations.jsonl.gz", "wb") as raw,
@@ -427,24 +520,42 @@ def _extract(
         io.TextIOWrapper(packed, encoding="utf-8") as text,
     ):
         for obs in rows:
+            last_frame = obs.frame
             text.write(json.dumps(obs.to_dict()) + "\n")
-            events += detector.push(obs)
+            new_events = detector.push(obs)
+            events += new_events
             segmenter.push(obs)
             versions[obs.field] = obs.model_version
             count += 1
-    events += detector.flush()
+            if ledge_detector is not None:
+                if obs.field in ("stage_ledges", "fighter_pos", "damage_pct"):
+                    _emit_ledge(ledge_detector.push(obs), text)
+                for ev in new_events:
+                    _emit_ledge(ledge_detector.push(ev), text)
+        flushed_events = detector.flush()
+        events += flushed_events
+        if ledge_detector is not None:
+            for ev in flushed_events:
+                _emit_ledge(ledge_detector.push(ev), text)
+            _emit_ledge(ledge_detector.flush(), text)
     events.sort(key=lambda e: (e.t, e.screen_side))
     for event in events:
         segmenter.push_event(event)
     games = segmenter.finish()
     write_jsonl(out / "stock_losses.jsonl", events)
+    if ledge_detector is not None:
+        ledge_events.sort(key=lambda e: (e.t_depart, e.screen_side))
+        write_jsonl(out / "ledge_departures.jsonl", ledge_events)
     write_jsonl(out / "games.jsonl", games)
     (out / "report.md").write_text(format_set_report(entry.vod_id, games, config), encoding="utf-8")
-    return {
+    model_versions = {**versions, "stock_losses": detector.model_version, "games": SEGMENT_VERSION}
+    if ledge_detector is not None:
+        model_versions["ledge_departures"] = ledge_detector.model_version
+    result: dict[str, Any] = {
         "video": {**asdict(stats), "last_t": round(stats.last_t, 3), "size_bytes": video.stat().st_size},
         "target_fps": config.target_fps,
         "observations": count,
-        "model_versions": {**versions, "stock_losses": detector.model_version, "games": SEGMENT_VERSION},
+        "model_versions": model_versions,
         "games": len(games),
         "kos": sum(g.ko_count for g in games),
         "gameplay_s": round(sum(g.duration_s for g in games), 3),
@@ -452,6 +563,9 @@ def _extract(
         "stock_loss_candidates_rejected": dict(Counter(r["why"] for r in detector.rejected)),
         "segmentation": games.meta,
     }
+    if ledge_detector is not None:
+        result["ledge_departure_events"] = len(ledge_events)
+    return result
 
 
 def process_vod(
@@ -487,6 +601,8 @@ def process_vod(
         "settings_id": _settings_id(entry, config, models),
         "models": models.provenance,
     }
+    if "m3" in models.provenance:
+        meta["m3_model_sha256"] = models.provenance["m3"]["sha256"]
     video: pathlib.Path | None = None
     ours = False  # downloaded here, so ours to delete
     try:
@@ -508,7 +624,7 @@ def process_vod(
                 meta.update(_extract(video, work, entry, geometry, config, models))
                 meta["status"] = "ok"
         except Exception as err:  # one bad video must not stop the others
-            meta["error"] = _without_names(f"{type(err).__name__}: {err}", entry, video)
+            meta["error"] = _without_names(f"{type(err).__name__}: {err}", entry, video, config)
             shutil.rmtree(work)
             work.mkdir()
         meta["runtime_s"] = round(time.monotonic() - begin, 2)
