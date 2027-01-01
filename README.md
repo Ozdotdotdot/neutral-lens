@@ -29,7 +29,7 @@ Given ordinary gameplay video—either **clean direct-capture / tournament VODs*
   - Summarizes stock losses, unanswered damage runs (`>=30%`), comebacks, ledge habits, **stage-control zone shares, corner/offstage pressure stretches, and spatial stock-loss situations**, citing every claim on the on-screen match clock (`G1 6:24 [video 2:47.4, 3:00.2]`) with explicit low-coverage honesty gates.
 - **Pillar 2 — Video-to-inputs inverse dynamics & closed-loop verifier (`src/smash_vl/m3/`)** ([docs/VIDEO-TO-INPUTS-DESIGN.md](docs/VIDEO-TO-INPUTS-DESIGN.md)):
   - 5-stage temporal inverse-dynamics network (`offline_vod` `+133 ms` lookahead, optical-flow camera tracking, stick×button coupling, strict unstored-input masking) across **12 unseen 5-stage games (`51,310` video-only rows, `83.8%` coverage)**: **`79.5%`** covered / **`66.6%`** overall state accuracy (vs `42.3%` prior), **`47.3%`** / **`39.7%`** 9-way stick (vs `26.5%`), **`34.0%`** / **`28.6%`** top-1 input (vs `18.1%`), **`62.0%`** covered top-5 (beats both priors on every stage), **`0.370`** `jump` PR-AUC (`3.4×` prior), and **`0.518`** `shield` PR-AUC (`4.2×` prior).
-  - Engine-agnostic **closed-loop verifier & retry reconstructor** (`closed_loop_verifier.py`, `SimulatorBackend` 3-method protocol ready for deterministic game engines): cuts trajectory error `25–32×` and lifts jump recovery from `3% → 92%` on noisy proposals with 50% missing video frames in synthetic platform-fighter benchmarks.
+  - Engine-agnostic **closed-loop verifier & retry reconstructor** (`closed_loop_verifier.py` + `mgpt_backend.py`, `SimulatorBackend` 3-method protocol): cuts trajectory error `25–32×` and lifts jump recovery `3% → 92%` in synthetic platform-fighter benchmarks, and on real match footage driving the real `mgpt-core` Rust engine (`17,000` steps/sec on CPU, 25-point analog stick grid + causal frame-0 offset calibration), cuts open-loop error from `28.5 → 4.0` world units (dev) and `67.3 → 2.7` world units (unseen excerpt, vs `0.39` 25-point oracle floor).
 
 ## Design Principles
 
@@ -39,7 +39,7 @@ Given ordinary gameplay video—either **clean direct-capture / tournament VODs*
    - `--crop x,y,w,h` (or automatic `neutral-lens localize`): gameplay sub-rectangle inside a tournament overlay
    - `--corners corners.txt`: 4-point perspective warp for oblique Switch webcam footage
 3. **Explicit uncertainty and causality.** Every observation emits `(frame, picture_id, t, seen_since, decided_t, screen_side, field, value, confidence, status, why, model_version)` with first-class `blank` vs. `unknown` states and duplicate-frame immunity.
-4. **No game assets or private footage in Git.** All 1,020+ automated tests run on synthetic OpenCV-drawn frames and synthetic physics fixtures; videos, trained weights, stage maps, and private datasets live outside Git.
+4. **No game assets or private footage in Git.** All 1,110+ automated tests run on synthetic OpenCV-drawn frames and synthetic physics fixtures; videos, trained weights, stage maps, and private datasets live outside Git.
 
 ## Quickstart
 
@@ -50,18 +50,26 @@ uv sync --extra dev
 # Run synthetic test suite
 OPENBLAS_NUM_THREADS=1 uv run pytest -q
 
+# End-to-end single-video Pillar 1 analysis (HUD + KOs + optional M3 tracking -> Markdown, HTML & JSON)
+OPENBLAS_NUM_THREADS=1 uv run neutral-lens analyze data/match.mp4 \
+  --m3-model data/models/m3_joint.onnx \
+  --timer-model data/models/timer_clean_v1.npz \
+  --damage-model data/models/damage_clean_v1.npz \
+  --out-dir data/match_out
+
 # Automatically localize a tournament VOD (full-frame vs shrunk/stretched overlay)
 uv run neutral-lens localize data/tournament.mp4
 
-# Build a resumable, segmented multi-game tournament dataset from a manifest
+# Build a resumable, segmented multi-game tournament dataset from a manifest (optional --m3-model)
 OPENBLAS_NUM_THREADS=1 uv run neutral-lens build-dataset \
   data/manifest.json data/dataset_out \
   --timer-model data/models/timer_clean_v1.npz \
   --damage-model data/models/damage_clean_v1.npz \
+  --m3-model data/models/m3_joint.onnx \
   --target-fps 15
 
-# Generate a citation-backed coaching brief (or ask a specific question)
-uv run neutral-lens coach data/dataset_out/vods/set_001
+# Generate a citation-backed coaching brief (Markdown, JSON, or standalone HTML) or ask a question
+uv run neutral-lens coach data/dataset_out/vods/set_001 --fmt html --out coaching.html
 uv run neutral-lens coach data/dataset_out/vods/set_001 --ask "What were the biggest runs?"
 
 # Export and serve a live auto-saving human review sheet for ledge or KO clips
@@ -88,5 +96,5 @@ uv run python -m smash_vl.eval.review_clips \
 - `src/smash_vl/readers/` — Causal video-only `localize`, `timer`, `damage`, `stocks`, `stock_loss`, `tracking`, `ledge`, and `learned_tracking` readers.
 - `src/smash_vl/dataset/` — Multi-game BO3/BO5 segmenter (`segment.py`) and resumable streaming dataset builder (`builder.py`).
 - `src/smash_vl/coach/` — Citation-backed coaching analytics (`analytics.py`), stage-control & spatial KO attribution (`stage_control.py`), and Markdown/HTML/JSON formatters (`report.py`).
-- `src/smash_vl/m3/` — Decoupled pseudo-label exporter (`pseudo_label.py`), PyTorch/ONNX CenterNet trainer (`train_detector.py`), inverse-dynamics proposals (`inverse_dynamics.py`), closed-loop verifier (`closed_loop_verifier.py`), and M3 eval harness (`eval_m3.py`).
+- `src/smash_vl/m3/` — Decoupled pseudo-label exporter (`pseudo_label.py`), PyTorch/ONNX CenterNet trainer (`train_detector.py`), inverse-dynamics proposals (`inverse_dynamics.py`), closed-loop verifier (`closed_loop_verifier.py`), real-engine adapter (`mgpt_backend.py`), and M3 eval harness (`eval_m3.py`).
 - `src/smash_vl/eval/` — Truth loaders, timer/damage/KO metrics, live HTTP review sheets (`review_clips.py`), event/non-event audit sampler (`audit_sampler.py`), paired telemetry ingest (`paired_ingest.py`), 3D `StageMap` camera/builder (`stage_camera.py`, `stage_map_builder.py`), and capture preflight (`capture_preflight.py`).

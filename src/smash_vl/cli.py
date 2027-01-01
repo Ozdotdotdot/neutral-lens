@@ -644,7 +644,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--overwrite", action="store_true", help="Reprocess already-completed VODs.")
 
     p_coach = sub.add_parser("coach", help="Generate a grounded coaching brief or answer a cited question on a processed VOD folder.")
-    p_coach.add_argument("vod_dir", help="Processed VOD directory (e.g. data/tournament_dataset_v2/out/vods/bobc8_001).")
+    p_coach.add_argument("vod_dir", help="Processed VOD directory (e.g. data/dataset_out/vods/set_001).")
     p_coach.add_argument("--ask", default=None, help="Optional coaching question (e.g. 'biggest runs', 'early KOs', 'won vs lost').")
     p_coach.add_argument("--fmt", choices=("markdown", "json", "html"), default="markdown")
     p_coach.add_argument("--out", default=None, help="Optional output file path (defaults to stdout).")
