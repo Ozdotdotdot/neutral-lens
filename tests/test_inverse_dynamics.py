@@ -542,6 +542,44 @@ def test_what_the_tracker_does_not_know_is_not_guessed():
     assert why(rows) == "fighter unknown"
 
 
+def test_a_single_missed_picture_is_bridged_but_not_two_and_not_the_future():
+    a, b = (600, 400), (640, 440)
+
+    def placed(rows, frame=12, mode="offline_vod"):
+        return idm.place_crop(idm.tracked_frames(rows, PLACE), frame, 0, mode, PLACE)
+
+    fighter_lost = seen_at(8, a, None) + seen_at(12, None, None) + seen_at(16, b, None)
+    assert placed(fighter_lost).centre.tolist() == [620, 460]
+    assert placed(fighter_lost, 10).centre.tolist() == [610, 450]  # between two pictures, one of them blank
+    assert placed(fighter_lost, 13, "causal") == "fighter unknown"  # frame 16 is not known yet
+    for bad in ({"stage": False}, {"sure": 0.1}):
+        stage_lost = seen_at(8, a, None) + seen_at(12, a, None, **bad) + seen_at(16, b, None)
+        assert placed(stage_lost).px_per_unit == 5
+    twice = seen_at(8, a, None) + seen_at(12, None, None) + seen_at(16, None, None) + seen_at(20, b, None)
+    assert placed(twice) == "fighter unknown"
+    assert placed(seen_at(8, a, None) + seen_at(12, None, None)) == "fighter unknown"
+    # Off the screen is an answer, not a miss.
+    away = seen_at(8, a, None) + seen_at(12, (*a, True), None) + seen_at(16, b, None)
+    assert placed(away) == "fighter off screen"
+
+
+def test_a_flow_carried_stage_gives_proposals_until_it_is_too_unsure(flat_video):
+    """Neither ledge is in view from frame 8 on. The stage is as good as its confidence, whatever is visible."""
+
+    def script(frame):
+        rows = seen_at(frame, (640, 420), (740, 400), sure=0.9 if frame < 8 else 0.5 * 0.985 ** (frame - 8))
+        if frame >= 8:
+            rows[0].value["visible"], rows[0].why = {"left": False, "right": False}, "flow-carried stage"
+        return rows
+
+    spy = SpyModel()
+    out = idm.propose_from_video(flat_video, ScriptedReader(script), spy.model, source_id="m")
+    asked = {a.frame for a in out.abstentions if "window" not in a.abstained}
+    assert {p.frame for p in out.proposals} >= set(range(8, 68, 4)) and asked == set(range(72, 92, 4))
+    assert {a.abstained for a in out.abstentions if a.frame in asked} == {"stage width only assumed"}
+    assert all(c[idm.CONTEXT.index("x")] == pytest.approx(0, abs=1e-6) for c in spy.context[::2])
+
+
 def test_a_video_gives_a_proposal_or_an_abstention_for_every_fighter_and_frame(flat_video, tmp_path):
     def script(frame):
         return seen_at(frame, None if 40 <= frame < 60 else (500 + frame, 420), (700, 420), stage=frame < 80)

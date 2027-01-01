@@ -782,13 +782,13 @@ def test_detected_ledges_fill_in_for_an_unknown_deck():
     assert all(r.status == "ok" and r.why == "both ledges detected" for r in decks)
     assert decks[0].value["left_ledge"] == pytest.approx([250, 430], abs=0.1)
     assert decks[0].model_version == "stage-ledges-v2+learned"
-    # The deck that M3 v2 finds itself is preferred.
+    # The deck that M3 v2 finds itself is preferred while the detector, asked each time, sees nothing else.
     calls = []
     clear = [Camera(1.0).view()] * 1 + [Camera(1.0, dx=n).view() for n in range(1, 12)]
     detector = LearnedDetector(lambda b: calls.append(1) or np.zeros((1, 6, 48, 80), np.float32), m)
     reader = HybridTrackingReader(ScreenGeometry.full(), stage=detector)
     decks = list(reader.observe((n, n / FPS, p) for n, p in enumerate(clear)))[0::3]
-    assert decks[-1].status == "ok" and decks[-1].why != "both ledges detected" and len(calls) < 6
+    assert decks[-1].status == "ok" and decks[-1].why == "ok" and len(calls) == len(clear)
     assert "no ledge detected" in decks[0].why
     assert StageGeometry.unknown().status == "unknown"
 

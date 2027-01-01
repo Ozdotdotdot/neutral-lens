@@ -109,6 +109,7 @@ class LedgeThresholds:
     # A hang is one fixed pose. A "hang" this much lower, this shortly before one, was the way up to it.
     approach_s: float = 1.0
     approach_low: float = 0.08
+    unseen_ledge_s: float = 0.35  # a ledge out of view for longer is not known well enough to hang from
     # Option, from the path during `option_s` after the departure.
     option_s: float = 0.7
     min_seen: float = 0.6
@@ -147,6 +148,7 @@ class _Sample:
     y: float  # stage widths below the deck; negative is above
     confidence: float
     ledge: Side
+    sure: bool = True  # this ledge was in view, or a moment ago
 
 
 @dataclass(slots=True)
@@ -209,6 +211,7 @@ class LedgeDepartureDetector:
         self.clock: float | None = None
         self._stage_ok = True
         self._stage_t: float | None = None
+        self._in_view: dict[str, bool] = {}  # per ledge: may a hang be told from it?
         self._hangs: dict[Side, _Hang | None] = {side: None for side in SIDES}
         self._episodes: list[_Episode] = []
         self._damage: dict[Side, _Damage] = {side: _Damage() for side in SIDES}
@@ -234,6 +237,9 @@ class LedgeDepartureDetector:
             self._losses.append(row)
         elif row.field == "stage_ledges":
             self._stage_ok, self._stage_t = row.value is not None, row.t
+            lately = float(row.meta.get("extrapolated_s") or 0.0) <= self.k.unseen_ledge_s
+            visible = (row.value or {}).get("visible") or {}
+            self._in_view = {side: seen or lately for side, seen in visible.items()}
         elif row.field == "fighter_pos" and row.screen_side in SIDES:
             self._on_fighter(row.screen_side, row)
         elif row.field == "damage_pct" and row.screen_side in SIDES:
@@ -293,7 +299,8 @@ class LedgeDepartureDetector:
             return None
         rel_x, rel_y = float(v["stage_rel_x"]), float(v["stage_rel_y"])
         confidence = 1.0 if row.confidence is None else float(row.confidence)
-        return _Sample(row.t, (abs(rel_x) - 1.0) / 2.0, rel_y, confidence, "left" if rel_x < 0 else "right")
+        ledge = "left" if rel_x < 0 else "right"
+        return _Sample(row.t, (abs(rel_x) - 1.0) / 2.0, rel_y, confidence, ledge, self._in_view.get(ledge, True))
 
     def _in_zone(self, s: _Sample, slack: float = 0.0) -> bool:
         k = self.k
@@ -305,6 +312,12 @@ class LedgeDepartureDetector:
     def _follow_hang(self, side: Side, hang: _Hang | None, s: _Sample, row: Observation) -> None:
         k = self.k
         arrived = s.t - self._seen_t[side] <= k.max_gap_s
+        if not s.sure:
+            # Where the ledge is out of view, its place is good enough to tell the corner from mid-stage, but not
+            # a hang from standing or jumping there. Such a picture says no more than one without a stage.
+            if hang and hang.last - hang.first < k.min_hang_s:
+                self._hangs[side] = None
+            return
         if hang is None:
             if self._in_zone(s):
                 self._hangs[side] = _Hang(s.t, s.t, s.ledge, [s], arrived)

@@ -11,7 +11,7 @@
 - **So fighters and ledges get a model each.** `--mode fighters` ignores the stage and gives 72, 27 and 71 pictures from the same clips instead of 24, 0 and 2. `--mode stage` ignores the fighters.
 - **`--mode stage` does not fix the hard stages.** It gives 43, 0 and 1. On `dev_ceo` and `dev_kag` most stage locks of M3 v2 were wrong, and are now left out. Ledges there need labels by hand.
 - **No AGPL code.** The trainer uses PyTorch and Torchvision (BSD-3-Clause), and the ONNX file runs in OpenCV. Nothing is added to what this project installs.
-- **Speed on `debian`:** 23 ms per picture with 4 threads, 47 ms with one, from picture to detections. The network runs only while a tag is missing.
+- **Speed on `debian`:** 23 ms per picture with 4 threads, 47 ms with one, from picture to detections. A fighter model runs only while a tag is missing, a stage model on every picture.
 
 ## 1. What exists now
 
@@ -185,15 +185,34 @@ The network finds bodies without names. With its tag hidden, P1 looks like P2, a
 
 The confidence of these rows is the score of the network, **not** a calibrated chance of being right. `name_chance` is one, but only about the name: on DEV matches, names at 0.90–0.95 were wrong in about 6%, and above 0.999 in about 1%. Names still go wrong in the first seconds of a game with exchanged HUD panels, while two fighters overlap, and when a contact leaves the colours misleading for several seconds.
 
-### One ledge in view
+### One ledge in view, or none
 
-At close zoom the other ledge is mostly out of view, and that is where hangs happen. `HybridStageTracker` therefore remembers the stage width from the last picture with both ledges, and zooms it along with the camera. One ledge with a score of at least 0.35 then gives the stage:
+At close zoom the other ledge is mostly out of view, and that is where hangs happen. In a scramble at mid-stage both are. `HybridStageTracker` therefore remembers the stage width and the ledge it saw last, and moves both along with the camera.
+
+**The width** comes from the last picture with both ledges, then from the zoom of the scenery, and is held to the size of the bodies. The detector was taught boxes of one fixed size in the world, so a body is about 0.08 stage widths wide, whoever the fighter is. `BodyRuler` reads the zoom from that, to some 6% per body, and the error does not grow with time. Each picture with both ledges corrects the ruler for the detector at hand.
+
+**One ledge** with a score of at least 0.35 gives the stage:
 
 - The visible ledge stays exactly where it was detected. The other one is placed one width away, with `visible` false and `extrapolated_s` since both were last seen.
 - After 1 s, the hidden ledge is no longer placed inside the picture: the stage reaches at least to the border.
-- After 15 s, or before both ledges were ever seen, a usual width of 1100 px takes its place, at a much lower confidence. `why` says `usual width`.
+- If neither both ledges nor a body have told the width for 15 s, or ever, a usual width of 1100 px takes its place, at a much lower confidence. `why` says `usual width`.
 
-The remembered width can be some 25% off after several seconds of zooming. Close to the visible ledge this hardly matters: a hanging fighter is about 0.03 stage widths away from it. **Far from it, `stage_rel_x` is only a rough number.** `stage_from_ledges` alone still answers `unknown` for one ledge.
+**No ledge**: the ledge seen last is carried along with the middle motion of the points near the deck, fighters left out. This lasts at most 2 s, and ends at a cut or without texture. `why` says `flow-carried stage`, `visible` is false for both, `extrapolated_s` counts from the last ledge in view, and the confidence falls from 0.5 to 0.22.
+
+**The classical tracker** answers only while it is not contradicted by detected ledges elsewhere or by the width. On DEV matches its locks without the detector were mostly on a wrong edge.
+
+On four DEV matches, against the cameras of a stage map (median and 90th percentile):
+
+| Stage from | Middle of the stage, in stage widths | Width, true is 1 (10th to 90th percentile) |
+|---|---:|---:|
+| both ledges | 0.002 / 0.005 | 0.99 to 1.01 |
+| one ledge, before | 0.079 / 0.204 | 0.62 to 1.15 |
+| one ledge, now | 0.026 / 0.074 | 0.87 to 1.08 |
+| no ledge, carried up to 2 s | 0.021 / 0.061 | 0.90 to 1.08 |
+
+Carrying the ledge with the motion of the classical tracker, and without the ruler, was off by 0.15 in the median: that motion assumes scenery far behind the stage, and here most of what moves is close to it.
+
+**A carried stage is good enough to say where on the stage a fighter is, not for a hang.** The hang zone is only 0.095 stage widths across. `LedgeDepartureDetector` therefore tells hangs only from a ledge that is in view, or was within the last 0.35 s.
 
 One model for both fighters and ledges runs once per picture, not twice.
 

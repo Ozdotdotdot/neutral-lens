@@ -62,7 +62,7 @@ Frame `f` counts fight frames. The action of `f` changes the state of `f` itself
 2. The two ledges give the scale and the middle of the stage. The only outside number is the stage's width in units, a constant of the stage.
 3. The tracker's point is above the head. The feet are taken 16 units below it. That is the convention of the tracker's training labels, and on the validation matches the median was 16 under a tag and 20 for a body without one.
 4. A frame between two tracked ones lies on the line between them, if both are known and at most 6 frames apart. In `causal` mode the later one is never used.
-5. Every asked frame and fighter gets an `ActionProposal` or an `Abstention` with its reason: fighter unknown, fighter off screen, stage unknown, stage width only assumed, fighter outside the picture, window leaves the video.
+5. Every asked frame and fighter gets an `ActionProposal` or an `Abstention` with its reason: fighter unknown, fighter off screen, stage unknown, stage width only assumed, fighter outside the picture, window leaves the video. A stage carried through a moment without ledges counts as known while its confidence is at least 0.2. A stage or fighter that was missed for a single picture is placed on the line between its neighbours.
 
 - **An abstention is not "neutral".** It says that nobody looked.
 - **A lost opponent is no reason to abstain.** The context then says that none was seen. Training hides the opponent in part of the rows, so that this is nothing new to the network.

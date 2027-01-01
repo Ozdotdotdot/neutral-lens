@@ -103,8 +103,8 @@ def test_the_remembered_width_stays_in_bounds():
     stage.see((240, 430), (1040, 430))
     for _ in range(40):
         wide = stage.see(right=(900, 430), zoom=1.1)
-    assert wide.stage_width_px == 1600
-    for _ in range(12):
+    assert wide.stage_width_px == HybridStageTracker.WIDTHS[1]
+    for _ in range(16):
         narrow = stage.see(right=(200, 430), zoom=0.7)
     assert narrow.stage_width_px == 300
 
@@ -191,6 +191,151 @@ def test_a_hang_at_the_only_ledge_in_view_is_an_event():
         events = list(LedgeDepartureDetector().process_stream(merge_ledge_streams(rows, damage)))
         assert [(e.screen_side, e.ledge_side) for e in events] == [("left", "right")]
         assert events[0].t_grab == pytest.approx(0.8, abs=0.1) and events[0].t_depart == pytest.approx(1.6, abs=0.1)
+
+
+# -------------------------------------------------------------- no ledge in view
+
+
+class Flow:
+    """What `_CameraFlow` leaves behind: points before and now, and the zoom."""
+
+    def __init__(self, tracks, scale):
+        self.tracks, self.scale = tracks, scale
+
+
+class Blind(Stage):
+    """A stage behind a camera that is known exactly. World units are pixels at zoom 1."""
+
+    LEFT, RIGHT, DECK = -400.0, 400.0, 0.0
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.zoom, self.x, self.y = 1.0, 0.0, 0.0
+        self.deck.flow, self.deck.cut = Flow(None, None), False
+        rng = np.random.default_rng(0)
+        self.scenery = np.column_stack([rng.uniform(-300, 300, 60), rng.uniform(-20, 100, 60)])
+
+    def at(self, points):
+        return (np.asarray(points, float) - (self.x, self.y)) * self.zoom + (640, 430)
+
+    def look(self, *, zoom=1.0, x=0.0, y=0.0, bodies=(), wild=0, blind=False, cut=False, texture=True, dt=DT):
+        """The next picture. `wild` points move with a fighter; `blind` hides the ledges from the detector."""
+        before, old = self.at(self.scenery), self.zoom
+        self.zoom, self.x, self.y = zoom, x, y
+        now = self.at(self.scenery)
+        now[:wild] += 60
+        self.deck.flow = Flow((before, now) if texture else None, zoom / old if texture else None)
+        self.deck.cut, self.t = cut, self.t + dt
+        self.found = []
+        for name, world in (("ledge_left", self.LEFT), ("ledge_right", self.RIGHT)):
+            u, v = self.at((world, self.DECK))
+            if 0 <= u < 1280 and not blind:
+                self.found.append(Detection(name, 0.8, u, v, 36.0, 36.0))
+        width = (self.RIGHT - self.LEFT) * zoom
+        size = [k * width * (width / 1250) ** (learned_tracking.BodyRuler.SHRINK - 1) for k in learned_tracking.BodyRuler.SHARE]
+        self.found += [Detection("fighter", 0.7, *self.at(world), *size) for world in bodies]
+        return self.tracker.push(self.t, PICTURE)
+
+    def error(self, stage):
+        """The farthest ledge from its true place, in stage widths."""
+        true = self.at([(self.LEFT, self.DECK), (self.RIGHT, self.DECK)])
+        return np.abs(np.array([stage.left_ledge, stage.right_ledge]) - true).max() / (true[1, 0] - true[0, 0])
+
+
+def test_the_stage_is_carried_while_both_ledges_are_out_of_view():
+    stage = Blind()
+    assert stage.look().why == "both ledges detected"
+    last = 1.0
+    for n in range(1, 25):  # zoom in to mid-stage, then pan
+        got = stage.look(zoom=min(2.0, 1.0 + 0.1 * n), x=max(0, n - 10) * 3.0, y=-1.0 * n, wild=15)
+        if got.visible == (False, False):
+            assert got.status == "ok" and got.why == "flow-carried stage"
+            assert stage.error(got) < 0.01
+            assert 0 < got.confidence < min(last, 0.51)  # ever less sure, and less than with a ledge in view
+            last = got.confidence
+    assert got.visible == (False, False) and got.stage_width_px == pytest.approx(1600, rel=0.01)
+    assert got.left_ledge[0] < 0 and got.right_ledge[0] > 1280
+    assert got.extrapolated_s == pytest.approx(sum(1 for n in range(1, 25) if 1 + 0.1 * n > 1.6) * DT, abs=DT + 1e-3)
+    assert stage.tracker.width_px == got.stage_width_px
+
+
+def test_a_carried_stage_ends_after_a_while():
+    stage = Blind(max_blind_s=1.0)
+    stage.look()
+    answers = [stage.look(blind=True).status for _ in range(20)]
+    assert answers == ["ok"] * 15 + ["unknown"] * 5
+    assert stage.look().why == "both ledges detected"  # and comes back as if nothing had been
+    assert stage.look(blind=True).status == "ok"
+
+
+@pytest.mark.parametrize("trouble", [{"cut": True}, {"texture": False}])
+def test_a_cut_or_a_picture_without_texture_ends_a_carried_stage(trouble):
+    stage = Blind()
+    stage.look()
+    assert stage.look(blind=True).status == "ok"
+    assert stage.look(blind=True, **trouble).status == "unknown"
+    assert stage.look(blind=True).status == "unknown"  # where the stage is now, nobody knows any more
+    assert stage.look().status == "ok"
+
+
+def test_a_stage_never_seen_is_not_carried():
+    stage = Blind()
+    assert stage.look(blind=True, bodies=[(0, -80)]).status == "unknown"
+
+
+def test_the_size_of_the_bodies_corrects_a_wrong_zoom():
+    """Zoom errors add up from picture to picture. Bodies tell the zoom anew each time."""
+    ends = []
+    for bodies in ([], [(-60, -90), (50, -120)]):
+        stage = Blind()
+        stage.look(bodies=bodies)
+        for n in range(1, 24):
+            stage.zoom /= 1.02  # the flow believes in 2% more than there was, every time
+            got = stage.look(zoom=1.0 + 0.04 * min(n, 20), blind=True, bodies=bodies)
+        ends.append(got.stage_width_px / (800 * stage.zoom))
+    assert ends[0] > 1.4 and ends[1] == pytest.approx(1.0, abs=0.08)
+
+
+def test_a_body_gives_the_width_that_no_full_view_has_given():
+    stage = Blind()
+    one = stage.look(zoom=1.8, x=-200, bodies=[(-150, -90)])
+    assert one.visible == (True, False) and one.stage_width_px == pytest.approx(1440, rel=0.02)
+    assert one.confidence > 0.5  # nothing is only assumed here
+    assert Blind().look(zoom=1.8, x=-200).confidence < 0.2
+
+
+def test_the_ruler_learns_the_boxes_of_another_detector():
+    ruler, big = learned_tracking.BodyRuler(), [Detection("fighter", 0.9, 600, 300, 160.0, 210.0)]
+    assert ruler.stage_width(big) > 1800
+    for _ in range(400):
+        ruler.learn(big, 1000.0)
+    assert ruler.stage_width(big) == pytest.approx(1000, rel=0.05)
+    assert ruler.stage_width([]) is None
+
+
+def test_the_classical_tracker_is_not_believed_against_the_detector():
+    wrong = StageGeometry((300, 300), (700, 300), 300, 400.0, 0.9, "ok")  # a platform
+    stage = Blind()
+    stage.deck.answer = wrong
+    assert stage.look(blind=True) is wrong  # nothing speaks against it
+    assert stage.look(bodies=[(0, -80)]).left_ledge == (240, 430)  # ledges elsewhere
+    assert stage.look(blind=True, bodies=[(0, -80)]).why == "flow-carried stage"  # bodies too large for it
+
+
+@pytest.mark.parametrize("unseen_s, events", [(0.2, 1), (1.0, 0)])
+def test_nobody_hangs_from_a_ledge_that_is_long_out_of_view(unseen_s, events):
+    """Out of view for a moment, as behind the fighter's own body, a ledge is still where it was."""
+    rows = []
+    for n in range(60):
+        t = n * DT
+        hangs = 1.0 <= t < 1.8
+        visible = {"left": False, "right": False}
+        value = {"left_ledge": [-300, 430], "right_ledge": [1300, 430], "deck_y": 430, "stage_width_px": 1600, "visible": visible}
+        rows.append(obs(t, "global", "stage_ledges", value, meta={"extrapolated_s": unseen_s}))
+        out, y = (0.015, -0.02) if hangs else (-0.2, -0.15)
+        place = {"x": 0.0, "y": 0.0, "offscreen": False, "stage_rel_x": 1 + 2 * out, "stage_rel_y": y}
+        rows.append(obs(t, "left", "fighter_pos", place))
+    assert len(list(LedgeDepartureDetector().process_stream(rows))) == events
 
 
 # ------------------------------------------------------------ one run per picture

@@ -766,20 +766,70 @@ class HybridFighterTracker:
         self.tags.note_body(t, side, d.x, d.y, d.size * _Body.UNIT / _Body.BOX[0])
 
 
+class BodyRuler:
+    """Tells the zoom from how large the bodies are drawn, also with no ledge in the picture.
+
+    The detector learned boxes of one fixed size in the world, whoever the fighter is: a body is some
+    0.08 stage widths wide. Each picture with both ledges corrects that for the detector at hand. One
+    body tells the stage width to some 6%, and that error does not grow with time.
+    """
+
+    SHARE = (0.0815, 0.112)  # width and height of a body box, in stage widths, for a stage as wide as `MIDDLE`
+    MIDDLE = 1250.0
+    SHRINK = 0.93  # like most detectors, it draws small bodies a little too large, and large ones too small
+    WEIGHT = 20  # `SHARE` counts like this many pictures
+    PULL = 0.3  # share of a difference to the carried width that one picture corrects
+
+    def __init__(self) -> None:
+        self._middle = np.log(self.SHARE) + math.log(self.MIDDLE)  # logarithms of the box for a stage as wide as `MIDDLE`
+        self._lessons = self.WEIGHT
+
+    @staticmethod
+    def _size(bodies: Sequence[Detection]) -> np.ndarray:
+        return np.log([(d.w, d.h) for d in bodies]).mean(axis=0)
+
+    def learn(self, bodies: Sequence[Detection], width: float) -> None:
+        if bodies:
+            self._lessons += 1
+            middle = self._size(bodies) - self.SHRINK * math.log(width / self.MIDDLE)
+            self._middle = self._middle + (middle - self._middle) / self._lessons
+
+    def stage_width(self, bodies: Sequence[Detection]) -> float | None:
+        if not bodies:
+            return None
+        return self.MIDDLE * math.exp(float((self._size(bodies) - self._middle).mean()) / self.SHRINK)
+
+
+@dataclass(slots=True)
+class _Anchor:
+    """The ledge that was seen last, carried along with the camera."""
+
+    side: Side
+    at: np.ndarray  # canonical pixels, mostly outside the picture
+    seen_t: float
+
+
 class HybridStageTracker:
     """`StageLedgeTracker`, and detected ledges where it has no answer. For `observe_tracking`.
 
     `detect` gives the `Detection`s of a picture, or a finished `StageGeometry`.
 
     At close zoom, as at most ledge hangs, the other ledge is out of view. The stage width is therefore
-    remembered from the last picture with both ledges, and zoomed along with the camera. One detected
-    ledge of at least `min_single` then gives the stage, with the hidden ledge `visible` false and
-    `extrapolated_s` since both were last seen. After `carry_s`, or before both were ever seen, a
-    `usual_width` takes its place, at a much lower confidence. It is wider than most full views, for the
-    camera is closer when a ledge is out of view.
+    remembered from the last picture with both ledges, zoomed along with the camera, and held to what
+    the size of the bodies says (`BodyRuler`). One detected ledge of at least `min_single` then gives the
+    stage, with the hidden ledge `visible` false and `extrapolated_s` since both were last seen. If
+    nothing has told the width for `carry_s`, or ever, a `usual_width` takes its place, at a much lower
+    confidence. It is wider than most full views, for the camera is closer when a ledge is out of view.
+
+    In a scramble at mid-stage both ledges are out of view. Then the ledge seen last is carried along with
+    what moves near the deck, for at most `max_blind_s`, and `visible` is false for both. A cut or a
+    picture without texture ends that. Such a stage says where on it a fighter is to some 0.03 stage
+    widths. That is too coarse for a hang, which `LedgeDepartureDetector` knows.
+
+    The classical tracker counts only while the detector and the bodies do not contradict it.
     """
 
-    WIDTHS = (300.0, 1600.0)
+    WIDTHS = (300.0, 2800.0)
 
     def __init__(
         self,
@@ -791,40 +841,103 @@ class HybridStageTracker:
         carry_s: float = 15.0,
         usual_width: float = 1100.0,
         settle_s: float = 1.0,
+        max_blind_s: float = 2.0,
     ):
         self.detect = detect
         self.deck = deck or StageLedgeTracker()
         self.version = f"{STAGE_VERSION}+{version}"
         self.min_single, self.carry_s = min_single, carry_s
         self.usual_width, self.settle_s = usual_width, settle_s
+        self.max_blind_s = max_blind_s
+        self.ruler = BodyRuler()
         self._width: float | None = None
         self._carried: float | None = None  # stage width in the present picture
+        self._sized_t: float | None = None  # when both ledges or a body last told it
+        self._told_t: float | None = None  # when a body last told it
         self._full_t: float | None = None  # when both ledges were last seen
         self._start_t: float | None = None
+        self._anchor: _Anchor | None = None
 
     def push(self, t: float, picture: np.ndarray) -> StageGeometry:
         self._start_t = t if self._start_t is None else self._start_t
-        geometry = self.deck.push(t, picture)
-        self._width = self.deck.width_px
-        if self._carried is not None and self.motion is not None:
-            self._carried = float(np.clip(self._carried * float(self.motion[0, 0]), *self.WIDTHS))
-        if geometry.status == "ok":
-            self._remember(t - geometry.extrapolated_s, geometry.stage_width_px, 1.0)
-            return geometry
+        deck = self.deck.push(t, picture)
         answer = self.detect(picture)
-        if isinstance(answer, StageGeometry):
-            found, single = answer, None
-        else:
-            answer = list(answer)
-            found, single = stage_from_ledges(answer), self._single(t, answer)
+        finished = answer if isinstance(answer, StageGeometry) else None
+        seen = [] if finished else list(answer)
+        bodies = [d for d in seen if d.name in FIGHTER_NAMES and d.score >= 0.3 and min(d.w, d.h) > 0]
+        self._follow_camera(t, bodies)
+        self._width = self.deck.width_px
+        if deck.status == "ok" and not self._contradicted(t, deck, seen):
+            self._remember(t - deck.extrapolated_s, deck.stage_width_px, 1.0)
+            self._hold(t, deck)
+            return deck
+        found = finished or stage_from_ledges(seen)
         if found.status == "ok":
             self._remember(t, found.stage_width_px, 0.5)
-        elif single is not None:
-            found = single
+            self.ruler.learn(bodies, found.stage_width_px)
         else:
-            return replace(geometry, why=f"{geometry.why}; {found.why}")
+            why = f"{deck.why}; {found.why}"
+            found = self._single(t, seen) or self._blind(t)
+            if found is None:
+                return StageGeometry.unknown(why)
+        self._hold(t, found)
         self._width = found.stage_width_px
         return found
+
+    def _contradicted(self, t: float, deck: StageGeometry, seen: Sequence[Detection]) -> bool:
+        """The classical tracker takes any long edge for the deck. Ledges elsewhere, or bodies of another size, say no."""
+        if self._told_t is not None and t - self._told_t <= self.settle_s:
+            if abs(math.log(deck.stage_width_px / self._carried)) > 0.25:
+                return True
+        ledges = {side: d for side, d in _best_ledges(seen).items() if d.score >= self.min_single}
+        places = {"left": deck.left_ledge, "right": deck.right_ledge}
+        return any(math.dist((d.x, d.y), places[side]) > 0.06 * deck.stage_width_px for side, d in ledges.items())
+
+    # ---- what the camera did
+
+    def _follow_camera(self, t: float, bodies: Sequence[Detection]) -> None:
+        """Carry the width and the ledge seen last into this picture."""
+        flow = getattr(self.deck, "flow", None)
+        if flow is not None:
+            zoom = flow.scale or 1.0
+        else:
+            zoom = 1.0 if self.motion is None else float(self.motion[0, 0])
+        told = self.ruler.stage_width(bodies)
+        before = self._carried
+        if before is not None:
+            width = before * zoom
+            if told is not None:
+                width *= (told / width) ** self.ruler.PULL
+            self._carried = float(np.clip(width, *self.WIDTHS))
+        elif told is not None:
+            self._carried = float(np.clip(told, *self.WIDTHS))
+        if told is not None:
+            self._sized_t = self._told_t = t
+        if self._anchor is None:
+            return
+        shift = None
+        if before is not None and flow is not None and flow.tracks is not None and not self.deck.cut:
+            zoom = self._carried / before
+            shift = self._shift(*flow.tracks, zoom, bodies)
+        if shift is None:
+            self._anchor = None
+        else:
+            self._anchor.at = zoom * self._anchor.at + shift
+
+    def _shift(self, a: np.ndarray, b: np.ndarray, zoom: float, bodies: Sequence[Detection], least: int = 6) -> np.ndarray | None:
+        """How the stage moved besides the zoom: the middle of what moved near the deck, fighters left out."""
+        free = np.ones(len(a), bool)
+        for d in bodies:
+            free &= (np.abs(a[:, 0] - d.x) > 0.6 * d.w) | (a[:, 1] < d.y - 10) | (a[:, 1] > d.y + d.h)
+        below = (a[:, 1] - self._anchor.at[1]) / self._carried
+        near = free & (below > -0.06) & (below < 0.2)
+        # Behind the deck the scenery moves a little less, but still nearly alike.
+        for chosen in (near, free):
+            if chosen.sum() >= least:
+                return np.median(b[chosen] - zoom * a[chosen], axis=0)
+        return None
+
+    # ---- what is remembered
 
     def _remember(self, seen_t: float, width: float, rate: float) -> None:
         """Both ledges were seen: smooth over the jitter of the detector, but not over a jump."""
@@ -832,6 +945,17 @@ class HybridStageTracker:
         jump = before is None or abs(width / before - 1.0) > 0.15
         self._carried = width if jump else before + rate * (width - before)
         self._full_t = seen_t
+        self._sized_t = max(seen_t, self._sized_t or seen_t)
+
+    def _hold(self, t: float, stage: StageGeometry) -> None:
+        """Of two ledges in view, the one that is nearer to the middle of the picture goes last."""
+        places = {side: at for side, at, seen in zip(SIDES, (stage.left_ledge, stage.right_ledge), stage.visible) if seen}
+        if places:
+            side = min(places, key=lambda s: abs(places[s][0] - SCREEN[0] / 2))
+            self._anchor = _Anchor(side, np.array(places[side], float), t)
+
+    def _known(self, t: float) -> bool:
+        return self._sized_t is not None and t - self._sized_t <= self.carry_s
 
     def _single(self, t: float, answer: Iterable[Detection]) -> StageGeometry | None:
         best = _best_ledges(answer)
@@ -841,7 +965,7 @@ class HybridStageTracker:
         if ledge.score < self.min_single:
             return None
         away = t - (self._start_t if self._full_t is None else self._full_t)
-        known = self._full_t is not None and away <= self.carry_s
+        known = self._known(t)
         width = self._carried if known else self.usual_width
         if not known or away > self.settle_s:
             # The other ledge is not in the picture, so the stage reaches at least to its border.
@@ -851,8 +975,21 @@ class HybridStageTracker:
             self._carried = width
         return stage_from_one_ledge(
             side, ledge, width, extrapolated_s=away,
-            confidence=ledge.score * (0.8 * math.exp(-away / 10.0) if known else 0.15),
+            confidence=ledge.score * (0.8 * math.exp(-(t - self._sized_t) / 10.0) if known else 0.15),
             why=f"single ledge + {'carried' if known else 'usual'} width",
+        )  # fmt: skip
+
+    def _blind(self, t: float) -> StageGeometry | None:
+        """No ledge in view: the stage where the camera has carried it, for a short while."""
+        anchor = self._anchor
+        if anchor is None or not self._known(t) or t - anchor.seen_t > self.max_blind_s:
+            return None
+        (x, y), width = (float(v) for v in anchor.at), self._carried
+        left, right = ((x, y), (x + width, y)) if anchor.side == "left" else ((x - width, y), (x, y))
+        away = t - anchor.seen_t
+        return StageGeometry(
+            left, right, y, width, round(0.5 * math.exp(-away / 2.5), 4), "ok",
+            visible=(False, False), extrapolated_s=round(away, 3), why="flow-carried stage",
         )  # fmt: skip
 
     @property

@@ -1247,7 +1247,11 @@ class VideoPlacement:
     ledge_x: float = ExtractConfig().ledge_x
     tag_up: float = 16.0  # stage units from the feet to the point that the tracker reports
     max_gap: int = 6  # frames between two tracked pictures that may be bridged
+    max_blink: int = 8  # frames between two sightings with none in between: one missed picture at 15 per second
     min_stage_confidence: float = 0.2  # a stage width that the reader only assumed stays below
+
+
+OFF_SCREEN = "fighter off screen"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1276,7 +1280,7 @@ def tracked_frames(rows: Iterable[Observation], placement: VideoPlacement = Vide
         elif row.field == "fighter_pos":
             entry[row.screen_side] = "fighter unknown"
             if known:
-                entry[row.screen_side] = "fighter off screen" if row.value["offscreen"] else np.array([row.value["x"], row.value["y"]], float)
+                entry[row.screen_side] = OFF_SCREEN if row.value["offscreen"] else np.array([row.value["x"], row.value["y"]], float)
     return [
         TrackedFrame(f, e["t"], e.get("stage", "stage unknown"), tuple(e.get(side, "fighter unknown") for side in SIDES))
         for f, e in sorted(frames.items())
@@ -1287,6 +1291,31 @@ def _between(a: np.ndarray | str, b: np.ndarray | str, share: float) -> np.ndarr
     if isinstance(a, str) or isinstance(b, str):
         return a if isinstance(a, str) else b
     return a + share * (b - a)
+
+
+def _over_a_blink(
+    now: np.ndarray | str, tracked: Sequence[TrackedFrame], i: int, anchor: int, seat: int | None, max_blink: int
+) -> np.ndarray | str:
+    """`now`, or if that is unknown, the place on the line between the last sighting and the next one.
+
+    It is the stage's place if `seat` is `None`. `i` is the last tracked frame up to the anchor. Whoever
+    is off the screen was seen to be there: nothing is drawn across that.
+    """
+    if not isinstance(now, str) or now == OFF_SCREEN:
+        return now
+    ends = []
+    for steps in (range(i, -1, -1), range(i + 1, len(tracked))):
+        for k in steps:
+            value = tracked[k].stage if seat is None else tracked[k].fighters[seat]
+            if not isinstance(value, str):
+                ends.append((tracked[k].frame, value))
+                break
+            if value == OFF_SCREEN or abs(tracked[k].frame - anchor) > max_blink:
+                return now
+    if len(ends) < 2 or ends[1][0] - ends[0][0] > max_blink:
+        return now
+    (f0, a), (f1, b) = ends
+    return a + (anchor - f0) / (f1 - f0) * (b - a)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1301,8 +1330,9 @@ class Placed:
 def place_crop(tracked: Sequence[TrackedFrame], frame: int, seat: int, mode: str, placement: VideoPlacement = VideoPlacement()) -> Placed | str:
     """The crop for the action of `frame`, from tracker rows alone, or the reason why there is none.
 
-    A frame between two tracked ones lies on the line between them, if both are known. In causal mode
-    the later one must not be used: the last one at or before the anchor frame stands for it.
+    A frame between two tracked ones lies on the line between them, if both are known. So does the stage
+    or a fighter that the tracker missed for a single picture (`max_blink`). In causal mode the later
+    one must not be used: the last one at or before the anchor frame stands for it.
     """
     anchor = anchor_frame(frame, mode)
     i = bisect.bisect_right(tracked, anchor, key=lambda k: k.frame) - 1
@@ -1320,6 +1350,9 @@ def place_crop(tracked: Sequence[TrackedFrame], frame: int, seat: int, mode: str
         share = (anchor - a.frame) / (b.frame - a.frame)
         stage = _between(a.stage, b.stage, share)
         points = tuple(_between(p, q, share) for p, q in zip(a.fighters, b.fighters))
+    if mode != "causal":
+        stage = _over_a_blink(stage, tracked, i, anchor, None, placement.max_blink)
+        points = tuple(_over_a_blink(p, tracked, i, anchor, k, placement.max_blink) for k, p in enumerate(points))
     own, other = points[seat], points[1 - seat]
     if isinstance(own, str):
         return own

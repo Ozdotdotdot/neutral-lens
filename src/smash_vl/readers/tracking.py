@@ -143,6 +143,8 @@ class _CameraFlow:
     """
 
     def __init__(self) -> None:
+        self.tracks: tuple[np.ndarray, np.ndarray] | None = None  # points before and now, canonical pixels
+        self.scale: float | None = None  # zoom of the scenery since the picture before, if it is known
         self._grey: np.ndarray | None = None
         self._open = np.full((SCREEN[1] // 4, SCREEN[0] // 4), 255, np.uint8)
         for x, y, w, h in HUD_BOXES:
@@ -152,6 +154,7 @@ class _CameraFlow:
         """2x3 matrix in canonical pixels, or `None` at a cut or without enough texture."""
         grey = cv2.resize(half_grey, (SCREEN[0] // 4, SCREEN[1] // 4), interpolation=cv2.INTER_AREA)
         before, self._grey = self._grey, grey
+        self.tracks = self.scale = None
         if before is None:
             return None
         points = cv2.goodFeaturesToTrack(before, 120, 0.01, 9, mask=self._open)
@@ -159,6 +162,7 @@ class _CameraFlow:
             return None
         moved, ok, _ = cv2.calcOpticalFlowPyrLK(before, grey, points, None, winSize=(13, 13), maxLevel=3)
         keep = ok.ravel() == 1
+        self.tracks = 4.0 * points[keep, 0], 4.0 * moved[keep, 0]
         if keep.sum() < 12:
             return None
         matrix, inliers = cv2.estimateAffinePartial2D(
@@ -166,8 +170,10 @@ class _CameraFlow:
         )
         if matrix is None or inliers.sum() < max(8, 0.2 * keep.sum()):
             return None
-        if not 0.85 < math.hypot(matrix[0, 0], matrix[1, 0]) < 1.18:
+        scale = math.hypot(matrix[0, 0], matrix[1, 0])
+        if not 0.85 < scale < 1.18:
             return None
+        self.scale = scale
         matrix[:, 2] *= 4
         return matrix
 
@@ -259,6 +265,7 @@ class StageLedgeTracker:
         self.reentry_px: list[tuple[float, float]] = []  # (t, error) each time a hidden ledge came back
         self.relocks: list[tuple[float, str]] = []  # (t, how) each time a lock began
         self.motion: np.ndarray | None = None  # 2x3, canonical: stage plane, last picture to this one
+        self.cut = False  # this picture has little in common with the one before
         self._ghost: _Ghost | None = None
         self._flow = _CameraFlow()
         self._memory = _CornerMemory()
@@ -396,6 +403,11 @@ class StageLedgeTracker:
     # ---- camera
 
     @property
+    def flow(self) -> _CameraFlow:
+        """What moved how far since the picture before, whatever plane it is in."""
+        return self._flow
+
+    @property
     def width_px(self) -> float | None:
         """Best guess of the stage width, also without a lock. For sizes, not for positions."""
         if self._left is not None:
@@ -487,9 +499,11 @@ class StageLedgeTracker:
         self._last_t = t
         self._half = half
         before = None if self._left is None else (self._left.copy(), self._right.copy())
+        self.cut = False
         if self._grey is not None:
             old, new = (cv2.resize(g, (64, 36), interpolation=cv2.INTER_AREA) for g in (self._grey, grey))
             if float(cv2.absdiff(old, new).mean()) > self.cut_level:
+                self.cut = True
                 self._lose()
                 if self._ghost:  # A flash or a cut: the zoom is probably about the same, the place may not be.
                     self._ghost.doubt += 0.1
