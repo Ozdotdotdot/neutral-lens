@@ -9,14 +9,17 @@ from __future__ import annotations
 import html
 import json
 import re
-from dataclasses import fields, is_dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, fields, is_dataclass
 from typing import Any
 
 from smash_vl.coach.analytics import (
     INTENTS,
     SIDES,
+    Answer,
     Citation,
     SetCoachingSummary,
+    Side,
     Statement,
     answer_question,
     cite_run,
@@ -24,6 +27,7 @@ from smash_vl.coach.analytics import (
     describe_death,
     describe_run,
 )
+from smash_vl.coach.neutral import answer_neutral, top_punishes
 from smash_vl.coach.stage_control import STAGE_INTENTS, StageScope, answer_stage, worst_first
 
 REPORT_VERSION = "coach-report-v2"
@@ -42,6 +46,46 @@ CAVEATS = (
     'followed" is an order in time, not a cause.',
 )
 NONE = "–"
+
+# Match HUD side words ("left" / "right") while leaving stage geometry ("left ledge",
+# "right corner") and verbs ("left the ledge", "left out") untouched.
+_SIDE_TOKEN = re.compile(
+    r"\b(?P<side>left|right)\b(?!\s+(?:the\s+ledge\b|ledge\b|corner\b|out\b))"
+)
+_NEUTRAL_ZONE_NAMES = {
+    "center_stage": "center stage",
+    "corner": "corner",
+    "offstage": "offstage",
+    "unknown": "unknown",
+}
+
+
+def normalize_side_names(side_names: Mapping[Side, str] | None) -> dict[Side, str] | None:
+    """Validate optional display-only labels for `"left"` and `"right"`."""
+    if not side_names:
+        return None
+    cleaned: dict[Side, str] = {}
+    for side in SIDES:
+        raw = side_names.get(side)
+        if raw is not None:
+            label = " ".join(str(raw).replace("|", "/").split()).strip()
+            if label:
+                cleaned[side] = label
+    return cleaned or None
+
+
+def apply_side_names(text: str, side_names: Mapping[Side, str] | None) -> str:
+    """Presentation-only substitution of `"left"` / `"right"` HUD side tokens."""
+    names = normalize_side_names(side_names)
+    if not names:
+        return text
+    return _SIDE_TOKEN.sub(lambda m: names.get(m.group("side"), m.group(0)), text)  # type: ignore[arg-type]
+
+
+def _side_label(side: str, names: dict[Side, str] | None) -> str:
+    if not names:
+        return side
+    return names.get(side, side)  # type: ignore[arg-type]
 
 
 def _plain(value: Any) -> Any:
@@ -108,7 +152,8 @@ def _table(head: list[str], rows: list[list[Any]]) -> list[str]:
 def _has_game_clock(s: SetCoachingSummary) -> bool:
     deaths = [d.citation for g in s.games for p in g.profiles.values() for d in p.deaths]
     departures = [d.citation for p in (s.ledge or {}).values() for d in p.departures]
-    cited = [*(g.citation for g in s.games), *deaths, *(r.citation for r in s.runs), *departures]
+    openings = [o.citation for g in s.games if g.neutral is not None for o in g.neutral.openings]
+    cited = [*(g.citation for g in s.games), *deaths, *(r.citation for r in s.runs), *departures, *openings]
     return any(c.game_clock is not None for c in cited)
 
 
@@ -143,20 +188,81 @@ _SITUATION_NAMES = {
 }
 
 
-def _stage_section(s: SetCoachingSummary, max_spans: int) -> list[str]:
+def _neutral_section(s: SetCoachingSummary, max_runs: int, names: dict[Side, str] | None) -> list[str]:
+    lines = ["", "## Neutral & punish game", ""]
+    said, notes = answer_neutral(s.counted, cfg=s.config.neutral, max_highlights=0)
+    lines += [f"- {apply_side_names(str(x), names)}" for x in said]
+    lines += [f"- *{apply_side_names(n, names)}*" for n in notes]
+    n = s.neutral
+    if not n.coverage_ok:
+        return lines
+
+    has_zones = n.zone_tracking_available
+    head = ["Side", "Openings won", "Win share", "Total dmg", "Avg dmg / opening", "Median dmg", "KO conversions", "KO conv. rate"]
+    if has_zones:
+        head.append("By zone (C / Cor / Off / Unk)")
+    rows = []
+    for side in SIDES:
+        p = n.sides[side]
+        row: list[Any] = [
+            _side_label(side, names),
+            p.openings_won,
+            _share(p.neutral_win_share),
+            f"{p.total_damage}%",
+            _pct(p.mean_damage_per_opening),
+            _pct(p.median_damage_per_opening),
+            p.ko_conversions,
+            _share(p.ko_conversion_rate),
+        ]
+        if has_zones:
+            z = p.by_zone
+            row.append(f"{z['center_stage']} / {z['corner']} / {z['offstage']} / {z['unknown']}")
+        rows.append(row)
+    lines += ["", *_table(head, rows)]
+    if n.trades > 0:
+        lines += ["", f"Simultaneous trades (<= {s.config.neutral.trade_s:g} s): {n.trades}."]
+
+    solo = top_punishes(n.openings)
+    if solo:
+        shown = solo[:max_runs]
+        which = (
+            f"The {len(shown)} largest of {len(solo)} neutral openings by punish damage:"
+            if len(shown) < len(solo)
+            else "All neutral openings by punish damage:"
+        )
+        o_head = ["Game", "Winner", *(["Zone"] if has_zones else []), "Damage", "Hits", "Length", "KO conversion", "Start", "Clip"]
+        o_rows = []
+        for o in shown:
+            o_row: list[Any] = [o.game_index, _side_label(o.winner, names)]
+            if has_zones:
+                o_row.append(_NEUTRAL_ZONE_NAMES[o.zone])
+            o_row += [
+                f"+{o.damage_dealt}%",
+                o.hits,
+                f"{max(0.0, o.end_t - o.start_t):.1f} s",
+                f"yes, {o.ko_game_clock or clock(o.ko_t)}" if o.converted_to_ko and o.ko_t is not None else "no",
+                o.game_clock or clock(o.start_t),
+                _clip(o.citation),
+            ]
+            o_rows.append(o_row)
+        lines += ["", which, "", *_table(o_head, o_rows)]
+    return lines
+
+
+def _stage_section(s: SetCoachingSummary, max_spans: int, names: dict[Side, str] | None) -> list[str]:
     games = [(g, g.stage_control) for g in s.games if g.stage_control]
     cfg = s.config.stage
     lines = ["", "## Stage control", ""]
     said, notes = answer_stage("stage_control", StageScope(None, s.counted, None), cfg)
-    lines += [f"- {x}" for x in said]
-    lines += [f"- *{n}*" for n in notes]
+    lines += [f"- {apply_side_names(str(x), names)}" for x in said]
+    lines += [f"- *{apply_side_names(n, names)}*" for n in notes]
     rows = []
     for g, c in games:
         for side in SIDES:
             z = c.zones[side]
             share = z.share or {}
             rows.append(
-                [g.game_index if g.in_totals else f"{g.game_index} (not counted)", side, _share(z.coverage)]
+                [g.game_index if g.in_totals else f"{g.game_index} (not counted)", _side_label(side, names), _share(z.coverage)]
                 + [_share(share.get(k)) for k in ("center_stage", "mid_corner", "offstage")]
                 + [_share((c.center.share or {}).get(side))]
             )
@@ -178,7 +284,7 @@ def _stage_section(s: SetCoachingSummary, max_spans: int) -> list[str]:
             [
                 [
                     x.game_index,
-                    x.side,
+                    _side_label(x.side, names),
                     f"{x.kind}, {x.ledge} ledge",
                     f"{x.duration_s:.1f} s",
                     _pct(x.damage_taken),
@@ -197,7 +303,7 @@ def _stage_section(s: SetCoachingSummary, max_spans: int) -> list[str]:
             [
                 [
                     x.game_index,
-                    x.side,
+                    _side_label(x.side, names),
                     _SITUATION_NAMES[x.situation],
                     x.why,
                     x.citation.game_clock or clock(x.t),
@@ -209,19 +315,35 @@ def _stage_section(s: SetCoachingSummary, max_spans: int) -> list[str]:
     return lines
 
 
-def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10) -> str:
+def format_coaching_markdown(
+    summary: SetCoachingSummary,
+    *,
+    max_runs: int = 10,
+    side_names: Mapping[Side, str] | None = None,
+) -> str:
     """A brief to read next to the video.
 
     Moments are given on the match clock (`6:24`) where the timer was read, and as a position
     in the video (`0:46.2`) where it was not. Clips are always positions in the video.
+
+    Optional `side_names` (`{"left": ..., "right": ...}`) substitutes HUD side labels at
+    presentation time only; the underlying summary remains anonymized.
     """
     s = summary
+    names = normalize_side_names(side_names)
+    left_lbl = _side_label("left", names)
+    right_lbl = _side_label("right", names)
     wins = {side: sum(g.winner == side for g in s.counted) for side in SIDES}
     unknown = len(s.counted) - sum(wins.values())
+    side_note = (
+        f" Display labels: {left_lbl} (left side), {right_lbl} (right side); screen sides are not verified identities."
+        if names
+        else " Left and right are screen sides."
+    )
     lines = [
         f"# Coaching brief: `{s.vod_id}`",
         "",
-        f"{len(s.counted)} games: left won {wins['left']}, right won {wins['right']}"
+        f"{len(s.counted)} games: {left_lbl} won {wins['left']}, {right_lbl} won {wins['right']}"
         + (f", {unknown} without a known winner." if unknown else ".")
         + (
             " Citations read `G<game> <match clock> [video <clip start>, <clip end>]`. The match clock is the timer on "
@@ -229,7 +351,7 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
             if _has_game_clock(s)
             else " Citations read `G<game> <video time> [clip start, clip end]`."
         )
-        + " Left and right are screen sides.",
+        + side_note,
         "",
         "## Games",
         "",
@@ -242,29 +364,33 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
                 g.game_index if g.in_totals else f"{g.game_index} (not counted)",
                 _clip(g.citation),
                 clock(g.duration_s),
-                g.winner or "unknown",
+                _side_label(g.winner, names) if g.winner else "unknown",
                 f"{g.profiles['left'].stocks_lost} / {g.profiles['right'].stocks_lost}",
                 f"{_share(lead['left'])} / {_share(lead['right'])}" if lead else NONE,
                 NONE if g.comeback is None else f"yes, from {g.comeback_deficit} down" if g.comeback else "no",
             ]
         )
+    pair_hdr = f"{left_lbl} / {right_lbl}" if names else "L / R"
     lines += _table(
-        ["Game", "Video", "Length", "Winner", "Stocks lost (L / R)", "Time ahead in stocks (L / R)", "Comeback"], rows
+        ["Game", "Video", "Length", "Winner", f"Stocks lost ({pair_hdr})", f"Time ahead in stocks ({pair_hdr})", "Comeback"],
+        rows,
     )
 
     moments = _key_moments(s)
     if moments:
-        lines += ["", "## Key moments", "", *(f"- {m}" for m in moments)]
+        lines += ["", "## Key moments", "", *(f"- {apply_side_names(str(m), names)}" for m in moments)]
+
+    lines += _neutral_section(s, max_runs, names)
 
     if s.stage_control.available:
-        lines += _stage_section(s, max_runs)
+        lines += _stage_section(s, max_runs, names)
 
     lines += ["", "## Stock losses", ""]
     rows = []
     for side, p in s.profiles.items():
         c = p.categories
         rows.append(
-            [side, p.stocks_lost, f"{p.known} of {p.stocks_lost}", _pct(p.mean_death_pct), _pct(p.median_death_pct)]
+            [_side_label(side, names), p.stocks_lost, f"{p.known} of {p.stocks_lost}", _pct(p.mean_death_pct), _pct(p.median_death_pct)]
             + [c[k] for k in ("zero_or_sd", "early_ko", "standard", "late_survival", "unknown")]
         )
     lines += _table(
@@ -279,7 +405,7 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
             [
                 [
                     d.game_index,
-                    d.side,
+                    _side_label(d.side, names),
                     NONE if d.stocks_before is None else f"{d.stocks_before} -> {d.stocks_after}",
                     _pct(d.death_pct) + (f" ({d.later_pct}% just after)" if d.later_pct else ""),
                     d.category,
@@ -306,8 +432,8 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
             [
                 [
                     r.game_index,
-                    r.attacker_side,
-                    r.victim_side,
+                    _side_label(r.attacker_side, names),
+                    _side_label(r.victim_side, names),
                     f"+{r.damage_dealt}%",
                     f"{r.damage_from}% -> {r.damage_to}%",
                     f"{r.attacker_damage_taken}%",
@@ -322,7 +448,7 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
         for side in SIDES:
             mine = [r for r in s.runs if r.attacker_side == side]
             totals.append(f"{side} {len(mine)} runs, {sum(r.ended_in_ko for r in mine)} followed by a stock loss")
-        lines += ["", f"- {Statement('; '.join(totals), tuple(g.citation for g in s.counted))}"]
+        lines += ["", f"- {apply_side_names(str(Statement('; '.join(totals), tuple(g.citation for g in s.counted))), names)}"]
     else:
         lines += ["", "None found."]
     # The rule itself is stated above.
@@ -338,13 +464,13 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
                 options = ", ".join(f"{k} {v}" for k, v in p.options.items() if v)
                 rate = f"{_share(p.punish_rate)} ({p.punished} of {p.decided})"
                 text = f"{side}: {len(p.departures)} departures ({options}); hit or lost the stock within 2 s: {rate}"
-                lines.append(f"- {Statement(text, tuple(d.citation for d in p.departures))}")
-        lines += [f"- {x}" for x in answer.statements]
-        lines += [f"- *{n}*" for n in answer.notes]
+                lines.append(f"- {apply_side_names(str(Statement(text, tuple(d.citation for d in p.departures))), names)}")
+        lines += [f"- {apply_side_names(str(x), names)}" for x in answer.statements]
+        lines += [f"- *{apply_side_names(n, names)}*" for n in answer.notes]
 
     lines += ["", "## Data quality", ""]
     lines += _table(
-        ["Game", "Timer", "Damage (L / R)", "Stocks (L / R)"],
+        ["Game", "Timer", f"Damage ({pair_hdr})", f"Stocks ({pair_hdr})"],
         [
             [g.game_index, _share(g.coverage.timer)]
             + [f"{_share(x['left'])} / {_share(x['right'])}" for x in (g.coverage.damage, g.coverage.stocks)]
@@ -353,9 +479,13 @@ def format_coaching_markdown(summary: SetCoachingSummary, *, max_runs: int = 10)
     )
     answer = answer_question(s, "coverage")
     skipped = [g for g in s.games if not g.in_totals]
-    lines += ["", *(f"- {x}" for x in answer.statements)]
-    lines += [f"- {Statement(f'game {g.game_index}: ' + '; '.join(g.coverage.issues), (g.citation,))}" for g in skipped]
-    lines += [f"- *{n}*" for n in (*answer.notes, *CAVEATS)]
+    lines += ["", *(f"- {apply_side_names(str(x), names)}" for x in answer.statements)]
+    lines += [
+        f"- {apply_side_names(str(Statement(f'game {g.game_index}: ' + '; '.join(g.coverage.issues), (g.citation,))), names)}"
+        for g in skipped
+    ]
+    lines += [f"- *{apply_side_names(n, names)}*" for n in answer.notes]
+    lines += [f"- *{n}*" for n in CAVEATS]
     versions = ", ".join(f"{k} `{v}`" for k, v in s.model_versions.items())
     lines += ["", f"Made by `{s.version}` from {s.observations} observations. Readers: {versions}."]
     return "\n".join(lines) + "\n"
@@ -383,11 +513,16 @@ def _inline(text: str) -> str:
     return re.sub(r"^\*(.+)\*$", r"<em>\1</em>", text)
 
 
-def render_html(summary: SetCoachingSummary, *, max_runs: int = 10) -> str:
+def render_html(
+    summary: SetCoachingSummary,
+    *,
+    max_runs: int = 10,
+    side_names: Mapping[Side, str] | None = None,
+) -> str:
     """The Markdown brief as one HTML page that loads nothing else."""
     out: list[str] = []
     block = ""  # the open element: ul, table or nothing
-    for line in format_coaching_markdown(summary, max_runs=max_runs).splitlines():
+    for line in format_coaching_markdown(summary, max_runs=max_runs, side_names=side_names).splitlines():
         kind = "ul" if line.startswith("- ") else "table" if line.startswith("| ") else ""
         if kind != block:
             out += {"ul": ["</ul>"], "table": ["</table></div>"]}.get(block, [])
@@ -409,3 +544,59 @@ def render_html(summary: SetCoachingSummary, *, max_runs: int = 10) -> str:
     head = f'<meta charset="utf-8"><title>Coaching brief: {html.escape(summary.vod_id)}</title><style>{_CSS}</style>'
     viewport = '<meta name="viewport" content="width=device-width, initial-scale=1">'
     return "\n".join(['<!doctype html>', '<html lang="en">', f"<head>{head}{viewport}</head>", "<body>", *out, "</body>", "</html>"]) + "\n"
+
+
+def format_answer(
+    answer: Answer,
+    fmt: str = "markdown",
+    *,
+    side_names: Mapping[Side, str] | None = None,
+) -> str:
+    """Format one Q&A `Answer` as Markdown, HTML, or JSON with optional display-only side labels."""
+    names = normalize_side_names(side_names)
+    if fmt == "json":
+        payload = {
+            "question": answer.question,
+            "intent": answer.intent,
+            "answered": answer.answered,
+            "statements": [
+                {
+                    "text": apply_side_names(st.text, names),
+                    "citations": [
+                        {**asdict(c), "label": str(c)} if is_dataclass(c) else str(c)
+                        for c in st.citations
+                    ],
+                }
+                for st in answer.statements
+            ],
+            "notes": [apply_side_names(n, names) for n in answer.notes],
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    if fmt == "html":
+        heading = f"{answer.intent}: {answer.question}"
+        body = [f"<h1>{html.escape(heading)}</h1>"]
+        if answer.statements:
+            body.append("<ul>")
+            for st in answer.statements:
+                cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
+                text = apply_side_names(st.text, names)
+                item = text + (f" ({cites})" if cites else "")
+                body.append(f"<li>{html.escape(item)}</li>")
+            body.append("</ul>")
+        for note in answer.notes:
+            body.append(f"<p><em>{html.escape(apply_side_names(note, names))}</em></p>")
+        title = html.escape(f"Coaching answer: {answer.question}")
+        return (
+            '<!doctype html>\n<html lang="en">\n'
+            f'<head><meta charset="utf-8"><title>{title}</title></head>\n'
+            "<body>\n" + "\n".join(body) + "\n</body>\n</html>\n"
+        )
+    lines = [f"# {answer.intent}: {answer.question}", ""]
+    for st in answer.statements:
+        cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
+        text = apply_side_names(st.text, names)
+        lines.append(f"- {text}" + (f" ({cites})" if cites else ""))
+    if answer.notes:
+        lines.append("")
+        lines.extend(f"> {apply_side_names(n, names)}" for n in answer.notes)
+    return "\n".join(lines) + "\n"

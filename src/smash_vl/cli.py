@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import dataclasses
-import html
 import json
 import pathlib
 import re
@@ -16,11 +14,15 @@ import numpy as np
 
 from smash_vl.coach import (
     answer_question,
+    apply_side_names,
+    format_answer,
     format_coaching_json,
     format_coaching_markdown,
+    normalize_side_names,
     render_html,
     summarize_vod,
 )
+from smash_vl.coach.evidence import Side
 from smash_vl.dataset import DatasetConfig, VodEntry, build_dataset
 from smash_vl.dataset.builder import _VOD_ID
 from smash_vl.eval.damage_metrics import DamageTruth, report_damage
@@ -355,70 +357,36 @@ def _sanitize_vod_id(raw: str) -> str:
     return cleaned if cleaned and _VOD_ID.fullmatch(cleaned) else "match"
 
 
-def _render_summary(summary, fmt: str) -> str:
+def _side_names_from_args(args: argparse.Namespace) -> dict[Side, str] | None:
+    raw: dict[Side, str] = {}
+    left = getattr(args, "left_name", None)
+    right = getattr(args, "right_name", None)
+    if left:
+        raw["left"] = left
+    if right:
+        raw["right"] = right
+    return normalize_side_names(raw)
+
+
+def _render_summary(summary, fmt: str, *, side_names: dict[Side, str] | None = None) -> str:
     if fmt == "json":
         return format_coaching_json(summary)
     if fmt == "html":
-        return render_html(summary)
-    return format_coaching_markdown(summary)
+        return render_html(summary, side_names=side_names)
+    return format_coaching_markdown(summary, side_names=side_names)
 
 
-def _answer_to_dict(ans) -> dict:
-    return {
-        "question": ans.question,
-        "intent": ans.intent,
-        "answered": ans.answered,
-        "statements": [
-            {
-                "text": st.text,
-                "citations": [
-                    {**dataclasses.asdict(c), "label": str(c)} if dataclasses.is_dataclass(c) else str(c)
-                    for c in st.citations
-                ],
-            }
-            for st in ans.statements
-        ],
-        "notes": list(ans.notes),
-    }
-
-
-def _format_answer(ans, fmt: str) -> str:
-    if fmt == "json":
-        return json.dumps(_answer_to_dict(ans), indent=2, ensure_ascii=False) + "\n"
-    if fmt == "html":
-        heading = f"{ans.intent}: {ans.question}"
-        body = [f"<h1>{html.escape(heading)}</h1>"]
-        if ans.statements:
-            body.append("<ul>")
-            for st in ans.statements:
-                cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
-                item = st.text + (f" ({cites})" if cites else "")
-                body.append(f"<li>{html.escape(item)}</li>")
-            body.append("</ul>")
-        for note in ans.notes:
-            body.append(f"<p><em>{html.escape(note)}</em></p>")
-        title = html.escape(f"Coaching answer: {ans.question}")
-        return (
-            '<!doctype html>\n<html lang="en">\n'
-            f'<head><meta charset="utf-8"><title>{title}</title></head>\n'
-            "<body>\n" + "\n".join(body) + "\n</body>\n</html>\n"
-        )
-    lines = [f"# {ans.intent}: {ans.question}", ""]
-    for st in ans.statements:
-        cites = ", ".join(c.format() if hasattr(c, "format") else str(c) for c in st.citations)
-        lines.append(f"- {st.text}" + (f" ({cites})" if cites else ""))
-    if ans.notes:
-        lines.append("")
-        lines.extend(f"> {n}" for n in ans.notes)
-    return "\n".join(lines) + "\n"
+def _format_answer(ans, fmt: str, *, side_names: dict[Side, str] | None = None) -> str:
+    return format_answer(ans, fmt, side_names=side_names)
 
 
 def cmd_coach(args: argparse.Namespace) -> None:
     summary = summarize_vod(args.vod_dir)
+    side_names = _side_names_from_args(args)
     if args.ask:
-        text = _format_answer(answer_question(summary, args.ask), args.fmt)
+        text = _format_answer(answer_question(summary, args.ask), args.fmt, side_names=side_names)
     else:
-        text = _render_summary(summary, args.fmt)
+        text = _render_summary(summary, args.fmt, side_names=side_names)
     if args.out:
         out_path = pathlib.Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -466,24 +434,41 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         raise SystemExit(f"analyze failed ({status}): {reason}")
 
     summary = summarize_vod(vod_dir)
+    side_names = _side_names_from_args(args)
     if args.fmt == "all":
         md_path = vod_dir / "coaching.md"
         html_path = vod_dir / "coaching.html"
         json_path = vod_dir / "coaching.json"
-        md_path.write_text(format_coaching_markdown(summary), encoding="utf-8")
-        html_path.write_text(render_html(summary), encoding="utf-8")
+        md_path.write_text(format_coaching_markdown(summary, side_names=side_names), encoding="utf-8")
+        html_path.write_text(render_html(summary, side_names=side_names), encoding="utf-8")
         json_path.write_text(format_coaching_json(summary), encoding="utf-8")
         wins = {side: sum(g.winner == side for g in summary.counted) for side in ("left", "right")}
         kos = sum(p.stocks_lost for p in summary.profiles.values())
         lines = [
-            f"Analyzed `{summary.vod_id}`: {len(summary.counted)} game(s), {kos} stock loss(es) "
-            f"(left won {wins['left']}, right won {wins['right']}).",
+            apply_side_names(
+                f"Analyzed `{summary.vod_id}`: {len(summary.counted)} game(s), {kos} stock loss(es) "
+                f"(left won {wins['left']}, right won {wins['right']}).",
+                side_names,
+            ),
         ]
+        if summary.neutral.coverage_ok and summary.neutral.total_openings > 0:
+            nl, nr = summary.neutral.sides["left"], summary.neutral.sides["right"]
+            lines.append(
+                apply_side_names(
+                    f"Neutral openings: left {nl.openings_won} "
+                    f"({100 * (nl.neutral_win_share or 0):.0f}%), right {nr.openings_won} "
+                    f"({100 * (nr.neutral_win_share or 0):.0f}%).",
+                    side_names,
+                )
+            )
         if summary.stage_control.available:
             cov = summary.stage_control.zones
             lines.append(
-                f"Stage control: tracked left {100 * cov['left'].coverage:.0f}%, "
-                f"right {100 * cov['right'].coverage:.0f}%."
+                apply_side_names(
+                    f"Stage control: tracked left {100 * cov['left'].coverage:.0f}%, "
+                    f"right {100 * cov['right'].coverage:.0f}%.",
+                    side_names,
+                )
             )
         if summary.ledge is not None:
             n_ledge = sum(len(p.departures) for p in summary.ledge.values())
@@ -496,10 +481,14 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         print("\n".join(lines))
         if args.ask:
             print()
-            print(_format_answer(answer_question(summary, args.ask), "markdown"), end="")
+            print(_format_answer(answer_question(summary, args.ask), "markdown", side_names=side_names), end="")
         return
 
-    text = _format_answer(answer_question(summary, args.ask), args.fmt) if args.ask else _render_summary(summary, args.fmt)
+    text = (
+        _format_answer(answer_question(summary, args.ask), args.fmt, side_names=side_names)
+        if args.ask
+        else _render_summary(summary, args.fmt, side_names=side_names)
+    )
     if args.out:
         out_path = pathlib.Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -511,6 +500,19 @@ def cmd_analyze(args: argparse.Namespace) -> None:
 def _add_geometry_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corners", help="Switch webcam 4-corner file (ffmpeg perspective format).")
     parser.add_argument("--crop", help="Tournament overlay gameplay box: 'x,y,w,h'.")
+
+
+def _add_side_name_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--left-name",
+        default=None,
+        help="Optional display-only label for the left HUD side in Markdown/HTML/Q&A output (never saved to dataset files).",
+    )
+    parser.add_argument(
+        "--right-name",
+        default=None,
+        help="Optional display-only label for the right HUD side in Markdown/HTML/Q&A output (never saved to dataset files).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -554,6 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_an.add_argument("--out", default=None, help="Optional output file path when --fmt is not 'all'.")
     p_an.add_argument("--ask", default=None, help="Optional coaching question to answer on the analyzed match.")
+    _add_side_name_args(p_an)
     p_an.add_argument("--overwrite", action="store_true", help="Reprocess even if <out-dir>/vods/<vod_id>/ already succeeded.")
 
     p_cal = sub.add_parser("calibrate-timer", help="Calibrate timer digit templates and thresholds.")
@@ -648,6 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_coach.add_argument("--ask", default=None, help="Optional coaching question (e.g. 'biggest runs', 'early KOs', 'won vs lost').")
     p_coach.add_argument("--fmt", choices=("markdown", "json", "html"), default="markdown")
     p_coach.add_argument("--out", default=None, help="Optional output file path (defaults to stdout).")
+    _add_side_name_args(p_coach)
 
     return ap
 

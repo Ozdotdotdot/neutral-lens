@@ -31,6 +31,17 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, NamedTuple
 
 from smash_vl.coach.evidence import SIDES, Citation, Side, Statement, cite as _cite, clock
+from smash_vl.coach.neutral import (
+    GameNeutralSummary,
+    NeutralConfig,
+    NeutralOpening,
+    NeutralSideProfile,
+    SetNeutralSummary,
+    answer_neutral,
+    combine_neutral,
+    empty_set_neutral,
+    summarize_neutral_game,
+)
 from smash_vl.coach.stage_control import (
     STAGE_INTENTS,
     DamageRecord,
@@ -82,6 +93,7 @@ class CoachConfig:
     stocks_per_game: int = 3
     low_coverage: float = 0.8
     stage: StageControlConfig = field(default_factory=StageControlConfig)
+    neutral: NeutralConfig = field(default_factory=NeutralConfig)
 
 
 # ---------------------------------------------------------------------------- results
@@ -188,6 +200,7 @@ class GameCoachingSummary:
     coverage: GameCoverage
     citation: Citation
     stage_control: GameStageControl | None = None  # None: the set has no fighter tracking
+    neutral: GameNeutralSummary | None = None
 
 
 @dataclass(slots=True)
@@ -257,6 +270,7 @@ class SetCoachingSummary:
     config: CoachConfig = field(default_factory=CoachConfig)
     version: str = COACH_VERSION
     stage_control: SetStageControl = field(default_factory=SetStageControl)
+    neutral: SetNeutralSummary = field(default_factory=empty_set_neutral)
 
     @property
     def counted(self) -> list[GameCoachingSummary]:
@@ -734,6 +748,47 @@ def _summarize_game(game: GameSegment, rows: VodRows, in_totals: bool, cfg: Coac
     for side in SIDES:
         if lost_track[side]:
             issues.append(f"{lost_track[side]}% damage to {side} has no reliable time or size, so it is in no run")
+    rises_by_side: dict[Side, list[Rise]] = {
+        s: [Rise(h.before_t, h.t, h.size) for h in damage[s].hits if h.usable] for s in SIDES
+    }
+    untrusted_by_side: dict[Side, list[tuple[float, float]]] = {
+        s: [*damage[s].blind, *((h.before_t, h.t) for h in damage[s].hits if not h.usable)] for s in SIDES
+    }
+    stage_ctrl = (
+        None
+        if rows.track is None
+        else summarize_stage(
+            n,
+            game.start_t,
+            game.end_t,
+            rows.track,
+            losses=losses,
+            damage={
+                s: DamageRecord(
+                    rises=rises_by_side[s],
+                    readable=[(x.start, x.end) for x in spans[s]],
+                )
+                for s in SIDES
+            },
+            ledge=rows.ledge,
+            clocks=clocks,
+            cfg=cfg.stage,
+        )
+    )
+    neutral_game = summarize_neutral_game(
+        n,
+        rises=rises_by_side,
+        losses=losses,
+        damage_coverage=coverage,
+        clocks=clocks,
+        cfg=cfg.neutral,
+        untrusted=untrusted_by_side,
+        track=rows.track,
+        stage_control=stage_ctrl,
+        stage_cfg=cfg.stage,
+        ko_pre_s=cfg.ko_pre_s,
+        ko_post_s=cfg.ko_post_s,
+    )
     return GameCoachingSummary(
         game_index=n,
         start_t=game.start_t,
@@ -759,25 +814,8 @@ def _summarize_game(game: GameSegment, rows: VodRows, in_totals: bool, cfg: Coac
             issues=issues,
         ),
         citation=_cite(n, game.start_t, game.start_t, game.end_t, "game", clocks.lookup(game.start_t)),
-        stage_control=None
-        if rows.track is None
-        else summarize_stage(
-            n,
-            game.start_t,
-            game.end_t,
-            rows.track,
-            losses=losses,
-            damage={
-                s: DamageRecord(
-                    rises=[Rise(h.before_t, h.t, h.size) for h in damage[s].hits if h.usable],
-                    readable=[(x.start, x.end) for x in spans[s]],
-                )
-                for s in SIDES
-            },
-            ledge=rows.ledge,
-            clocks=clocks,
-            cfg=cfg.stage,
-        ),
+        stage_control=stage_ctrl,
+        neutral=neutral_game,
     )
 
 
@@ -925,6 +963,7 @@ def summarize_rows(rows: VodRows, config: CoachConfig | None = None) -> SetCoach
         stage_control=combine_stage([g.stage_control for g in games if g.in_totals and g.stage_control], cfg.stage)
         if rows.track is not None
         else SetStageControl(),
+        neutral=combine_neutral([g.neutral for g in games if g.in_totals and g.neutral is not None], cfg.neutral),
     )
 
 
@@ -938,7 +977,16 @@ def summarize_vod(
 # ------------------------------------------------------------------------- questions
 
 # Every set can answer these. `STAGE_INTENTS` need fighter tracking on top.
-INTENTS = ("stock_losses", "early_kos", "biggest_runs", "won_vs_lost", "ledge_departures", "stock_lead", "coverage")
+INTENTS = (
+    "stock_losses",
+    "early_kos",
+    "biggest_runs",
+    "neutral",
+    "won_vs_lost",
+    "ledge_departures",
+    "stock_lead",
+    "coverage",
+)
 
 
 @dataclass(slots=True)
@@ -1202,10 +1250,15 @@ def _say_coverage(s: SetCoachingSummary, scope: _Scope) -> tuple[list[Statement]
     return out, notes
 
 
+def _say_neutral(s: SetCoachingSummary, scope: _Scope) -> tuple[list[Statement], list[str]]:
+    return answer_neutral(scope.games, side=scope.side, last=scope.last, cfg=s.config.neutral)
+
+
 _SAY: dict[str, Callable[[SetCoachingSummary, _Scope], tuple[list[Statement], list[str]]]] = {
     "stock_losses": _say_losses,
     "early_kos": _say_early,
     "biggest_runs": _say_runs,
+    "neutral": _say_neutral,
     "won_vs_lost": _say_adaptation,
     "ledge_departures": _say_ledge,
     "stock_lead": _say_lead,
@@ -1223,8 +1276,9 @@ _TOPICS = tuple(
             r"\bw[io]ns?\b.*\b(lost|loss|losses|lose|losing)\b|\b(lost|losses|lose|losing)\b.*\bw(on|ins?|inning)\b"
             r"|\b(chang\w*|adapt\w*|differ\w*|compar\w*)\b",
         ),
+        ("neutral", r"\b(neutral\w*|openings?|punish\w*|convers\w*|convert\w*|trades?)\b"),
         ("stock_lead", r"\b(leads?|leading|ahead|behind|comebacks?|who won|winner)\b"),
-        ("biggest_runs", r"\b(runs?|combos?|combo'?d|strings?|unanswered|disadvantage|advantage|most damage|biggest|largest|punish\w*)\b"),
+        ("biggest_runs", r"\b(runs?|combos?|combo'?d|strings?|unanswered|disadvantage|advantage|most damage|biggest|largest)\b"),
         ("early_kos", r"\b(early|earliest|too soon|low percent\w*|sds?|self[- ]destructs?|gimp\w*)\b"),
         ("stock_losses", r"\b(stocks?|kos?|ko'?d|die[ds]?|dying|deaths?|kill\w*|surviv\w*|lose|lost|losing)\b"),
     )
@@ -1264,9 +1318,9 @@ def answer_question(summary: SetCoachingSummary, question: str) -> Answer:
         intent: str | None = key
     else:
         intent = next((name for name, p in _TOPICS if p.search(text)), None)
-        if place and (tracked or intent is None):
+        if place and intent != "neutral" and (tracked or intent is None):
             intent = place
-        elif place:
+        elif place and intent != "neutral":
             notes.append("This set has no fighter tracking, so nothing here says where on the stage it happened.")
     if intent is None:
         topics = ", ".join([*INTENTS, *(STAGE_INTENTS if tracked else ())])
