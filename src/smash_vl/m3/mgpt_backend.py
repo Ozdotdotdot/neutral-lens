@@ -81,6 +81,9 @@ _KO_STATUS = frozenset((DEAD_STATUS, STANDBY))  # entering one of them costs a s
 # later part of a ledge jump (0x7C, 0x7D) the engine has him in the air, and so has the telemetry's `situation`.
 _LEDGE_STATUS = frozenset(range(0x76, 0x7C))
 
+CALIBRATION_FRAMES = 5  # from the first one on, in which the first sighting of a fighter may still stand for his start
+MAX_OFFSET = 12.0  # stage units. More than that is another fighter or a slip, and not a badly placed stage.
+
 
 # ------------------------------------------------------------------------------- inputs
 
@@ -110,7 +113,7 @@ def unpack_input(word: int) -> tuple[int, int, int, int, int]:
 def pack_discrete_action(
     action: SimAction, *, stick_xy: Sequence[float] | None = None, guard_hold_bit: bool = False, tap_jump: bool = False
 ) -> int:
-    """A `SimAction` as the engine's input. `stick_xy` gives the exact tilt, in place of a full one."""
+    """A `SimAction` as the engine's input. `stick_xy` gives the exact tilt, in place of the action's own."""
     buttons = TAP_JUMP if tap_jump else 0
     for name in action.buttons:
         buttons |= _PRESS[name]
@@ -430,6 +433,7 @@ class Bundle:
 
     `start` is by seat, for an engine that must not begin at its own start. Places there and in the
     observations are in `coord_mode`. `first_frame` is the frame after the start, if nothing was seen in it.
+    `offsets` is what `calibrate_initial_offset` has taken off the places of a seat already, in stage units.
     """
 
     proposals: list[ActionProposal]
@@ -438,6 +442,7 @@ class Bundle:
     start: dict[int, Placement] = field(default_factory=dict)
     first_frame: int | None = None
     last_frame: int | None = None
+    offsets: dict[int, tuple[float, float]] = field(default_factory=dict)
 
     @property
     def seats(self) -> tuple[int, ...]:
@@ -447,7 +452,7 @@ class Bundle:
         """One header row, then the rest. Each row names its `kind`."""
         header = {
             "kind": "header", "coord_mode": self.coord_mode, "start": {str(s): asdict(p) for s, p in self.start.items()},
-            "first_frame": self.first_frame, "last_frame": self.last_frame,
+            "first_frame": self.first_frame, "last_frame": self.last_frame, "offsets": {str(s): list(o) for s, o in self.offsets.items()},
         }  # fmt: skip
         rows = [{"kind": "proposal", **p.to_dict()} for p in self.proposals] + [{"kind": "observation", **asdict(o)} for o in self.observations]
         return write_jsonl(path, [header, *rows])
@@ -466,6 +471,7 @@ class Bundle:
                 out.coord_mode = row.get("coord_mode", "world")
                 out.start = {int(s): Placement(**p) for s, p in row.get("start", {}).items()}
                 out.first_frame, out.last_frame = row.get("first_frame"), row.get("last_frame")
+                out.offsets = {int(s): (x, y) for s, (x, y) in row.get("offsets", {}).items()}
             else:
                 raise ValueError(f"no such kind of row: {kind!r}")
         return out
@@ -485,6 +491,35 @@ class Bundle:
         )
 
 
+def calibrate_initial_offset(
+    bundle: Bundle, places: Mapping[int, tuple[float, float]], *, max_shift: float = MAX_OFFSET, within: int = CALIBRATION_FRAMES
+) -> Bundle:
+    """Take the tracker's constant error at the start off all of its places. `places` are the true ones before the first frame, by seat.
+
+    With one ledge in view the tracker guesses the width of the stage, and everyone is off by the same few units.
+    Nothing but the known start and the first sighting in the first `within` frames is used, so a live video could
+    be corrected in the same way. A sighting more than `max_shift` away is passed over, and the next one is taken:
+    cut down to `max_shift`, it would still move the whole excerpt by that much. Without a fit sighting the seat stays as it is.
+
+    The error of that one sighting goes into every frame, and so does what the fighter moved until then.
+    """
+    if bundle.coord_mode != "world":
+        raise ValueError("offsets are in stage units: needs a bundle in world coordinates")
+    if not (math.isfinite(max_shift) and max_shift >= 0) or within < 1:
+        raise ValueError("max_shift must not be negative, and within must be at least 1")
+    if bundle.offsets:
+        raise ValueError("this bundle was calibrated before")
+    first = min((o.frame for o in bundle.observations), default=0) if bundle.first_frame is None else bundle.first_frame
+    offsets: dict[int, tuple[float, float]] = {}
+    for o in sorted(bundle.observations, key=lambda o: o.frame):
+        if o.seat in places and o.seat not in offsets and first <= o.frame < first + within and o.visible and o.x is not None and o.y is not None:
+            dx, dy = o.x - places[o.seat][0], o.y - places[o.seat][1]
+            if math.hypot(dx, dy) <= max_shift:  # false for NaN as well
+                offsets[o.seat] = dx, dy
+    moved = [o.moved(-offsets[o.seat][0], -offsets[o.seat][1]) if o.seat in offsets else o for o in bundle.observations]
+    return replace(bundle, observations=moved, offsets=offsets)
+
+
 def bundle_from_observations(
     observations: Iterable[Observation],
     proposals: Iterable[ActionProposal] = (),
@@ -496,6 +531,8 @@ def bundle_from_observations(
     first_frame: int | None = None,
     last_frame: int | None = None,
     start: Mapping[int, Placement] | None = None,
+    initial_world_pos: Mapping[Side, tuple[float, float]] | None = None,
+    max_initial_shift: float = MAX_OFFSET,
 ) -> Bundle:
     """What the readers saw, as one row per fighter and engine frame, in `world` coordinates.
 
@@ -510,9 +547,14 @@ def bundle_from_observations(
 
     The tracker reports the tip of the tag, `tag_height_world` above the feet, where the engine has its origin.
     The height is that of a standing fighter. Crouching or in the air the tag is a few units off.
+
+    `initial_world_pos` is where fighters stood before the first frame, by side. With it the constant error of the
+    tracker is taken off: see `calibrate_initial_offset`.
     """
     if not (math.isfinite(video_fps) and video_fps > 0):
         raise ValueError("video_fps must be positive")
+    if initial_world_pos is not None and not set(initial_world_pos) <= set(SIDES):
+        raise ValueError(f"initial_world_pos must be by {SIDES}, got {sorted(initial_world_pos)}")
     to_world = MgptBackendConfig(coord_mode="stage_relative", ledge_x=ledge_x).to_world
     proposals = sorted(proposals, key=lambda p: (p.frame, p.seat))
     seen: dict[tuple[int, int], dict[str, Any]] = {}  # by frame and seat
@@ -551,11 +593,14 @@ def bundle_from_observations(
             visible=any(v is not None for v in (x, damage, stocks)), state_confidence=sure,
         )  # fmt: skip
 
-    return Bundle(
+    bundle = Bundle(
         [p for p in proposals if first <= p.frame <= last],
         [observed(f, seat) for f in range(first, last + 1) for seat in range(len(SIDES))],
         start=dict(start or {}), first_frame=first, last_frame=last,
     )  # fmt: skip
+    if initial_world_pos is None:
+        return bundle
+    return calibrate_initial_offset(bundle, {SIDES.index(side): place for side, place in initial_world_pos.items()}, max_shift=max_initial_shift)
 
 
 def audit_report(result: ReconstructionResult, backend: MgptMatchEnvBackend) -> dict[str, Any]:
@@ -629,6 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--stocks", type=int, default=defaults.stocks)
     p.add_argument("--tap-jump", action="store_true", help="the players had tap jump on")
     p.add_argument("--guard-hold", action="store_true", help="lock every shield, as two shield buttons do")
+    p.add_argument("--analog", action="store_true", help="also try sticks between neutral and full: VerifierConfig.analog")
     p.add_argument("--max-sim-steps", type=int, default=VerifierConfig().max_total_sim_steps)
     args = p.parse_args(argv)
     bundle = Bundle.read(*args.bundle)
@@ -637,7 +683,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         guard_hold_bit=args.guard_hold, tap_jump=args.tap_jump, stocks=args.stocks, start_path=args.start_path,
     )  # fmt: skip
     backend = MgptMatchEnvBackend.from_matchup(*args.fighters, config, seat_id=args.seat_id, seed=args.seed)
-    report = run_closed_loop_on_bundle(bundle, backend, args.out, verifier=VerifierConfig(max_total_sim_steps=args.max_sim_steps))
+    verifier = (VerifierConfig.analog if args.analog else VerifierConfig)(max_total_sim_steps=args.max_sim_steps)
+    report = run_closed_loop_on_bundle(bundle, backend, args.out, verifier=verifier)
     print(json.dumps({k: v for k, v in report.items() if k != "reconstruction"}, indent=1))
     return 0
 

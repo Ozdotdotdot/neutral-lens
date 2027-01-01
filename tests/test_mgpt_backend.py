@@ -19,7 +19,7 @@ import pytest
 
 import smash_vl.m3.inverse_dynamics as idm
 import smash_vl.m3.mgpt_backend as mb
-from smash_vl.m3.closed_loop_verifier import BackendError, ClosedLoopReconstructor, SimAction, VideoObservationFrame
+from smash_vl.m3.closed_loop_verifier import BackendError, ClosedLoopReconstructor, SimAction, VerifierConfig, VideoObservationFrame, stick_grid
 from smash_vl.m3.mgpt_backend import Bundle, MgptBackendConfig, MgptMatchEnvBackend, Placement
 from smash_vl.readers.tracking import FighterObservation, StageGeometry
 from smash_vl.schema import Observation
@@ -148,6 +148,23 @@ def test_settings_add_bits_and_sticks_are_rounded():
             mb.pack_input(*bad)
     with pytest.raises(ValueError, match="no such stick"):
         mb.stick_byte(float("nan"))
+
+
+def test_a_half_tilt_is_57_and_a_full_one_127():
+    for zone, sign in (("right", 1), ("left", -1)):
+        assert mb.unpack_input(mb.pack_discrete_action(SimAction(zone))) == (0, sign * 127, 0, 0, 0)
+        assert mb.unpack_input(mb.pack_discrete_action(SimAction.tilted(sign * 0.45, 0, ("jump",)))) == (4, sign * 57, 0, 0, 0)
+    assert mb.unpack_input(mb.pack_discrete_action(SimAction.tilted(0, -0.45))) == (0, 0, -57, 0, 0)
+    assert mb.unpack_input(mb.pack_discrete_action(SimAction.tilted(-1, 0.45))) == (0, -127, 57, 0, 0)
+    assert mb.pack_discrete_action(SimAction.tilted(0.45, 0), stick_xy=(1, 0)) == mb.pack_discrete_action(SimAction("right"))
+    for action in stick_grid((0.45,)):  # the direction survives the engine's bytes
+        assert mb.unpack_action_word(mb.pack_discrete_action(action)).stick == action.stick
+    b = engine()
+    sent = []
+    play, b._env.step_inputs = b._env.step_inputs, lambda words, *rest: (sent.append(words.tolist()[0][0]), play(words, *rest))
+    for action in (SimAction("right"), SimAction.tilted(0.45, 0), SimAction("right")):  # words are kept by action
+        b.step((action,))
+    assert sent == [127 << 32, 57 << 32, 127 << 32]
 
 
 def test_actions_reach_the_port_of_their_seat():
@@ -599,6 +616,89 @@ def test_readings_of_either_side_close_the_loop(sides):
     assert report["open_loop_to_closed_loop"]["1"]["position_mae"]["closed_loop"] < 0.1
 
 
+# ---------------------------------------------------------- the tracker's error at the start
+
+
+def places(bundle: Bundle, seat: int = 0) -> dict[int, tuple[float, float]]:
+    return {o.frame: (o.x, o.y) for o in bundle.observations if o.seat == seat and o.x is not None}
+
+
+def test_a_constant_offset_is_taken_off_from_the_start_alone():
+    path = {f: (-30.0 + f, 0.5 * f) for f in range(1, 21, 2)}
+    off = {f: (x - 7.0, y + 3.0) for f, (x, y) in path.items()}
+    rows = [r for f, p in off.items() for r in watched(f, p, (50.0, 0.0), damage=(7, 8))]
+    raw = mb.bundle_from_observations(rows, ledge_x=LEDGE_X)
+    fixed = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, initial_world_pos={"left": path[1]})
+    assert fixed.offsets == {0: pytest.approx((-7.0, 3.0), abs=0.05)} and raw.offsets == {}
+    assert np.array(list(places(fixed).values())) == pytest.approx(np.array(list(path.values())), abs=0.05)
+    assert places(fixed, 1) == places(raw, 1)  # nobody said where he stood
+    assert [replace(o, x=None, y=None) for o in fixed.observations] == [replace(o, x=None, y=None) for o in raw.observations]
+    both = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, initial_world_pos={"left": path[1], "right": (52.0, 0.0)})
+    assert both.offsets[0] == fixed.offsets[0] and both.offsets[1] == pytest.approx((-2.0, 0.0), abs=0.05)
+
+
+def test_nothing_after_the_first_sighting_changes_the_offset():
+    start = {"left": (0.0, 0.0)}
+    calm = [watched(f, (4.0, 1.0), None) for f in range(20)]
+    wild = [calm[0], *(watched(f, (70.0 - 7 * f, 30.0), None) for f in range(1, 20))]
+    a, b = (mb.bundle_from_observations([r for rows in film for r in rows], ledge_x=LEDGE_X, initial_world_pos=start) for film in (calm, wild))
+    assert a.offsets == b.offsets == {0: pytest.approx((4.0, 1.0), abs=0.05)}
+
+
+def test_an_outlier_at_the_start_moves_nothing():
+    def offsets(*xs, **more):
+        rows = [r for f, x in enumerate(xs) for r in watched(f, None if x is None else (x, 0.0), None)]
+        bundle = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, initial_world_pos={"left": (0.0, 0.0)}, **more)
+        if not bundle.offsets:
+            assert bundle == mb.bundle_from_observations(rows, ledge_x=LEDGE_X)
+        return bundle.offsets.get(0)
+
+    assert offsets(60.0, 5.0, 5.0) == pytest.approx((5.0, 0.0), abs=0.05)  # passed over, not cut down to 12
+    assert offsets(*[60.0] * 9) is None
+    assert offsets(13.0) is None and offsets(11.5) is not None and offsets(13.0, max_initial_shift=20.0) is not None
+    assert offsets(None, None, None, None, 6.0) is not None and offsets(None, None, None, None, None, 6.0) is None  # too late to be his start
+
+
+def test_the_offset_is_told_and_taken_off_only_once(tmp_path):
+    rows = watched(0, (3.0, 0.0), None)
+    bundle = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, initial_world_pos={"left": (0.0, 0.0)})
+    bundle.write(tmp_path / "b.jsonl")
+    assert Bundle.read(tmp_path / "b.jsonl") == bundle and bundle.offsets
+    with pytest.raises(ValueError, match="before"):
+        mb.calibrate_initial_offset(bundle, {0: (0.0, 0.0)})
+    with pytest.raises(ValueError, match="world"):
+        mb.calibrate_initial_offset(Bundle([], [], "stage_relative"), {})
+    with pytest.raises(ValueError, match="max_shift"):
+        mb.calibrate_initial_offset(Bundle([], []), {}, max_shift=-1)
+    with pytest.raises(ValueError, match="initial_world_pos"):
+        mb.bundle_from_observations(rows, initial_world_pos={"top": (0.0, 0.0)})
+
+
+def test_the_loop_closes_on_a_tracker_that_is_six_units_off():
+    config = MgptBackendConfig(seats=(0,), ledge_x=LEDGE_X)
+    b = engine(config)
+    b.place_fighters({0: Placement(-40.0)})
+    move = [SimAction()] * 10 + [SimAction("right")] * 30
+    real = [b.step((a,)).fighters[0] for a in move]
+    rows = [r for i, f in enumerate(real, 1) if i % 2 for r in watched(i, (f.x - 6.0, f.y), None, damage=(0, None))]
+    reports = [
+        mb.run_closed_loop_on_bundle(
+            mb.bundle_from_observations(
+                rows, guess(move, 3, accuracy=1.0), ledge_x=LEDGE_X, first_frame=1, start={0: Placement(-40.0)}, initial_world_pos=known
+            ),
+            engine(config), verifier=VerifierConfig.analog(),
+        )
+        for known in (None, {"left": (-40.0, 0.0)})
+    ]  # fmt: skip
+    inputs = [[SimAction(i["stick"], tuple(i["buttons"]), i["tilt"]) for i in r["reconstruction"]["reconstructed_inputs"]] for r in reports]
+    errors = []
+    for actions in inputs:
+        again = engine(config)
+        again.place_fighters({0: Placement(-40.0)})
+        errors.append(np.mean([abs(again.step((a,)).fighters[0].x - f.x) for a, f in zip(actions, real)]))
+    assert errors[1] < 1.5 < 3 < errors[0] and reports[1]["fully_verified"] and not reports[0]["fully_verified"]
+
+
 def test_the_command_line(tmp_path, mgpt_py, capsys):
     bundle, _ = filmed(SWAPPED)
     idm.write_proposals(tmp_path / "proposals.jsonl", bundle.proposals)
@@ -610,3 +710,5 @@ def test_the_command_line(tmp_path, mgpt_py, capsys):
     report = json.loads(text)
     assert report["format"] == mb.FORMAT and report["sim_steps"] <= 4000 and "secret" not in text
     assert report["engine"]["side_of_port"] == ["right", "left"] and "unresolved_rate" in capsys.readouterr().out
+    assert mb.main([*files, "--out", str(tmp_path / "analog.json"), *args, "--analog"]) == 0
+    assert json.loads((tmp_path / "analog.json").read_text())["reconstruction"]["retry_log"] != report["reconstruction"]["retry_log"]

@@ -693,3 +693,131 @@ def test_bad_arguments_are_refused():
     with pytest.raises(ValueError, match="no such state"):
         VideoObservationFrame(1, coarse_state="asleep")
     assert SimAction("up", ("shield", "jump")) == SimAction("up", ("jump", "shield"))
+
+
+# ------------------------------------------------------- sticks between neutral and full
+
+HALF = 0.45
+
+
+class Stroll(Arena):
+    """A stick that is not full walks: the top speed follows the tilt, as it does in the real game."""
+
+    def step(self, action) -> SimFrame:
+        before = [f.vx for f in self.fighters]
+        out = super().step(action)
+        for f, a, old in zip(self.fighters, action, before):
+            limit = RUN * abs(a.stick_xy[0])
+            if limit and not f.air and abs(f.vx) > limit:
+                slower = math.copysign(max(limit, abs(old) - FRICTION), f.vx)
+                f.x, f.vx = f.x + slower - f.vx, slower
+        return SimFrame(tuple(seen._replace(x=f.x) for seen, f in zip(out.fighters, self.fighters)))
+
+
+def steady(frames: int, stick: str, xy: tuple[float, float] = (0.0, 0.0), chance: float = 0.8) -> list[idm.ActionProposal]:
+    """The same guess in every frame: a direction, and where the network has the stick."""
+    (first, *_) = sure([SimAction(stick)])
+    rest = (1 - chance) / 8
+    probs = {s: chance if s == stick else rest for s in idm.STICK_9}
+    return [replace(first, frame=f, state_frame=f, stick_probs=probs, stick_xy=xy) for f in range(1, frames + 1)]
+
+
+def moves(r: ReconstructionResult) -> int:
+    inputs = [i.action for i in r.reconstructed_inputs]
+    return sum(a != b for a, b in zip(inputs, inputs[1:]))
+
+
+def test_a_tilt_is_an_input_of_its_own_and_a_full_one_is_not():
+    walk = SimAction.tilted(HALF, 0, ("shield",))
+    assert (walk.stick, walk.stick_xy, walk.buttons) == ("right", (HALF, 0.0), ("shield",)) and walk != SimAction("right", ("shield",))
+    assert SimAction.tilted(1, 0) == SimAction("right") and SimAction.tilted(0.1, -0.1) == SimAction()
+    assert SimAction.tilted(*SimAction("down_left").stick_xy) == SimAction("down_left")
+    assert [SimAction.tilted(*xy).stick for xy in ((1, 0.2), (1, HALF), (HALF, 1), (-HALF, -HALF), (0, -HALF))] == ["right", "up_right", "up_right", "down_left", "down"]
+    for bad in ((1.5, 0), (math.nan, 0)):
+        with pytest.raises(ValueError, match="no such input"):
+            SimAction.tilted(*bad)
+    with pytest.raises(ValueError, match="is right, not left"):
+        SimAction("left", tilt=(HALF, 0))
+
+
+def test_the_grid_has_25_sticks_and_the_old_nine_come_first():
+    assert clv.stick_grid() == tuple(map(SimAction, idm.STICK_9))
+    grid = clv.stick_grid((HALF,))
+    assert len(grid) == len({a.stick_xy for a in grid}) == 25 and grid[:9] == clv.stick_grid()
+    assert {(HALF, 0.0), (0.0, -HALF), (-HALF, HALF), (1.0, HALF), (-HALF, -1.0)} < {a.stick_xy for a in grid}
+    assert VerifierConfig().stick_levels == () and VerifierConfig.analog(beam_width=2).beam_width == 2
+    for levels in ((0.1,), (1.0,), (math.nan,)):
+        with pytest.raises(ValueError, match="stick_levels"):
+            VerifierConfig(stick_levels=levels)
+
+
+@pytest.mark.parametrize("way", [1, -1])
+def test_a_walk_is_found_only_with_partial_tilts(way):
+    """The proposals have the direction right, and say nothing about how far the stick is tilted."""
+    actions = [SimAction()] * 10 + [SimAction.tilted(way * HALF, 0)] * 50
+    real = play(Stroll(), actions)
+    first = [replace(p, frame=f, state_frame=f) for f, p in enumerate([*steady(10, "neutral"), *steady(50, "right" if way > 0 else "left")], 1)]
+    dash = reconstruct(first, film(real, 0), arena=Stroll())
+    walk = reconstruct(first, film(real, 0), VerifierConfig.analog(), Stroll())
+    assert all(i.tilt is None for i in dash.reconstructed_inputs)
+    assert walk.fully_verified and moves(walk) < moves(dash)
+    assert sum(i.tilt is not None and i.tilt[0] * way > 0 for i in walk.reconstructed_inputs) > 25
+    error = [np.mean([abs(i.action.stick_xy[0] - a.stick_xy[0]) for i, a in zip(r.reconstructed_inputs, actions)]) for r in (walk, dash)]
+    assert error[0] < 0.2 and error[0] < error[1] / 1.5
+
+
+def test_a_dash_is_not_slowed_to_a_walk():
+    actions = [SimAction()] * 10 + [SimAction("right")] * 40
+    r = reconstruct(steady(50, "neutral"), film(play(Stroll(), actions), 0), VerifierConfig.analog(), Stroll())
+    assert r.fully_verified and np.mean([i.stick == "right" and i.tilt is None for i in r.reconstructed_inputs[15:]]) > 0.8
+
+
+def test_the_tilt_of_the_proposal_is_tried_and_leans_its_diagonals():
+    config = VerifierConfig.analog()
+    prior = clv._Prior({p.frame: p for p in steady(3, "up_right", (0.6, 0.2))}, range(1, 4), config)
+    assert prior.first_guess[1].tilt == (1.0, HALF)  # low, as proposed, and at full tilt: a short stick is an unsure one
+    assert prior.proposed_tilt(1) == SimAction.tilted(0.6, 0.2) and prior.proposed_tilt(9) is None
+    plain = clv._Prior(prior.proposals, range(1, 4))
+    assert plain.first_guess[1] == SimAction("up_right") and plain.proposed_tilt(1) is None
+    pace = [SimAction.tilted(0.7, 0)] * 50  # between the levels of the grid
+    r = reconstruct(steady(50, "right", (0.7, 0.05)), film(play(Stroll(), pace), 0), config, Stroll())
+    assert r.fully_verified and any(i.tilt == (0.7, 0.05) for i in r.reconstructed_inputs)
+
+
+def test_standing_still_is_tried_whatever_the_proposals_say():
+    """A fighter who never moves, seen with the noise of a tracker, and sure proposals that he runs about."""
+    real = play(Stroll(), [SimAction()] * 80)
+    ways = {way: steady(1, way, chance=0.95)[0] for way in ("left", "right")}
+    jitter = [replace(ways["left" if f // 6 % 2 else "right"], frame=f + 1, state_frame=f + 1) for f in range(80)]
+    seen = film(real, 4, noise=(1.0, 1.0))
+    plain = reconstruct(jitter, seen, VerifierConfig(top_k_candidates=1), Stroll())
+    calm = reconstruct(jitter, seen, VerifierConfig.analog(top_k_candidates=1), Stroll())
+    assert any(e.motif == "rest" for log in calm.retry_log for e in log.edits) and calm.fully_verified
+    still = [np.mean([i.action == SimAction() for i in r.reconstructed_inputs]) for r in (calm, plain)]
+    assert still[0] > still[1] + 0.3 and moves(calm) < moves(plain)
+    assert scored(replayed(calm, Stroll()), real).position_mae < 1.5
+    # And where nothing was wrong with standing still, nothing is invented.
+    r = reconstruct(steady(80, "neutral"), seen, VerifierConfig.analog(), Stroll())
+    assert r.retry_log == [] and {i.action for i in r.reconstructed_inputs} == {SimAction()}
+
+
+def test_doing_nothing_has_a_ceiling_and_a_half_tilt_a_price():
+    (p,) = steady(1, "right", chance=0.99)
+    plain, calm = (clv._Prior({1: p}, range(1, 2), c) for c in (VerifierConfig(), VerifierConfig.analog()))
+    assert calm.price(1, SimAction()) == 1.0 < plain.price(1, SimAction())
+    assert calm.price(1, SimAction("right")) == plain.price(1, SimAction("right"))
+    assert calm.price(1, SimAction.tilted(HALF, 0)) == pytest.approx(calm.price(1, SimAction("right")) + 3)
+    assert calm.price(1, SimAction.tilted(1, HALF)) == calm.price(1, SimAction("up_right"))  # full on one axis
+
+
+def test_tilts_survive_json_and_rows_from_before_them_are_read(tmp_path):
+    real = play(Stroll(), [SimAction.tilted(HALF, 0)] * 40)
+    r = reconstruct(steady(40, "right"), film(real, 0), VerifierConfig.analog(), Stroll())
+    assert any(i.tilt for i in r.reconstructed_inputs) and any(e.tilt for log in r.retry_log for e in log.edits)
+    r.write_jsonl(tmp_path / "r.jsonl")
+    assert ReconstructionResult.read_jsonl(tmp_path / "r.jsonl") == r
+    old = reconstruct(steady(40, "right"), film(real, 0), arena=Stroll())
+    data = json.loads(json.dumps(old.to_dict()))
+    for row in (*data["reconstructed_inputs"], *(e for log in data["retry_log"] for e in log["edits"])):
+        assert row.pop("tilt") is None
+    assert old.retry_log and ReconstructionResult.from_dict(data) == old

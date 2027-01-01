@@ -437,6 +437,68 @@ Distance, mean, per stretch:
 
 **Six seconds of one fighter who is never hit are a first sign and not a benchmark.** Hits, two fighters at once, other stages, and compressed footage are untested in the engine.
 
+## Second pilot in the engine: tilts, and the offset at the start
+
+Two changes, both off unless asked for. Without them the first pilot comes out again to the last digit.
+
+- **`VerifierConfig.analog()` searches 25 sticks, not nine.** Each axis can also be at 0.45, alone or with the other axis full or at 0.45. The search also tries the proposal's own `stick_xy`, tries "nothing at all" in every window, and pays three times as much for each change of input.
+- **`bundle_from_observations(..., initial_world_pos=...)` takes the tracker's error at the start off the whole stretch.** It uses the known start and the first sighting within 5 frames, and nothing later. A sighting more than 12 units away is passed over. Cut down to 12, it would still move everything by 12.
+
+### Which tilts matter
+
+Stored inputs, rounded to a grid and replayed. Nothing of a video is in this. Distance, mean / p95:
+
+| | A, B, C | B alone | A, B, C with tap jump on |
+|---|---:|---:|---:|
+| Nine directions, full tilt | 16.1 / 60.0 | 47.7 | 27.2 / 91.5 |
+| The nine, and the same at half tilt | 15.7 / 58.7 | 46.5 | 28.0 / 118.9 |
+| **25 sticks: each axis 0, 0.45, or 1** | **0.39 / 1.9** | **0.68** | **0.39 / 1.9** |
+| Exact stored inputs | 0.13 / 0.45 | 0.00 | |
+
+- **Half tilts were not what was missing.** Alone they gain next to nothing. Fewer than 1 in 20 stored sideways sticks are at half tilt or below.
+- **What was missing is "full to the side and a little up or down".** Nine directions turn that into a diagonal with 0.71 on each axis. That is too little to dash, and enough to jump with the stick. Stretch B is full of such dashes.
+- So tap jump no longer has to be switched off for stored inputs.
+
+### Results
+
+A, B, and C are the stretches of the first pilot, and were used for development: six variants of the settings were tried once, came out between 3.5 and 5.1 units, and the settings stayed as first written. **D and E are new**, from a match in no split and not in the first pilot. They were opened once, after the code was frozen. The opponent was let as near as 7 units in E, so that there was a second one.
+
+| Video only | A, B, C: first pilot | **A, B, C: now** | D: first pilot | **D: now** | E: first pilot | **E: now** |
+|---|---:|---:|---:|---:|---:|---:|
+| Distance, mean, open loop | 28.5 | 28.5 | 67.3 | 67.3 | 52.4 | 52.4 |
+| **Distance, mean, closed loop** | 6.6 | **4.0** | 3.9 | **2.7** | 58.6 | 44.3 |
+| Distance, p95, closed loop | 18.4 | **15.2** | 18.7 | **10.6** | 101.5 | 80.8 |
+| *Distance, mean, no input at all* | *25.6* | *25.6* | *3.6* | *3.6* | *31.7* | *31.7* |
+| Unresolved frames | 67% | **54%** | 49% | **42%** | 98% | 92% |
+| State accuracy | 0.789 | 0.800 | 1.000 | 1.000 | 0.892 | 0.875 |
+| Stick 9-way accuracy | 0.455 | 0.412 | 0.653 | 0.408 | 0.719 | 0.544 |
+| Stick, mean error of x | 0.638 | 0.577 | 0.367 | 0.274 | 0.420 | 0.562 |
+| Stick, mean error of y | 0.326 | 0.329 | 0.232 | 0.319 | 0.076 | 0.076 |
+| All five buttons right | 0.588 | 0.618 | 0.449 | 0.531 | 0.351 | 0.351 |
+| F1 of held buttons | 0.474 | 0.510 | 0.045 | 0.000 | 0.301 | 0.301 |
+| Engine steps | 309,152 | 266,062 | 94,742 | 66,310 | 113,953 | 100,559 |
+| Search, seconds | 27 | 23 | 10 | 6 | 12 | 8 |
+
+Each change alone, distance of the closed loop, mean:
+
+| | A | B | C | A, B, C | D | E | Unresolved, A, B, C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First pilot | 5.7 | 6.4 | 7.7 | 6.6 | 3.9 | 58.6 | 67% |
+| Offset only | 6.4 | 7.1 | 3.5 | 5.7 | 3.1 | 63.9 | 55% |
+| Tilts and a calmer search only | 7.1 | 1.7 | 7.7 | 5.5 | 3.7 | 56.1 | 53% |
+| **Both** | **4.9** | **2.9** | **4.3** | **4.0** | **2.7** | **44.3** | **54%** |
+| *No input at all* | *19.0* | *54.4* | *3.4* | *25.6* | *3.6* | *31.7* | |
+| Both, tap jump on | 4.9 | 2.9 | 4.3 | 4.0 | 4.7 | 44.3 | 54% |
+
+- **The path is closer in all five stretches. The inputs are not read better.** The direction of the stick agrees *less* often with the stored one than before. With more sticks to choose from, more of them lead to the same path.
+- **E is a failure of the tracker, and stays one.** Within the first 21 frames both fighters jump by about 125 units at once: the stage was lost. No offset at the start can mend that, and doing nothing is better than either search there. A jump of both fighters at once is easy to notice, and such readings should be refused.
+- **Stretch C is much better, and still worse than doing nothing** (4.3 against 3.4).
+- **The tracker's error is not constant.** In A it goes from −8 units over +1 back to −9 within two seconds, in C from −8 to −11 to −1. Taking off the first error brings the readings of A, B, and C from 5.3 to 3.8 units, not to zero. That one sighting also brings its own slip in height along.
+- **With the true places and states, which is not video only**, A, B, and C go from 3.0 to 1.8 units, and from 37% to 25% unresolved. D and E go from 1.3 to 2.3 units, so the calmer search is not better everywhere.
+- **Small changes move single stretches by about 2 units.** Tap jump alone takes D from 2.7 to 4.7. Five stretches of two seconds do not settle differences of that size.
+
+Each search stays below 1.3 GiB. Reading the two new stretches took about a minute.
+
 ## Limits
 
 - **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.
@@ -450,7 +512,7 @@ Distance, mean, per stretch:
 ## Next
 
 1. Answer silent frames with the prior of train as explicit, marked candidates, and close the remaining 16%, above all on `0x6b`.
-2. Repeat the engine pilot on many more stretches, with both fighters and with hits. First give the search tilts between neutral and full, and let it estimate a constant offset of the tracker from the known start.
+2. Refuse readings where both fighters jump at once, and follow the tracker's offset as it drifts: from both ledges in view, or from the engine's own place wherever a window was cleared. Then repeat the engine pilot on many more stretches, with both fighters and with hits.
 3. Score first frames of presses on their own. They decide whether a replay stays in step.
 4. Train `offline_bidir` and `causal` on the new data with the new recipe, over several seeds. Only that tells what the wide window is worth.
 5. More train matches. Validation loss was still falling, and specials and grabs are rare. A target for "was an input stored" is known in every frame.

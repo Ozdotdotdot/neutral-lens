@@ -37,6 +37,7 @@ from smash_vl.m3.inverse_dynamics import (
     BUTTONS,
     STATES,
     STICK_9,
+    STICK_DEAD,
     ActionProposal,
     DiscrepancyWindow,
     Tolerance,
@@ -56,6 +57,7 @@ _DIAGONAL = math.sqrt(0.5)
 _STICK_XY = dict(
     zip(STICK_9, [(0.0, 0.0), (1.0, 0.0), (_DIAGONAL,) * 2, (0.0, 1.0), (-_DIAGONAL, _DIAGONAL), (-1.0, 0.0), (-_DIAGONAL,) * 2, (0.0, -1.0), (_DIAGONAL, -_DIAGONAL)])
 )
+_STICK_DEAD = STICK_DEAD / 127  # a full tilt is sent as 127, and the game calls less than `STICK_DEAD` neutral
 _UNPROPOSED_PRESS = 0.1  # chance of a button in a frame without a proposal: about the base rate of the pilot
 _HUGE = 1e6  # residual of a NaN
 _UNSEEN, _AGREES, _DIFFERS = 0, 1, 2
@@ -64,22 +66,44 @@ _UNSEEN, _AGREES, _DIFFERS = 0, 1, 2
 # --------------------------------------------------------------------------- the engine
 
 
+def stick_zone(x: float, y: float) -> str:
+    """The one of `STICK_9` that the game's dead zone and the angle give for a tilt of -1 to 1 on each axis."""
+    if not (abs(x) <= 1 and abs(y) <= 1):  # false for NaN as well
+        raise ValueError(f"no such input: the stick at {(x, y)}")
+    x, y = (0.0 if abs(v) < _STICK_DEAD else v for v in (x, y))
+    return STICK_9[1 + round(math.atan2(y, x) / (math.pi / 4)) % 8] if x or y else "neutral"
+
+
 @dataclass(frozen=True, slots=True)
 class SimAction:
-    """The complete input of one fighter in one frame. Buttons are held, not newly pressed."""
+    """The complete input of one fighter in one frame. Buttons are held, not newly pressed.
+
+    `stick` is a direction at full tilt, unless `tilt` says where the stick really is. See `tilted`.
+    """
 
     stick: str = "neutral"
     buttons: tuple[str, ...] = ()  # always in the order of `BUTTONS`
+    tilt: tuple[float, float] | None = None  # `None` for the full tilt, so that equal inputs are equal
 
     def __post_init__(self) -> None:
         if self.stick not in _STICK_XY or not set(self.buttons) <= set(BUTTONS):
             raise ValueError(f"no such input: {self.stick!r} with {self.buttons!r}")
         object.__setattr__(self, "buttons", tuple(b for b in BUTTONS if b in self.buttons))
+        if self.tilt is not None:
+            x, y = self.tilt
+            if (zone := stick_zone(x, y)) != self.stick:
+                raise ValueError(f"no such input: the stick at {(x, y)} is {zone}, not {self.stick}")
+            full = zone == "neutral" or (x, y) == _STICK_XY[zone]
+            object.__setattr__(self, "tilt", None if full else (float(x), float(y)))
+
+    @classmethod
+    def tilted(cls, x: float, y: float, buttons: Iterable[str] = ()) -> SimAction:
+        """The stick at a place of its own, -1 to 1 on each axis: `tilted(0.45, 0)` walks where `right` dashes."""
+        return cls(stick_zone(x, y), tuple(buttons), (x, y))
 
     @property
     def stick_xy(self) -> tuple[float, float]:
-        """The stick fully tilted. How far a player tilts it is not searched."""
-        return _STICK_XY[self.stick]
+        return self.tilt or _STICK_XY[self.stick]
 
 
 JointAction = tuple[SimAction, ...]
@@ -205,8 +229,24 @@ class VerifierConfig:
     min_improvement: float = 0.1  # an unresolved window takes the best attempt only if it is this much better
     ignore_lone_outliers: bool = True  # a difference that the seen frames before and after deny is a reader's slip
     abstention_safe: bool = True  # False trusts the values of frames that are not `visible`. For comparison only.
+    stick_levels: tuple[float, ...] = ()  # tilts between neutral and full that are tried on each axis. See `stick_grid`.
+    partial_nats: float = 3.0  # price per frame of a stick that is full on neither axis: about 1 of 20 stored ones
+    use_proposed_tilt: bool = False  # try the proposal's own `stick_xy` too, and lean its diagonals the way it points
+    try_rest: bool = False  # try "nothing at all" in every window, whatever the proposals say
+    rest_nats: float | None = None  # the most that a frame without any input may cost. `None`: what the proposal says.
+
+    @classmethod
+    def analog(cls, **changes: Any) -> VerifierConfig:
+        """Sticks between neutral and full, and a search that prefers to stand still and to hold on.
+
+        The default searches full tilts only. That is what an engine needs whose fighters know no others.
+        """
+        return cls(**{"stick_levels": (0.45,), "use_proposed_tilt": True, "try_rest": True, "rest_nats": 1.0, "change_nats": 3.0,
+                      "max_candidates_per_round": 80, **changes})  # fmt: skip
 
     def __post_init__(self) -> None:
+        if not all(_STICK_DEAD <= v < 1 for v in self.stick_levels):
+            raise ValueError("stick_levels must lie between the dead zone and 1")
         for name in ("lookback_frames", "horizon_frames", "beam_width", "beam_rounds", "top_k_candidates", "max_retries_per_window",
                      "max_candidates_per_round", "max_start_points", "max_sim_steps_per_window", "max_total_sim_steps"):  # fmt: skip
             if getattr(self, name) < 1:
@@ -217,7 +257,23 @@ class VerifierConfig:
             raise ValueError("tolerances must be positive")
 
 
+def stick_grid(levels: Sequence[float] = ()) -> tuple[SimAction, ...]:
+    """Every stick that is tried: `STICK_9` at full tilt, then each axis at each level, alone and with the other.
+
+    `(0.45,)` gives 25. Among them are `(1, 0.45)` and its like, and these matter more than the half tilts: a
+    diagonal at full tilt has 0.71 on each axis, which is too little to dash and enough to jump with the stick.
+    """
+    axis = (0.0, *levels, 1.0)
+    signed = [s * v for v in axis for s in ((1,) if v == 0 else (1, -1))]
+    partial = [SimAction.tilted(x, y) for x in signed for y in signed if {abs(x), abs(y)} & set(levels)]
+    return tuple(dict.fromkeys([*map(SimAction, STICK_9), *partial]))
+
+
 # --------------------------------------------------------------------------- the answer
+
+
+def _pair(value: Sequence[float] | None) -> tuple[float, float] | None:
+    return None if value is None else (value[0], value[1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +292,15 @@ class ReconstructedInput:
     provenance: Provenance
     observed: bool  # the video showed something to compare in this very frame
     ambiguous: bool  # another tried input passed as well. False does not mean that there is none.
+    tilt: tuple[float, float] | None = None  # as in `SimAction`
+
+    @property
+    def action(self) -> SimAction:
+        return SimAction(self.stick, self.buttons, self.tilt)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ReconstructedInput:
+        return cls(**{**data, "buttons": tuple(data["buttons"]), "tilt": _pair(data.get("tilt"))})
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,17 +324,22 @@ class TrajectoryMetrics:
 class Edit:
     """One change to the inputs of `start` to `stop`. `stick=None` leaves the stick alone."""
 
-    motif: Literal["hold_stick", "press", "release", "candidate", "shift"]
+    motif: Literal["hold_stick", "press", "release", "candidate", "shift", "tilt", "rest"]
     seat: int
     start: int
     stop: int  # inclusive
     stick: str | None = None
     press: tuple[str, ...] = ()
     release: tuple[str, ...] = ()
+    tilt: tuple[float, float] | None = None  # of `stick`
 
     def apply(self, action: SimAction) -> SimAction:
         buttons = tuple(b for b in BUTTONS if b in self.press or (b in action.buttons and b not in self.release))
-        return SimAction(self.stick or action.stick, buttons)
+        return SimAction(self.stick, buttons, self.tilt) if self.stick else SimAction(action.stick, buttons, action.tilt)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Edit:
+        return cls(**{**data, "press": tuple(data["press"]), "release": tuple(data["release"]), "tilt": _pair(data.get("tilt"))})
 
 
 @dataclass(slots=True)
@@ -293,8 +363,7 @@ class RetryRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RetryRecord:
-        edits = [Edit(**{**e, "press": tuple(e["press"]), "release": tuple(e["release"])}) for e in data["edits"]]
-        return cls(**{**data, "window": DiscrepancyWindow.from_dict(data["window"]), "edits": edits})
+        return cls(**{**data, "window": DiscrepancyWindow.from_dict(data["window"]), "edits": [Edit.from_dict(e) for e in data["edits"]]})
 
 
 @dataclass(slots=True)
@@ -362,7 +431,7 @@ class ReconstructionResult:
             seats=tuple(data["seats"]),
             first_frame=data["first_frame"],
             last_frame=data["last_frame"],
-            reconstructed_inputs=[ReconstructedInput(**{**i, "buttons": tuple(i["buttons"])}) for i in data["reconstructed_inputs"]],
+            reconstructed_inputs=[ReconstructedInput.from_dict(i) for i in data["reconstructed_inputs"]],
             open_loop_metrics=metrics("open_loop_metrics"),
             closed_loop_metrics=metrics("closed_loop_metrics"),
             feedback={int(s): VerificationFeedback.from_dict(f) for s, f in data["feedback"].items()},
@@ -515,19 +584,42 @@ class _Node:
 class _Prior:
     """The proposals of one fighter as a price for every input, in nats. No proposal: any stick is as good."""
 
-    def __init__(self, proposals: Mapping[int, ActionProposal], frames: range) -> None:
-        self.proposals = proposals
+    def __init__(self, proposals: Mapping[int, ActionProposal], frames: range, config: VerifierConfig = VerifierConfig()) -> None:
+        self.proposals, self.config = proposals, config
+        self.grid = stick_grid(config.stick_levels)
         self.first_guess: dict[int, SimAction] = {}
         held = SimAction()
         for f in frames:
             if (p := proposals.get(f)) is not None:
                 if p.top_k_actions:
-                    held = SimAction(p.top_k_actions[0].stick, tuple(p.top_k_actions[0].buttons))
+                    held = self.leaning(f, p.top_k_actions[0].stick, tuple(p.top_k_actions[0].buttons))
                 else:
                     pressed = tuple(b for b, chance in p.button_probs.items() if chance > 0.5)
-                    held = SimAction(max(p.stick_probs, key=p.stick_probs.__getitem__), pressed)
+                    held = self.leaning(f, max(p.stick_probs, key=p.stick_probs.__getitem__), pressed)
             self.first_guess[f] = held
         self.ignorance = math.log(len(STICK_9)) + len(BUTTONS) * math.log(2)
+
+    def leaning(self, frame: int, stick: str, buttons: tuple[str, ...]) -> SimAction:
+        """A proposed direction at full tilt. Of a diagonal, the one in the grid nearest to where the proposal points.
+
+        Only the angle of `stick_xy` is used. Its length is short where the network is unsure, and says little about the tilt.
+        """
+        plain = SimAction(stick, buttons)
+        x, y = self.proposals[frame].stick_xy
+        if not self.config.use_proposed_tilt or not (x or y) or 0 in _STICK_XY[stick]:
+            return plain
+        way = math.atan2(y, x)
+        full = [a for a in self.grid if a.stick == stick and (a.tilt is None or max(map(abs, a.tilt)) == 1)]
+        best = min(full, key=lambda a: abs(math.remainder(math.atan2(a.stick_xy[1], a.stick_xy[0]) - way, math.tau)))
+        return SimAction(stick, buttons, best.tilt)
+
+    def proposed_tilt(self, frame: int) -> SimAction | None:
+        """The stick just where the proposal has it, in hundredths. `None` if that is neutral, or the grid has it."""
+        p = self.proposals.get(frame)
+        if p is None or not self.config.use_proposed_tilt:
+            return None
+        action = SimAction.tilted(*(round(min(1.0, max(-1.0, v)), 2) for v in p.stick_xy))
+        return None if action.tilt is None or action in self.grid else action
 
     def stick(self, frame: int, stick: str) -> float:
         p = self.proposals.get(frame)
@@ -544,11 +636,14 @@ class _Prior:
 
     def price(self, frame: int, action: SimAction) -> float:
         chances = ((self.press(frame, b), b in action.buttons) for b in BUTTONS)
-        return self.stick(frame, action.stick) - sum(math.log(max(p if on else 1 - p, 1e-4)) for p, on in chances)
+        cost = self.stick(frame, action.stick) - sum(math.log(max(p if on else 1 - p, 1e-4)) for p, on in chances)
+        if self.config.rest_nats is not None and action.stick == "neutral" and not action.buttons:
+            return min(cost, self.config.rest_nats)
+        return cost + self.config.partial_nats * (action.tilt is not None and max(map(abs, action.tilt)) < _DIAGONAL)
 
 
 def _changes(before: SimAction, after: SimAction) -> int:
-    return (before.stick != after.stick) + len(set(before.buttons) ^ set(after.buttons))
+    return ((before.stick, before.tilt) != (after.stick, after.tilt)) + len(set(before.buttons) ^ set(after.buttons))
 
 
 def _mixed(inputs: Sequence[Any], starts: Sequence[int], stops: Sequence[int | None], tap: int | None = None) -> list[tuple[Any, int, Any]]:
@@ -586,7 +681,7 @@ class _Run:
         self.proposals = [sorted((p for p in proposals if p.seat == s), key=lambda p: p.frame) for s in seats]
         self.observations = [[o for o in observations if o.seat == s] for s in seats]
         self.seen: list[dict[int, FighterFrame]] = [{o.frame: u for o in rows if (u := usable(o, config))} for rows in self.observations]
-        self.priors = [_Prior({p.frame: p for p in rows}, frames) for rows in self.proposals]
+        self.priors = [_Prior({p.frame: p for p in rows}, frames, config) for rows in self.proposals]
         self.joints: dict[JointAction, JointAction] = {}  # one object for equal inputs: compared and hashed by `id`
         self.applied: dict[tuple[Any, ...], JointAction] = {}
         self.prices: dict[tuple[int, int], float] = {}
@@ -611,7 +706,7 @@ class _Run:
         actions = list(base)
         for e in edits:
             for i in range(e.start - lo, e.stop - lo + 1):
-                key = (id(actions[i]), e.seat, e.stick, e.press, e.release)
+                key = (id(actions[i]), e.seat, e.stick, e.tilt, e.press, e.release)
                 if key not in self.applied:
                     joint = list(actions[i])
                     joint[e.seat] = e.apply(joint[e.seat])
@@ -779,12 +874,23 @@ class _Run:
                 [Edit("hold_stick", who, f, stop, stick=s) for s, f, stop in _mixed(sticks, starts, both)],
                 [Edit("release", who, f, stop, release=(b,)) for b, f, stop in _mixed(held, starts, both)],
                 [
-                    Edit("candidate", who, f, stop or f, c.stick, tuple(c.buttons), tuple(b for b in BUTTONS if b not in c.buttons))
+                    Edit("candidate", who, f, stop or f, c.stick, tuple(c.buttons), tuple(b for b in BUTTONS if b not in c.buttons),
+                         prior.leaning(f, c.stick, ()).tilt)  # fmt: skip
                     for i, f, stop in _mixed(range(1, k), [f for f in starts if f in prior.proposals], (None, w.at))
                     for c in prior.proposals[f].top_k_actions[i : i + 1]
                 ],
                 self.shifts(w, node, who),
             ]
+            if self.config.try_rest:
+                places = list(dict.fromkeys((w.lo, *starts)))
+                families.append([Edit("rest", who, f, stop, "neutral", release=BUTTONS) for _, f, stop in _mixed([None], places, both)])
+            if self.config.stick_levels:
+                tilts = [a for a in prior.grid if a.tilt and a.stick in sticks]
+                tilts.sort(key=lambda a: sum(prior.price(f, a) for f in span))
+                families.append([Edit("tilt", who, f, stop, a.stick, tilt=a.tilt) for a, f, stop in _mixed(tilts, starts, both)])
+            if self.config.use_proposed_tilt:
+                own = [(a, f, stop) for _, f, stop in _mixed([None], starts, both) if (a := prior.proposed_tilt(f))]
+                families.append([Edit("tilt", who, f, stop, a.stick, tilt=a.tilt) for a, f, stop in own])
         for turn in zip_longest(*families):
             yield from (e for e in turn if e is not None)
 
@@ -798,7 +904,7 @@ class _Run:
                 if old != new:
                     for a, start, stop in ((new, f - d, f - 1), (old, f, f + d - 1)):
                         release = tuple(b for b in BUTTONS if b not in a.buttons)
-                        out.append(Edit("shift", who, max(w.lo, start), min(w.hi, stop), a.stick, a.buttons, release))
+                        out.append(Edit("shift", who, max(w.lo, start), min(w.hi, stop), a.stick, a.buttons, release, a.tilt))
         return out
 
     def variants(self, w: _Window, node: _Node) -> Iterator[tuple[Edit, ...]]:
@@ -997,7 +1103,7 @@ class _Run:
                     provenance = "verified_retry"
                 else:
                     provenance = "proposal_top1" if f in self.priors[who].proposals else "abstained_fill"
-                out.append(ReconstructedInput(seat, f, action.stick, action.buttons, provenance, f in self.seen[who], f in self.ambiguous[who]))
+                out.append(ReconstructedInput(seat, f, action.stick, action.buttons, provenance, f in self.seen[who], f in self.ambiguous[who], action.tilt))
         return out
 
 
