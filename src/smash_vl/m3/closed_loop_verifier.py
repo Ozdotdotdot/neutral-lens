@@ -1194,7 +1194,7 @@ class _Run:
         """Judge the final replay. Whatever still differs is unresolved, searched or not. Returns the slips."""
         flags = {f: self.judge(f, r)[1] for f, r in run.items()}
         slips = []
-        exhausted = max(self.trace, default=self.frames.start - 1) < self.frames.stop - 1
+        exhausted = self.steps >= getattr(self, "search_limit", 0) or any(r.stop_reason == "total_budget" for r in self.log)
         for who, seat in enumerate(self.seats):
             real, odd = self.differing(flags, who)
             slips += [(seat, f) for f in odd]

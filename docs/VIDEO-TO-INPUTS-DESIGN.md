@@ -547,7 +547,11 @@ Three targeted upgrades landed from this pilot:
 | Search, seconds | 26.1 | 23.4 | 78.1 | 74.8 | **35.4** |
 
 - **Neutral stretch:** bit-exact two-fighter oracle floor (`0.00 / 0.00` MAE/p95 on both fighters); guarded `analog_guided()` dropped pooled neutral error to **`5.96`** stage units (`90.0%` state, `74.6%` all-5-buttons) in `12.0 s`.
-- **Close-quarters combo stretch:** closed loop cut position error `4–5.5×` vs open loop (`6.30` and `3.05` stage units at `dmg=0.15`; `5.88` and `5.64` with `floor=True`), and recovered partial damage (`Dmg MAE 2.29 -> 1.61`). A late bury hit at frame 100 was unrecoverable only because the 120-frame window ended before the HUD shook out of hit-flash.
+- **Own-seat residual guard (`passes()`):** requiring pure opponent-seat edits to strictly reduce the *failing seat's own* residual eliminated all bogus cross-seat accepts (`0` across all stretches), dropping pooled both-seat MAE further to **`8.76`** (`76.7%` state, `65.6%` all-5-buttons, `34.4 s`, `518.9 MiB` peak RSS).
+- **Extended 160-frame real-hit discovery (`2` hit-exchange stretches, `640` fighter-frames pooled, `520.7 MiB` peak RSS, `45.6 s` total):** extending windows past the HUD hit-flash so post-hit damage settles allowed `ClosedLoopReconstructor` to **synthesize the missing attack/special inputs from video alone**:
+  - Pooled across both hit exchanges, closed loop cut position MAE from **`63.42` (open loop) / `34.07` (no input) → `11.07`** (`p95 236.93 → 28.39`), cut damage MAE **`3.38% → 1.63%`**, lifted state accuracy **`54.1% → 74.8%`**, and lifted stick-9 **`40.0% → 62.2%`**.
+  - On the clean grounded hit exchange (zero attack buttons in open-loop proposals across the hit window), closed loop synthesized a 3-frame attack press + opponent shift that **landed the real hit just `+2` frames from ground truth** (`+1` frame from oracle, `16` frames *before* the HUD even updated!), cutting defender position MAE **`136.44 → 14.66`** (`9.3×`) and damage MAE **`6.54% → 1.61%`**.
+  - On the multi-hit exchange, cross-seat damage search recovered both the early projectile ticks (`special`) and the main heavy hit (`attack`, final damage `74.08%` vs `71.16%` true), cutting victim position MAE **`46.24 → 7.66`** (`6.0×`).
 - **Snapshot memory:** pooling full `MatchEnv` instances uses `~7.2 MiB` per snapshot; capping `max_lookback_frames=28` keeps peak RSS at `518–1,311 MiB` (moving `_Pool` to `mgpt_py.Snapshot` once exposed on `MatchEnv` will reduce this ~220×).
 
 ## Limits

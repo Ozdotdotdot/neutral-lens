@@ -1084,3 +1084,21 @@ def test_zero_improvement_cross_seat_edit_cannot_win_passes_or_tie_break() -> No
     out = run.search(w)
     if out.best.edits:
         assert out.best.residual < out.before - 1e-6 or not all(e.seat != w.who for e in out.best.edits)
+
+
+def test_close_does_not_flag_total_budget_after_late_trace_invalidation() -> None:
+    """Deleting tail trace frames on the final retry must not falsely mark budget_exhausted when steps < limit."""
+    actions = [script((24, "right", ()))]
+    real = play(Arena(), *actions)
+    seen = [replace(o, x=o.x + (40.0 if o.frame >= 18 else 0.0)) for o in film(real, 0, seat=0, noise=(0.0, 0.0))]
+    props = sure(actions[0])
+    cfg = VerifierConfig(max_sim_steps_per_window=400, max_total_sim_steps=500_000)
+    run = clv._Run(Arena(), cfg, (0,), range(1, 25), props, seen, "m-tail")
+    run.replay()
+    run.solve(cfg.max_total_sim_steps - 24)
+    closed = run.replay()
+    # Simulate tail trace invalidation from a final-window commit while well below search_limit.
+    run.trace = {f: v for f, v in run.trace.items() if f < 18}
+    assert run.steps < run.search_limit
+    run.close(closed)
+    assert not any(r.stop_reason == "total_budget" for r in run.log)
