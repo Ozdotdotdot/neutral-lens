@@ -377,3 +377,37 @@ Provisional. Fix them before the gold set is scored, and score a frozen model on
 3. Check the GPU on `workstation`.
 4. Export both modes from the archive, and hand-label the hard stages.
 5. Train the first two models, and set the colour margin and the confidence on real footage.
+
+## 8. Nine stages against five
+
+*2027-01-01. Both models frozen, no threshold changed. Training warm-started on CPU, best epoch 7 of 10, 1,265 MiB peak; ONNX and PyTorch agree within 2e-6 in OpenCV.*
+
+**Held-out pictures** (986 pictures, 18 matches, labels from telemetry and stage maps), point AP:
+
+| Pictures | 5-stage | 9-stage |
+|---|---|---|
+| All 9 stages | 0.807 | **0.907** |
+| Original 5 stages | 0.892 | 0.902 |
+| 4 added stages | 0.657 | **0.914** |
+| of these, 2 dark stages | 0.326 | **0.933** |
+
+**Real HDMI, ledge departures.** The first look, at 4 matches, showed false events going from 6 to 11 within 0.5 s. To check it, 16 fresh matches were locked before any run (same rule as before, next in rank; no blind, quarantined, train, val, or test match), and both models ran with the same readers (`c4576fb`) and one shared HUD pass.
+
+| Matches | Model | True holds | Found, 0.5 s | False, 0.5 s | F1, 0.5 s | F1, 1.0 s | Visible fighters answered | ID swaps |
+|---|---|---|---|---|---|---|---|---|
+| 16 fresh | 5-stage | 128 | 103 | 9 | 0.858 | 0.867 | 82.5 % | 1.11 % |
+| 16 fresh | 9-stage | 128 | 100 | 9 | 0.844 | 0.852 | 83.4 % | 1.17 % |
+| 4 seen before | 5-stage | 36 | 22 | 6 | 0.688 | 0.688 | 80.6 % | 0.45 % |
+| 4 seen before | 9-stage | 36 | 24 | 11 | 0.676 | 0.761 | 82.6 % | 0.41 % |
+
+- **The rise in false events did not repeat.** Change per game on the fresh matches: 0.0 (95 % interval −0.31 to +0.31, paired bootstrap over matches). This cannot rule out a small rise.
+- **Older tracker code was not the cause on the 4 matches.** The first look compared models under different tracker versions. With equal readers the ledge counts stay 6 and 11, so there the model makes the difference.
+- **No ledge gain either.** F1 changes by −0.014 (−0.053 to +0.029). Only mean coverage per match moves clearly: +1.0 point (+0.3 to +1.6).
+- **What the false events are** (9-stage, all 20 matches): 10 of 20 are a fighter in the air near the corner, 6 are real holds whose departure is mistimed, 3 are a fighter standing at the corner, 1 is far from the ledge. The 5-stage model has the same kinds, and most of the fresh ones are the same events. That points at the ledge reader's hang test rather than the detector.
+- **Confidence does not separate them.** Dropping events at confidence 0.2 or less would remove 31 of the 9-stage model's 145 events to lose 4 false ones (looked at after scoring).
+- **Missed holds cost more than false ones**, mostly on stage art neither model has seen: 32 of 50 found there by either model, against 56 to 59 of 65 on the original stages.
+- **Limits.** Of the 4 added stages only one (`0x169`) appears in the HDMI matches, twice among the fresh ones. The dark-stage gain is therefore shown on rendered pictures only. The 20 matches are validation data from now on.
+
+**Decision:** the 9-stage model stays a candidate. It is the better choice for the added stages; on HDMI it is not shown to be better or worse at ledges.
+
+**Next:** test a stricter hang test (a fighter in the air near the corner is not a hold) on development matches, then once on HDMI matches not listed here.
