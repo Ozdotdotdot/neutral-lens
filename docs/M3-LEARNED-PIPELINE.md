@@ -410,4 +410,26 @@ Provisional. Fix them before the gold set is scored, and score a frozen model on
 
 **Decision:** the 9-stage model stays a candidate. It is the better choice for the added stages; on HDMI it is not shown to be better or worse at ledges.
 
-**Next:** test a stricter hang test (a fighter in the air near the corner is not a hold) on development matches, then once on HDMI matches not listed here.
+**Next:** a stricter hang test was tried and not adopted, see section 9.
+
+## 9. A stricter hang test, not adopted
+
+*2027-01-01. Production 5-stage detector, readers `c4576fb`. Both rules ran on the same tracker rows.*
+
+Many false events of section 8 rest near the upper end of the hang zone, where few real hangs do. Simple rules on height, duration, and distance were tried on 28 HDMI matches scored before. The best, chosen in 26 of 28 leave-one-match-out folds, was to move the top of the zone from 0.06 to 0.05 stage widths above the deck (`hang_y`). It was frozen, with the rule for adopting it, and then scored once on 26 HDMI matches locked before the tuning.
+
+| Matches | Rule | True holds | Found, 0.5 s | Missed, 0.5 s | False, 0.5 s | F1, 0.5 s | F1, 1.0 s |
+|---|---|---|---|---|---|---|---|
+| 28 for tuning | now | 257 | 200 | 57 | 20 | 0.839 | 0.847 |
+| 28 for tuning | stricter | 257 | 200 | 57 | 14 | 0.849 | 0.858 |
+| **26 fresh** | now | 158 | 109 | 49 | 22 | 0.754 | 0.789 |
+| **26 fresh** | stricter | 158 | 106 | 52 | 18 | 0.752 | 0.787 |
+| 4 rendered, dev val | now | 53 | 49 | 4 | 6 | 0.907 | 0.907 |
+| 4 rendered, dev val | stricter | 53 | 49 | 4 | 4 | 0.925 | 0.925 |
+
+- **Decision: `hang_y` stays as it is.** Adopting it required fewer false events, no lower F1, and at most 2 more missed holds. It misses 3 more, and F1 is 0.003 lower. On fresh matches it only trades false events for missed ones: change in false events −4 (95 % interval −10 to +1), in missed holds +3 (0 to +6), in F1 −0.003 (−0.021 to +0.017).
+- **The gain in tuning did not carry over**, although cross-validation was nearly unanimous: it shows that a choice is stable, not that it helps elsewhere.
+- **The larger loss is on flat and three-platform stages whose art matches none of the original five stage maps.** There 17 of 53 holds are found, against 92 of 105 on the other stages, so 36 of the 49 missed holds are on 6 of the 26 matches. Tightening the hang test cannot help there.
+- These 26 matches are validation data from now on.
+
+**Next:** find out why holds are missed on those stages (stage corner, fighter, or the 0.35 s rule for a ledge out of view) before changing any threshold.
