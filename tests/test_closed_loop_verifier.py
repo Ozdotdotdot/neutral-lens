@@ -821,3 +821,72 @@ def test_tilts_survive_json_and_rows_from_before_them_are_read(tmp_path):
     for row in (*data["reconstructed_inputs"], *(e for log in data["retry_log"] for e in log["edits"])):
         assert row.pop("tilt") is None
     assert old.retry_log and ReconstructionResult.from_dict(data) == old
+
+
+# ------------------------------------ proposal-guided stick tie-breaking & temporal smoothness
+
+
+def test_tie_breaker_defaults_are_backward_compatible_and_validated():
+    plain, analog, guided = VerifierConfig(), VerifierConfig.analog(), VerifierConfig.analog_guided()
+    assert (plain.stick_affinity_nats, plain.stick_smoothness_nats, plain.tie_break_slack) == (0.0, 0.0, 0.0)
+    assert (analog.stick_affinity_nats, analog.stick_smoothness_nats, analog.tie_break_slack) == (0.0, 0.0, 0.0)
+    assert guided.stick_affinity_nats > 0 and guided.stick_smoothness_nats > 0 and guided.tie_break_slack > 0
+    for bad in ({"stick_affinity_nats": -0.1}, {"stick_smoothness_nats": math.nan}, {"tie_break_slack": -1.0}):
+        with pytest.raises(ValueError, match="non-negative"):
+            VerifierConfig(**bad)
+
+
+def test_proposal_affinity_prices_continuous_stick_distance_and_smoothness():
+    # Strongly right-pointing proposal: right (1, 0) is much cheaper than mixed-axis down_right (0.45, -1) or rest.
+    (p_right,) = steady(1, "right", xy=(0.95, 0.0), chance=0.8)
+    (p_idle,) = steady(1, "right", xy=(0.0, 0.0), chance=0.8)
+    guided = VerifierConfig.analog_guided()
+    pr_right = clv._Prior({1: p_right}, range(1, 2), guided)
+    pr_idle = clv._Prior({1: p_idle}, range(1, 2), guided)
+
+    # Mixed-axis stick in the same zone or adjacent zone pays L2 affinity penalty relative to (1, 0).
+    assert pr_right.price(1, SimAction("right")) < pr_right.price(1, SimAction.tilted(1.0, HALF))
+    assert pr_right.price(1, SimAction.tilted(1.0, HALF)) < pr_right.price(1, SimAction.tilted(HALF, -1.0))
+    # Rest stays cheap when proposal stick_xy is near (0, 0), and becomes more expensive when stick_xy is (0.95, 0).
+    assert pr_idle.price(1, SimAction()) < pr_right.price(1, SimAction())
+    assert pr_right.price(1, SimAction("right")) < pr_right.price(1, SimAction())
+
+    # Smoothness penalizes full reversal more than a mild nudge.
+    assert clv._stick_jump(SimAction("right"), SimAction("right")) == 0.0
+    assert clv._stick_jump(SimAction("right"), SimAction.tilted(1.0, HALF)) == pytest.approx(HALF)
+    assert clv._stick_jump(SimAction("right"), SimAction("left")) == pytest.approx(2.0)
+
+
+def test_proposal_guided_tie_breaking_prefers_proposed_stick_on_equal_residual_paths():
+    # On grounded Stroll, right (1, 0), up_right (1, 0.45), and down_right (1, -0.45) produce identical physics (same sx=1.0).
+    actions = [SimAction("right")] * 35
+    real = play(Stroll(), actions)
+    assert play(Stroll(), [SimAction.tilted(1.0, HALF)] * 35) == real
+    assert play(Stroll(), [SimAction.tilted(1.0, -HALF)] * 35) == real
+
+    # Proposal has wrong first guess (left) so a search runs, with equal stick_probs for right/up_right/down_right,
+    # but continuous stick_xy strongly supports pure right (0.95, 0.0).
+    raw = np.zeros((1, idm.OUTPUTS))
+    out = idm.split_outputs(raw)
+    out["stick_9"][0, idm.STICK_9.index("left")] = 2.0
+    for s in ("right", "up_right", "down_right"):
+        out["stick_9"][0, idm.STICK_9.index(s)] = 1.5
+    base_p = idm.propose(raw, {"frame": [1], "seat": [0], "t": [0.0], "match_id": ["m-1"]}, "offline_vod")[0]
+    proposals = [replace(base_p, frame=f, state_frame=f, stick_xy=(0.95, 0.0)) for f in range(1, 36)]
+
+    # Slightly noisy observations so multiple sticks pass within tolerance.
+    seen = film(real, 11, noise=(0.4, 0.2))
+    r_guided = reconstruct(proposals, seen, VerifierConfig.analog_guided(), Stroll())
+    assert r_guided.fully_verified
+    assert scored(replayed(r_guided, Stroll()), real).position_mae < 1.0
+    # Guided tie-breaker chooses the proposed pure-right axis (full right or exact proposed tilt) rather than mixed-axis diagonals.
+    right_share = np.mean([i.stick == "right" and i.action.stick_xy[1] == 0.0 for i in r_guided.reconstructed_inputs])
+    assert right_share > 0.8
+    assert not any(i.stick in ("up_right", "down_right") for i in r_guided.reconstructed_inputs)
+
+    # Tie-break slack must NOT sacrifice genuine position accuracy when a higher-prior candidate is much closer.
+    walk = [SimAction.tilted(HALF, 0)] * 40
+    walk_real = play(Stroll(), walk)
+    r_walk = reconstruct(steady(40, "right", xy=(0.9, 0.0)), film(walk_real, 0), VerifierConfig.analog_guided(), Stroll())
+    walk_trace = play(Stroll(), [i.action for i in r_walk.reconstructed_inputs])
+    assert r_walk.fully_verified and scored(walk_trace, walk_real).position_mae < 1.5

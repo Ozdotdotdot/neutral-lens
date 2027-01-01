@@ -234,6 +234,9 @@ class VerifierConfig:
     use_proposed_tilt: bool = False  # try the proposal's own `stick_xy` too, and lean its diagonals the way it points
     try_rest: bool = False  # try "nothing at all" in every window, whatever the proposals say
     rest_nats: float | None = None  # the most that a frame without any input may cost. `None`: what the proposal says.
+    stick_affinity_nats: float = 0.0  # penalty per unit L2 distance from the proposal's `stick_xy` (applied after `rest_nats`)
+    stick_smoothness_nats: float = 0.0  # penalty per unit L2 stick change between adjacent frames (including window exit)
+    tie_break_slack: float = 0.0  # among candidates within this residual of the best, prefer lower prior cost
 
     @classmethod
     def analog(cls, **changes: Any) -> VerifierConfig:
@@ -244,9 +247,20 @@ class VerifierConfig:
         return cls(**{"stick_levels": (0.45,), "use_proposed_tilt": True, "try_rest": True, "rest_nats": 1.0, "change_nats": 3.0,
                       "max_candidates_per_round": 80, **changes})  # fmt: skip
 
+    @classmethod
+    def analog_guided(cls, **changes: Any) -> VerifierConfig:
+        """`analog()` plus proposal-affinity and temporal stick-smoothness tie-breaking on the 25-point grid.
+
+        Among trajectories with nearly equal mismatch, prefers sticks close to the inverse-dynamics proposal's
+        `(lx, ly)` and smooth across adjacent frames rather than arbitrary mixed-axis tilts.
+        """
+        return cls.analog(**{"stick_affinity_nats": 2.0, "stick_smoothness_nats": 1.5, "tie_break_slack": 2.0, **changes})
+
     def __post_init__(self) -> None:
         if not all(_STICK_DEAD <= v < 1 for v in self.stick_levels):
             raise ValueError("stick_levels must lie between the dead zone and 1")
+        if any(not math.isfinite(v) or v < 0 for v in (self.stick_affinity_nats, self.stick_smoothness_nats, self.tie_break_slack)):
+            raise ValueError("stick_affinity_nats, stick_smoothness_nats, and tie_break_slack must be finite and non-negative")
         for name in ("lookback_frames", "horizon_frames", "beam_width", "beam_rounds", "top_k_candidates", "max_retries_per_window",
                      "max_candidates_per_round", "max_start_points", "max_sim_steps_per_window", "max_total_sim_steps"):  # fmt: skip
             if getattr(self, name) < 1:
@@ -638,12 +652,26 @@ class _Prior:
         chances = ((self.press(frame, b), b in action.buttons) for b in BUTTONS)
         cost = self.stick(frame, action.stick) - sum(math.log(max(p if on else 1 - p, 1e-4)) for p, on in chances)
         if self.config.rest_nats is not None and action.stick == "neutral" and not action.buttons:
-            return min(cost, self.config.rest_nats)
-        return cost + self.config.partial_nats * (action.tilt is not None and max(map(abs, action.tilt)) < _DIAGONAL)
+            cost = min(cost, self.config.rest_nats)
+        else:
+            cost += self.config.partial_nats * (action.tilt is not None and max(map(abs, action.tilt)) < _DIAGONAL)
+        if self.config.stick_affinity_nats > 0 and (p := self.proposals.get(frame)) is not None:
+            ax, ay = action.stick_xy
+            px, py = p.stick_xy
+            cost += self.config.stick_affinity_nats * math.hypot(ax - px, ay - py)
+        return cost
 
 
 def _changes(before: SimAction, after: SimAction) -> int:
     return ((before.stick, before.tilt) != (after.stick, after.tilt)) + len(set(before.buttons) ^ set(after.buttons))
+
+
+def _stick_jump(before: SimAction, after: SimAction) -> float:
+    if before.stick == after.stick and before.tilt == after.tilt:
+        return 0.0
+    ax, ay = before.stick_xy
+    bx, by = after.stick_xy
+    return math.hypot(ax - bx, ay - by)
 
 
 def _mixed(inputs: Sequence[Any], starts: Sequence[int], stops: Sequence[int | None], tap: int | None = None) -> list[tuple[Any, int, Any]]:
@@ -686,6 +714,7 @@ class _Run:
         self.applied: dict[tuple[Any, ...], JointAction] = {}
         self.prices: dict[tuple[int, int], float] = {}
         self.moves: dict[tuple[int, int], int] = {}
+        self.stick_jumps: dict[tuple[int, int], float] = {}
         self.plan: dict[int, JointAction] = {f: self.one(tuple(p.first_guess[f] for p in self.priors)) for f in frames}
         self.first_plan = dict(self.plan)
         self.start = backend.snapshot()
@@ -792,7 +821,8 @@ class _Run:
 
     def prior_cost(self, w: _Window, actions: Sequence[JointAction]) -> float:
         last = self.plan.get(w.lo - 1, actions[0])
-        total, moves = 0.0, 0
+        total, moves, smooth = 0.0, 0, 0.0
+        smooth_w = self.config.stick_smoothness_nats
         for f, joint in enumerate(actions, w.lo):
             key = (f, id(joint))
             if key not in self.prices:
@@ -803,8 +833,17 @@ class _Run:
                 if pair not in self.moves:
                     self.moves[pair] = sum(map(_changes, last, joint))
                 moves += self.moves[pair]
+                if smooth_w > 0:
+                    if pair not in self.stick_jumps:
+                        self.stick_jumps[pair] = sum(map(_stick_jump, last, joint))
+                    smooth += self.stick_jumps[pair]
                 last = joint
-        return self.config.prior_weight * (total + self.config.change_nats * moves)
+        if smooth_w > 0 and (after := self.plan.get(w.hi + 1)) is not None and after is not last:
+            pair = (id(last), id(after))
+            if pair not in self.stick_jumps:
+                self.stick_jumps[pair] = sum(map(_stick_jump, last, after))
+            smooth += self.stick_jumps[pair]
+        return self.config.prior_weight * (total + self.config.change_nats * moves + smooth_w * smooth)
 
     def play(self, w: _Window, node: _Node, parent: _Node | None, checkpoints: Mapping[int, Any], bound: float) -> bool:
         """Simulate a sequence from where it leaves its parent. False if it was given up as too expensive."""
@@ -966,7 +1005,20 @@ class _Run:
             stop = "window_budget" if self.limit < self.search_limit else "total_budget"
         if passed:
             stop = "cleared"
-        best = min(passed or [root, *beam], key=lambda n: n.cost if passed else n.residual)
+            if c.tie_break_slack > 0:
+                min_res = min(n.residual for n in passed)
+                near = [n for n in passed if n.residual <= min_res + c.tie_break_slack]
+                best = min(near, key=lambda n: (n.prior, n.residual))
+            else:
+                best = min(passed, key=lambda n: n.cost)
+        else:
+            candidates = [root, *beam]
+            if c.tie_break_slack > 0:
+                min_res = min(n.residual for n in candidates)
+                near = [n for n in candidates if n.residual <= min_res + c.tie_break_slack]
+                best = min(near, key=lambda n: (n.prior, n.residual))
+            else:
+                best = min(candidates, key=lambda n: n.residual)
         return _Outcome(best, root.residual, [n for n in passed if n is not best], tried, stop)
 
     def leaders(self, w: _Window, pool: Sequence[_Node]) -> list[_Node]:

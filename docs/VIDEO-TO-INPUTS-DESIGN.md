@@ -499,6 +499,31 @@ Each change alone, distance of the closed loop, mean:
 
 Each search stays below 1.3 GiB. Reading the two new stretches took about a minute.
 
+## Third pilot in the engine: common-mode jump guard and proposal-guided tie-breaking
+
+Two opt-in additions, both off by default so v1 and v2 reproduce bit for bit:
+
+- **`bundle_from_observations(..., reject_stage_jumps=True)` (`filter_stage_jumps`)** causally masks stage-lock snaps (both fighters shifting together by a large common-mode delta while keeping small relative separation), single-seat unphysical teleports, and wildly off-stage on-screen coordinates to `None`, keeping HUD readings intact. It stays masked during sustained stage loss, resumes on snap-back, and recovers from unconfirmed frame-0 glitches.
+- **`VerifierConfig.analog_guided()`** adds continuous proposal `stick_xy` L2 affinity (`stick_affinity_nats=2.0`), adjacent-frame stick smoothness (`stick_smoothness_nats=1.5`), and near-equal-residual tie-breaking (`tie_break_slack=2.0`) on top of `VerifierConfig.analog()`. Gentle causal EMA drift tracking was tested on development stretches A–C and rejected because it degraded both video-only B and oracle-position runs.
+
+Tuned strictly on development stretches A–C and synthetic unit tests, then frozen before scoring D and E once:
+
+| Video only | A, B, C: v1 | A, B, C: v2 | **A, B, C: v3** | D: v1 | D: v2 | **D: v3** | E: v1 | E: v2 | **E: v3** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Distance, mean, closed loop | 6.6 | 4.0 | **2.9** | 3.9 | 2.7 | **3.6** | 58.6 | 44.3 | **52.4** |
+| Distance, p95, closed loop | 18.4 | 15.2 | **12.1** | 18.7 | 10.6 | **18.5** | 101.5 | 80.8 | **79.9** |
+| Unresolved frames | 67% | 54% | **39%** | 49% | 42% | **49%** | 98% | 92% | **0%** |
+| State accuracy | 0.789 | 0.800 | **0.897** | 1.000 | 1.000 | **1.000** | 0.892 | 0.875 | **0.458** |
+| Stick 9-way accuracy | 0.455 | 0.412 | **0.433** | 0.653 | 0.408 | **0.571** | 0.719 | 0.544 | **0.447** |
+| Stick, mean error of x | 0.638 | 0.577 | **0.574** | 0.367 | 0.274 | **0.166** | 0.420 | 0.562 | **0.859** |
+| Stick, mean error of y | 0.326 | 0.329 | **0.313** | 0.232 | 0.319 | **0.299** | 0.076 | 0.076 | **0.085** |
+| All five buttons right | 0.588 | 0.618 | **0.614** | 0.449 | 0.531 | **0.633** | 0.351 | 0.351 | **0.447** |
+| Engine steps | 309,152 | 266,062 | **231,215** | 94,742 | 66,310 | **81,321** | 113,953 | 100,559 | **360** |
+| Search, seconds | 30.4 | 24.8 | **19.7** | 10.9 | 7.0 | **8.0** | 11.9 | 9.4 | **0.0** |
+
+- **Jump guard**: zero false positives across A, B, C, and D (239/239 frames kept). On E it masked 52/58 corrupted frames after the stage-lock snap, dropping kept-frame reader error from 102.8 to 5.1 units and avoiding 100k wasted search steps (leaving E as an honest open-loop rollout after frame 12 rather than chasing a 125-unit phantom teleport).
+- **Stick tie-breaking**: on A–C, mean error dropped 4.0 to 2.9 (stretch C fell from 4.3 to 2.0, beating doing nothing at 3.4), unresolved fell 54% to 39%, state accuracy rose 0.800 to 0.897, and stick-9 recovered 0.412 to 0.433. On fresh D, stick-9 surged 0.408 to 0.571, `lx` MAE dropped 0.274 to 0.166, and all-five-buttons rose 0.531 to 0.633, with mean distance trading 2.7 to 3.6 (still below v1's 3.9).
+
 ## Limits
 
 - **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.

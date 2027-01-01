@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import itertools
 import json
+import math
 import subprocess
 import sys
 import types
@@ -712,3 +713,117 @@ def test_the_command_line(tmp_path, mgpt_py, capsys):
     assert report["engine"]["side_of_port"] == ["right", "left"] and "unresolved_rate" in capsys.readouterr().out
     assert mb.main([*files, "--out", str(tmp_path / "analog.json"), *args, "--analog"]) == 0
     assert json.loads((tmp_path / "analog.json").read_text())["reconstruction"]["retry_log"] != report["reconstruction"]["retry_log"]
+
+
+# ------------------------------------------------ common-mode stage-snap jump & teleport guard
+
+
+def test_common_mode_stage_snap_sustained_and_brief_glitch():
+    # Frames 0..18 normal, 20..58 both seats jump +125 together (sustained stage loss) while moving smoothly.
+    rows = []
+    for f in range(0, 60, 2):
+        shift = 125.0 if f >= 20 else 0.0
+        p0 = (-20.0 + 0.5 * f + shift, 0.0)
+        p1 = (15.0 + 0.3 * f + shift, 0.0)
+        rows += watched(f, p0, p1, damage=(10, 20), stocks=(3, 3))
+
+    # Default is bit-for-bit off (backward compatible).
+    raw = mb.bundle_from_observations(rows, ledge_x=LEDGE_X)
+    assert len(places(raw, 0)) == 30 and len(places(raw, 1)) == 30
+
+    # Opt-in guard rejects all frames from 20 onward while keeping HUD damage/stocks intact.
+    guarded = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert sorted(places(guarded, 0)) == list(range(0, 20, 2))
+    assert sorted(places(guarded, 1)) == list(range(0, 20, 2))
+    masked_20 = [o for o in guarded.observations if o.frame == 20 and o.seat == 0][0]
+    assert masked_20.x is None and masked_20.y is None and masked_20.damage_pct == 10.0 and masked_20.stocks == 3 and masked_20.visible
+
+    # Brief glitch (frames 20..26 shifted +125, then snaps back at frame 28): only 20..26 are masked.
+    brief_rows = []
+    for f in range(0, 60, 2):
+        shift = 125.0 if 20 <= f <= 26 else 0.0
+        brief_rows += watched(f, (-20.0 + 0.4 * f + shift, 0.0), (15.0 + 0.2 * f + shift, 0.0))
+    brief = mb.bundle_from_observations(brief_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert sorted(places(brief, 0)) == [f for f in range(0, 60, 2) if not (20 <= f <= 26)]
+    assert sorted(places(brief, 1)) == [f for f in range(0, 60, 2) if not (20 <= f <= 26)]
+
+    # Sustained gradual drift (-8 -> +1 -> -9 over 120 frames) is NOT rejected.
+    drift_rows = []
+    for f in range(0, 120, 2):
+        drift = -8.0 + 9.0 * math.sin(math.pi * f / 120.0)
+        drift_rows += watched(f, (-10.0 + drift, 0.0), (20.0 + drift, 0.0))
+    drifted = mb.bundle_from_observations(drift_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert len(places(drifted, 0)) == 60 and len(places(drifted, 1)) == 60
+
+
+def test_single_seat_unphysical_teleport_vs_genuine_knockback_and_ko():
+    # Genuine heavy knockback on seat 0 (24 units in 2 frames while seat 1 stands still): accepted.
+    kb_rows = []
+    for f in range(0, 20, 2):
+        x0 = -10.0 if f < 10 else -10.0 + 12.0 * (f - 8)  # 24 units per 2 frames, clamped inside stage
+        x0 = min(x0, 70.0)
+        kb_rows += watched(f, (x0, 0.0), (30.0, 0.0))
+    kb = mb.bundle_from_observations(kb_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert len(places(kb, 0)) == 10 and len(places(kb, 1)) == 10
+
+    # Single-seat unphysical teleport (+110 units in 2 frames, no stock lost): only seat 0 masked, then resumes on return.
+    tp_rows = []
+    for f in range(0, 30, 2):
+        x0 = -40.0 + (110.0 if 10 <= f <= 16 else 0.0)
+        tp_rows += watched(f, (x0, 0.0), (30.0, 0.0), stocks=(3, 3))
+    tp = mb.bundle_from_observations(tp_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert sorted(places(tp, 0)) == [f for f in range(0, 30, 2) if not (10 <= f <= 16)]
+    assert len(places(tp, 1)) == 15  # opponent unaffected
+
+    # Genuine KO + respawn: stock drops from 3 to 2 while offscreen, then reappears across stage -> accepted.
+    ko_rows = []
+    for f in range(0, 20, 2):
+        if f < 8:
+            ko_rows += watched(f, (130.0, 20.0), (-20.0, 0.0), stocks=(3, 3))
+        elif f < 12:
+            ko_rows += watched(f, "off", (-20.0, 0.0), stocks=(2, 3))
+        else:
+            ko_rows += watched(f, (0.0, 30.0), (-20.0, 0.0), stocks=(2, 3))
+    ko = mb.bundle_from_observations(ko_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert 12 in places(ko, 0) and places(ko, 0)[12] == pytest.approx((0.0, 30.0), abs=0.05)
+
+
+def test_frame_zero_corrupted_observation_and_strict_causality():
+    # Case 1: With initial_world_pos, bad frame 0 (+125) is masked immediately on frame 0 and frames 2+ are accepted.
+    rows = []
+    for f in range(0, 20, 2):
+        shift = 125.0 if f == 0 else 0.0
+        rows += watched(f, (-10.0 + shift, 0.0), (20.0 + shift, 0.0))
+    anchored = mb.bundle_from_observations(
+        rows, ledge_x=LEDGE_X, initial_world_pos={"left": (-10.0, 0.0)}, reject_stage_jumps=True
+    )
+    assert 0 not in places(anchored, 0) and 0 not in places(anchored, 1)
+    assert sorted(places(anchored, 0)) == list(range(2, 20, 2))
+    assert sorted(places(anchored, 1)) == list(range(2, 20, 2))
+
+    # Case 2: Purely video-only (no initial_world_pos), bad frame 0 (+125) is superseded once 3 consistent frames arrive.
+    video_only = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert sorted(places(video_only, 0))[1:] == list(range(6, 20, 2))
+    assert sorted(places(video_only, 1))[1:] == list(range(6, 20, 2))
+
+    # Case 3: Wildly off-stage coordinates at frame 0 are rejected immediately even without initial_world_pos.
+    oob_rows = watched(0, (260.0, 0.0), (290.0, 0.0)) + [r for f in range(2, 10, 2) for r in watched(f, (0.0, 0.0), (20.0, 0.0))]
+    oob = mb.bundle_from_observations(oob_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert 0 not in places(oob, 0) and sorted(places(oob, 0)) == [2, 4, 6, 8]
+
+    # Case 4: Strict causality — altering observations after frame 10 never changes frames <= 10.
+    base_rows = [r for f in range(0, 30, 2) for r in watched(f, (-10.0 + 0.5 * f, 0.0), (20.0 + 0.5 * f, 0.0))]
+    future_bad = [
+        r for f in range(0, 30, 2)
+        for r in watched(f, (-10.0 + 0.5 * f + (125.0 if f > 10 else 0.0), 0.0), (20.0 + 0.5 * f + (125.0 if f > 10 else 0.0), 0.0))
+    ]
+    a = mb.bundle_from_observations(base_rows, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    b = mb.bundle_from_observations(future_bad, ledge_x=LEDGE_X, reject_stage_jumps=True)
+    assert [o for o in a.observations if o.frame <= 10] == [o for o in b.observations if o.frame <= 10]
+    assert not any(f > 10 for f in places(b, 0))
+
+    # Validation checks.
+    with pytest.raises(ValueError, match="world"):
+        mb.filter_stage_jumps(Bundle([], [], "stage_relative"))
+    with pytest.raises(ValueError, match="non-negative"):
+        mb.StageJumpGuard(common_base=-1.0)

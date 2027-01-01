@@ -520,6 +520,315 @@ def calibrate_initial_offset(
     return replace(bundle, observations=moved, offsets=offsets)
 
 
+@dataclass(frozen=True, slots=True)
+class StageJumpGuard:
+    """Strictly causal, video-only thresholds for rejecting stage-lock snaps and unphysical teleports."""
+
+    common_base: float = 20.0  # stage units of common-mode shift of both fighters at once
+    common_per_frame: float = 3.5  # additional allowed common-mode movement per elapsed frame
+    common_rel_ratio: float = 0.6  # max |d0 - d1| / |cm| for a shift to count as common-mode
+    single_base: float = 35.0  # stage units of single-fighter jump in one step (above knockback)
+    single_per_frame: float = 8.0  # additional allowed single-fighter motion per elapsed frame
+    max_world_x_factor: float = 2.4  # on-screen |x| beyond this multiple of ledge_x is wildly off-stage
+    min_world_y: float = -120.0
+    max_world_y: float = 180.0
+    confirm_observations: int = 3  # consistent frames needed to lock an unanchored initial reference
+    max_recovery_dt: int = 12  # cap on dt when testing whether a snapped stream returned to the trusted anchor
+
+    def __post_init__(self) -> None:
+        if any(
+            not math.isfinite(v) or v < 0
+            for v in (self.common_base, self.common_per_frame, self.common_rel_ratio, self.single_base, self.single_per_frame)
+        ):
+            raise ValueError("jump guard thresholds must be finite and non-negative")
+        if not (math.isfinite(self.max_world_x_factor) and self.max_world_x_factor > 0):
+            raise ValueError("max_world_x_factor must be positive")
+        if not (math.isfinite(self.min_world_y) and math.isfinite(self.max_world_y) and self.min_world_y < self.max_world_y):
+            raise ValueError("min_world_y must be less than max_world_y")
+        if self.confirm_observations < 1 or self.max_recovery_dt < 1:
+            raise ValueError("confirm_observations and max_recovery_dt must be at least 1")
+
+
+def _mask_position(o: VideoObservationFrame) -> VideoObservationFrame:
+    """Drop corrupted world coordinates (and their stage-dependent state) while keeping HUD readings."""
+    if o.x is None and o.y is None and o.coarse_state is None:
+        return o
+    return replace(
+        o, x=None, y=None, coarse_state=None, state_confidence=None,
+        visible=any(v is not None for v in (o.damage_pct, o.stocks)),
+    )  # fmt: skip
+
+
+def filter_stage_jumps(
+    bundle: Bundle,
+    *,
+    ledge_x: float = ExtractConfig().ledge_x,
+    initial_places: Mapping[int, tuple[float, float]] | None = None,
+    guard: StageJumpGuard = StageJumpGuard(),
+) -> Bundle:
+    """Causally mask stage-lock snaps (common-mode jumps) and unphysical single-seat teleports to `None`.
+
+    Frames are processed in strict ascending order using only observations at or before the current frame
+    (and `initial_places` before `first_frame`, when known). When both seats shift together by a large
+    common-mode vector while keeping small relative separation, the guard enters a stage-snapped state and
+    keeps masking while the tracker stays on the jumped frame, resuming immediately if it snaps back near
+    the trusted anchor. If an unconfirmed bad reading occurs right at the start (before `confirm_observations`
+    consistent frames and without `initial_places`), a consistent challenger track replaces it.
+    """
+    if bundle.coord_mode != "world":
+        raise ValueError("stage jump guard requires a bundle in world coordinates")
+    if not (math.isfinite(ledge_x) and ledge_x > 0):
+        raise ValueError("ledge_x must be positive")
+    if not bundle.observations:
+        return bundle
+
+    first = min(o.frame for o in bundle.observations) if bundle.first_frame is None else bundle.first_frame
+    max_x = guard.max_world_x_factor * ledge_x
+
+    def in_bounds(x: float, y: float) -> bool:
+        return math.isfinite(x) and math.isfinite(y) and abs(x) <= max_x and guard.min_world_y <= y <= guard.max_world_y
+
+    def dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    by_frame: dict[int, list[tuple[int, VideoObservationFrame]]] = {}
+    for idx, obs in enumerate(bundle.observations):
+        by_frame.setdefault(obs.frame, []).append((idx, obs))
+
+    out = list(bundle.observations)
+    ref_pos: dict[int, tuple[float, float]] = {}
+    ref_frame: dict[int, int] = {}
+    ref_stocks: dict[int, int] = {}
+    latest_stocks: dict[int, int] = {}
+    stock_dropped: dict[int, bool] = {}
+    seat_count: dict[int, int] = {}
+    stage_count = 0
+    stage_confirmed = False
+
+    if initial_places:
+        for seat, (ix, iy) in initial_places.items():
+            if math.isfinite(ix) and math.isfinite(iy):
+                ref_pos[seat] = (float(ix), float(iy))
+                ref_frame[seat] = first - 1
+                seat_count[seat] = guard.confirm_observations
+        if ref_pos:
+            stage_confirmed = True
+            stage_count = guard.confirm_observations
+
+    stage_snapped = False
+    stage_snap_pos: dict[int, tuple[float, float]] = {}
+    stage_snap_frame: dict[int, int] = {}
+    stage_snap_count = 0
+
+    seat_snapped: dict[int, bool] = {}
+    seat_snap_pos: dict[int, tuple[float, float]] = {}
+    seat_snap_frame: dict[int, int] = {}
+    seat_snap_count: dict[int, int] = {}
+
+    for f in sorted(by_frame):
+        entries = by_frame[f]
+        cand: dict[int, tuple[float, float]] = {}
+        idx_by_seat: dict[int, int] = {}
+        oob_seats: set[int] = set()
+        for idx, o in entries:
+            idx_by_seat[o.seat] = idx
+            if o.visible and o.stocks is not None:
+                if o.seat in ref_stocks and o.stocks < ref_stocks[o.seat]:
+                    stock_dropped[o.seat] = True
+                latest_stocks[o.seat] = o.stocks
+            if o.visible and o.x is not None and o.y is not None:
+                if in_bounds(o.x, o.y):
+                    cand[o.seat] = (o.x, o.y)
+                else:
+                    out[idx] = _mask_position(o)
+                    oob_seats.add(o.seat)
+
+        if not cand:
+            continue
+
+        # 1. If currently in a common-mode stage-snapped state, check whether the tracker snapped back
+        #    to the trusted reference frame or stayed continuously on the jumped frame.
+        if stage_snapped:
+            shared_ref = [s for s in cand if s in ref_pos]
+            shared_snap = [s for s in cand if s in stage_snap_pos]
+            d_ref = {s: dist(cand[s], ref_pos[s]) for s in shared_ref}
+            d_snap = {s: dist(cand[s], stage_snap_pos[s]) for s in shared_snap}
+            recovered = False
+            if shared_ref:
+                closer_to_ref = (not shared_snap) or (
+                    sum(d_ref.values()) / len(d_ref) < sum(d_snap.values()) / len(d_snap)
+                )
+                left_snap = bool(shared_snap) and all(
+                    d_snap[s] > guard.common_base + guard.common_per_frame * max(1, f - stage_snap_frame[s])
+                    for s in shared_snap
+                )
+                near_ref_tight = all(
+                    d_ref[s] <= guard.common_base + guard.common_per_frame * min(max(1, f - ref_frame[s]), guard.max_recovery_dt)
+                    for s in shared_ref
+                )
+                near_ref_loose = all(
+                    d_ref[s] <= guard.single_base + guard.single_per_frame * min(max(1, f - ref_frame[s]), guard.max_recovery_dt)
+                    for s in shared_ref
+                )
+                recovered = closer_to_ref and (near_ref_tight or (left_snap and near_ref_loose))
+
+            if recovered:
+                stage_snapped = False
+                stage_snap_pos.clear()
+                stage_snap_frame.clear()
+                stage_snap_count = 0
+                for s in list(seat_snapped):
+                    seat_snapped[s] = False
+                    seat_snap_pos.pop(s, None)
+                    seat_snap_frame.pop(s, None)
+                    seat_snap_count.pop(s, None)
+                for s, pos in cand.items():
+                    ref_pos[s] = pos
+                    ref_frame[s] = f
+                    seat_count[s] = seat_count.get(s, 0) + 1
+                    if s in latest_stocks:
+                        ref_stocks[s] = latest_stocks[s]
+                    stock_dropped[s] = False
+                stage_count += 1
+                if stage_count >= guard.confirm_observations:
+                    stage_confirmed = True
+                continue
+            else:
+                continuous_snap = bool(shared_snap) and all(
+                    d_snap[s] <= guard.common_base + guard.common_per_frame * max(1, f - stage_snap_frame[s])
+                    for s in shared_snap
+                )
+                if continuous_snap:
+                    for s, pos in cand.items():
+                        stage_snap_pos[s] = pos
+                        stage_snap_frame[s] = f
+                    stage_snap_count += 1
+                    if not stage_confirmed and stage_snap_count >= guard.confirm_observations and stage_snap_count > stage_count:
+                        # Unconfirmed start glitch: promote the consistent challenger stream.
+                        for s, pos in stage_snap_pos.items():
+                            ref_pos[s] = pos
+                            ref_frame[s] = stage_snap_frame[s]
+                            seat_count[s] = stage_snap_count
+                            if s in latest_stocks:
+                                ref_stocks[s] = latest_stocks[s]
+                            stock_dropped[s] = False
+                        stage_count = stage_snap_count
+                        stage_confirmed = True
+                        stage_snapped = False
+                        stage_snap_pos.clear()
+                        stage_snap_frame.clear()
+                        stage_snap_count = 0
+                        continue
+                else:
+                    # Jumped to another inconsistent reference frame: track it without confirming.
+                    stage_snap_pos = dict(cand)
+                    stage_snap_frame = {s: f for s in cand}
+                    stage_snap_count = 1
+                for s in cand:
+                    out[idx_by_seat[s]] = _mask_position(out[idx_by_seat[s]])
+                continue
+
+        # 2. Check for a new common-mode stage-snap jump when both seats have trusted references.
+        if len(cand) >= 2 and all(s in ref_pos for s in cand):
+            seats_here = sorted(cand)
+            s0, s1 = seats_here[0], seats_here[1]
+            d0 = (cand[s0][0] - ref_pos[s0][0], cand[s0][1] - ref_pos[s0][1])
+            d1 = (cand[s1][0] - ref_pos[s1][0], cand[s1][1] - ref_pos[s1][1])
+            dt = max(1, f - ref_frame[s0], f - ref_frame[s1])
+            cm_mag = math.hypot(0.5 * (d0[0] + d1[0]), 0.5 * (d0[1] + d1[1]))
+            rel_mag = math.hypot(d0[0] - d1[0], d0[1] - d1[1])
+            cm_limit = guard.common_base + guard.common_per_frame * dt
+            if cm_mag > cm_limit and rel_mag <= guard.common_rel_ratio * cm_mag:
+                stage_snapped = True
+                stage_snap_pos = dict(cand)
+                stage_snap_frame = {s: f for s in cand}
+                stage_snap_count = 1
+                for s in cand:
+                    out[idx_by_seat[s]] = _mask_position(out[idx_by_seat[s]])
+                continue
+
+        # 3. Per-seat unphysical teleport guard (handles single visible fighter or identity swaps).
+        rejected_seats: set[int] = set()
+        accepted_seats: dict[int, tuple[float, float]] = {}
+        for s, pos in cand.items():
+            if s not in ref_pos:
+                continue
+            if stock_dropped.get(s, False):
+                # Genuine KO/respawn resets the seat's anchor.
+                seat_snapped[s] = False
+                seat_snap_pos.pop(s, None)
+                seat_snap_frame.pop(s, None)
+                seat_snap_count.pop(s, None)
+                accepted_seats[s] = pos
+                continue
+            if seat_snapped.get(s, False):
+                d_r = dist(pos, ref_pos[s])
+                d_s = dist(pos, seat_snap_pos[s])
+                dt_r = max(1, f - ref_frame[s])
+                dt_s = max(1, f - seat_snap_frame[s])
+                left_s = d_s > guard.single_base + guard.single_per_frame * dt_s
+                near_r = d_r <= guard.single_base + guard.single_per_frame * min(dt_r, guard.max_recovery_dt)
+                if d_r < d_s and (d_r <= guard.common_base + guard.common_per_frame * min(dt_r, guard.max_recovery_dt) or (left_s and near_r)):
+                    seat_snapped[s] = False
+                    seat_snap_pos.pop(s, None)
+                    seat_snap_frame.pop(s, None)
+                    seat_snap_count.pop(s, None)
+                    accepted_seats[s] = pos
+                else:
+                    if d_s <= guard.single_base + guard.single_per_frame * dt_s:
+                        seat_snap_pos[s] = pos
+                        seat_snap_frame[s] = f
+                        seat_snap_count[s] = seat_snap_count.get(s, 0) + 1
+                        if seat_count.get(s, 0) < guard.confirm_observations and seat_snap_count[s] >= guard.confirm_observations and seat_snap_count[s] > seat_count.get(s, 0):
+                            seat_snapped[s] = False
+                            seat_count[s] = seat_snap_count[s]
+                            seat_snap_pos.pop(s, None)
+                            seat_snap_frame.pop(s, None)
+                            seat_snap_count.pop(s, None)
+                            accepted_seats[s] = pos
+                            continue
+                    else:
+                        seat_snap_pos[s] = pos
+                        seat_snap_frame[s] = f
+                        seat_snap_count[s] = 1
+                    rejected_seats.add(s)
+                continue
+
+            dt_s = max(1, f - ref_frame[s])
+            if dist(pos, ref_pos[s]) > guard.single_base + guard.single_per_frame * dt_s:
+                seat_snapped[s] = True
+                seat_snap_pos[s] = pos
+                seat_snap_frame[s] = f
+                seat_snap_count[s] = 1
+                rejected_seats.add(s)
+            else:
+                accepted_seats[s] = pos
+
+        # Do not initialize an unanchored seat on a frame where another seat teleported or went out of bounds.
+        for s, pos in cand.items():
+            if s not in ref_pos:
+                if rejected_seats or oob_seats:
+                    rejected_seats.add(s)
+                else:
+                    accepted_seats[s] = pos
+
+        for s in rejected_seats:
+            out[idx_by_seat[s]] = _mask_position(out[idx_by_seat[s]])
+        for s, pos in accepted_seats.items():
+            ref_pos[s] = pos
+            ref_frame[s] = f
+            seat_count[s] = seat_count.get(s, 0) + 1
+            if s in latest_stocks:
+                ref_stocks[s] = latest_stocks[s]
+            stock_dropped[s] = False
+        if accepted_seats and not rejected_seats:
+            stage_count += 1
+            if stage_count >= guard.confirm_observations:
+                stage_confirmed = True
+
+    return replace(bundle, observations=out)
+
+
 def bundle_from_observations(
     observations: Iterable[Observation],
     proposals: Iterable[ActionProposal] = (),
@@ -533,6 +842,8 @@ def bundle_from_observations(
     start: Mapping[int, Placement] | None = None,
     initial_world_pos: Mapping[Side, tuple[float, float]] | None = None,
     max_initial_shift: float = MAX_OFFSET,
+    reject_stage_jumps: bool = False,
+    stage_jump_guard: StageJumpGuard = StageJumpGuard(),
 ) -> Bundle:
     """What the readers saw, as one row per fighter and engine frame, in `world` coordinates.
 
@@ -549,7 +860,8 @@ def bundle_from_observations(
     The height is that of a standing fighter. Crouching or in the air the tag is a few units off.
 
     `initial_world_pos` is where fighters stood before the first frame, by side. With it the constant error of the
-    tracker is taken off: see `calibrate_initial_offset`.
+    tracker is taken off: see `calibrate_initial_offset`. With `reject_stage_jumps=True`, stage-lock snaps and
+    unphysical teleports are causally masked to `None`: see `filter_stage_jumps`.
     """
     if not (math.isfinite(video_fps) and video_fps > 0):
         raise ValueError("video_fps must be positive")
@@ -598,9 +910,12 @@ def bundle_from_observations(
         [observed(f, seat) for f in range(first, last + 1) for seat in range(len(SIDES))],
         start=dict(start or {}), first_frame=first, last_frame=last,
     )  # fmt: skip
-    if initial_world_pos is None:
-        return bundle
-    return calibrate_initial_offset(bundle, {SIDES.index(side): place for side, place in initial_world_pos.items()}, max_shift=max_initial_shift)
+    places = {SIDES.index(side): place for side, place in initial_world_pos.items()} if initial_world_pos is not None else None
+    if places is not None:
+        bundle = calibrate_initial_offset(bundle, places, max_shift=max_initial_shift)
+    if reject_stage_jumps:
+        bundle = filter_stage_jumps(bundle, ledge_x=ledge_x, initial_places=places, guard=stage_jump_guard)
+    return bundle
 
 
 def audit_report(result: ReconstructionResult, backend: MgptMatchEnvBackend) -> dict[str, Any]:
