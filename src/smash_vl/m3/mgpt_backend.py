@@ -16,6 +16,8 @@ here works without it. Four things about it are easy to get wrong, and decide ho
 - GUARD_HOLD means that two shield buttons are held. It locks the shield: no roll, no dodge, and no jump
   out of it. One shield button never sets it, so it is off unless asked for.
 
+`bundle_from_observations` turns the rows of the video readers into what the verifier compares with.
+
 Only Python and NumPy are used. Run `python -m smash_vl.m3.mgpt_backend --help` for the command line.
 """
 
@@ -45,15 +47,17 @@ from smash_vl.m3.closed_loop_verifier import (
 from smash_vl.m3.eval_m3 import DEAD_STATUS
 from smash_vl.m3.inverse_dynamics import (
     BUTTON_BITS,
+    FPS,
     STICK_9,
     ActionProposal,
     ExtractConfig,
     Tolerance,
+    VideoPlacement,
     coarse_state,
     stick_to_9,
     stick_to_xy,
 )
-from smash_vl.schema import read_jsonl, write_jsonl
+from smash_vl.schema import Observation, read_jsonl, write_jsonl
 
 FORMAT = "neutral-lens-mgpt-closed-loop-v1"
 
@@ -366,17 +370,31 @@ class MgptMatchEnvBackend:
         joint = (action,) if isinstance(action, SimAction) else tuple(action)
         if not 1 <= len(joint) <= len(self.config.seats):
             raise ValueError(f"got {len(joint)} actions for the seats {self.config.seats}")
+        self._play({seat: self._word(one) for seat, one in zip(self.config.seats, joint)})
+        return self._read(len(joint))
+
+    def step_words(self, words: Mapping[int, int]) -> SimFrame:
+        """Play one frame of the engine's own inputs, by seat, as a replay stores them: tilts and all.
+
+        It measures the engine without the search: the same inputs as in the match, and what is left is the
+        engine's own error. A seat that is not named does nothing.
+        """
+        if not set(words) <= {0, 1}:
+            raise ValueError(f"seats must be 0 or 1, got {sorted(words)}")
+        self._play(words)
+        return self.frame
+
+    def _play(self, words: Mapping[int, int]) -> None:
         if not self._over:
             self._words[:] = self._word(SimAction())
-            for seat, one in zip(self.config.seats, joint):
-                self._words[0, self.config.port_of(seat)] = self._word(one)
+            for seat, word in words.items():
+                self._words[0, self.config.port_of(seat)] = word
             self._env.step_inputs(self._words, 0.0, 0)
             self._last, before = self._env.info(0), self._down
             self._down = self._in_ko()
             a, b = (max(0, n - (now and not was)) for n, now, was in zip(self._stocks, self._down, before))
             self._stocks = a, b
             self._over = bool(self._last["done"])
-        return self._read(len(joint))
 
     def _word(self, action: SimAction) -> int:
         if action not in self._packed:
@@ -465,6 +483,79 @@ class Bundle:
         return replace(
             self, coord_mode=config.coord_mode, observations=[moved(o) for o in self.observations], start={s: moved(p) for s, p in self.start.items()}
         )
+
+
+def bundle_from_observations(
+    observations: Iterable[Observation],
+    proposals: Iterable[ActionProposal] = (),
+    *,
+    ledge_x: float = ExtractConfig().ledge_x,
+    tag_height_world: float = VideoPlacement().tag_up,
+    min_stage_confidence: float = VideoPlacement().min_stage_confidence,
+    video_fps: float = FPS,
+    first_frame: int | None = None,
+    last_frame: int | None = None,
+    start: Mapping[int, Placement] | None = None,
+) -> Bundle:
+    """What the readers saw, as one row per fighter and engine frame, in `world` coordinates.
+
+    Takes the rows of `stage_ledges`, `fighter_pos`, `damage_pct`, and `stocks`, and passes over all others.
+    Seat 0 is the left side of the HUD. `video_fps` is the rate at which the video counts its frames, and not
+    that at which the readers sampled it. Proposals count engine frames already.
+
+    Nothing is filled in. A frame that no reader looked at, a repeated picture, and a fighter who was not
+    found are rows with `visible=False`. So at 15 pictures per second three of four frames are blind. A state
+    is used only where the tracker saw the fighter in that very frame, although proposals have one for the
+    frames between: their crops lie on a line between two sightings.
+
+    The tracker reports the tip of the tag, `tag_height_world` above the feet, where the engine has its origin.
+    The height is that of a standing fighter. Crouching or in the air the tag is a few units off.
+    """
+    if not (math.isfinite(video_fps) and video_fps > 0):
+        raise ValueError("video_fps must be positive")
+    to_world = MgptBackendConfig(coord_mode="stage_relative", ledge_x=ledge_x).to_world
+    proposals = sorted(proposals, key=lambda p: (p.frame, p.seat))
+    seen: dict[tuple[int, int], dict[str, Any]] = {}  # by frame and seat
+    stage_sure: dict[int, bool] = {}
+    frames = {p.frame for p in proposals}
+    for row in observations:
+        if row.field not in ("stage_ledges", "fighter_pos", "damage_pct", "stocks"):
+            continue
+        frame = round(row.frame * FPS / video_fps)
+        frames.add(frame)
+        known = row.value is not None and row.status in ("ok", "weak") and not row.meta.get("duplicate_frame")
+        if row.field == "stage_ledges":
+            stage_sure[frame] = known and (row.confidence or 0.0) >= min_stage_confidence
+            continue
+        entry = seen.setdefault((frame, SIDES.index(row.screen_side)), {})  # type: ignore[arg-type]
+        if row.field in entry:
+            raise ValueError(f"two rows of {row.field} for the {row.screen_side} side in frame {frame}")
+        entry[row.field] = row.value if known else None
+    if not frames and (first_frame is None or last_frame is None):
+        raise ValueError("nothing was observed")
+    first = min(frames) if first_frame is None else first_frame
+    last = max(frames) if last_frame is None else last_frame
+    states = {(p.state_frame, p.seat): (p.state, p.state_probs[p.state]) for p in proposals}
+
+    def observed(frame: int, seat: int) -> VideoObservationFrame:
+        entry = seen.get((frame, seat), {})
+        place, damage, stocks = (entry.get(name) for name in ("fighter_pos", "damage_pct", "stocks"))
+        x = y = state = sure = None
+        # Without a stage there is no place. Off the screen the tracker reports the bubble, not the fighter.
+        if place and not place["offscreen"] and place["stage_rel_x"] is not None and stage_sure.get(frame, True):
+            x, tip = to_world(place["stage_rel_x"], place["stage_rel_y"])
+            y = tip - tag_height_world
+            state, sure = states.get((frame, seat), (None, None))
+        return VideoObservationFrame(
+            frame, seat, x, y, state, None if damage is None else float(damage), None if stocks is None else int(stocks),
+            visible=any(v is not None for v in (x, damage, stocks)), state_confidence=sure,
+        )  # fmt: skip
+
+    return Bundle(
+        [p for p in proposals if first <= p.frame <= last],
+        [observed(f, seat) for f in range(first, last + 1) for seat in range(len(SIDES))],
+        start=dict(start or {}), first_frame=first, last_frame=last,
+    )  # fmt: skip
 
 
 def audit_report(result: ReconstructionResult, backend: MgptMatchEnvBackend) -> dict[str, Any]:

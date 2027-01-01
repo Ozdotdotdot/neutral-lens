@@ -1,6 +1,6 @@
 # Video to Controller Inputs: Proposals and a Closed Loop
 
-*Written 2026-12-31. Code: `src/smash_vl/m3/inverse_dynamics.py` proposes, `src/smash_vl/m3/closed_loop_verifier.py` replays and searches. Both exist and are tested. The engine does not: no proposal has been replayed in a real game yet.*
+*Written 2026-12-31. Code: `src/smash_vl/m3/inverse_dynamics.py` proposes, `src/smash_vl/m3/closed_loop_verifier.py` replays and searches, `src/smash_vl/m3/mgpt_backend.py` connects the engine. The engine itself is private and not in this repository. It has replayed six seconds of real matches so far.*
 
 ## Verdict
 
@@ -11,7 +11,7 @@ From video alone, on 12 unseen games across 5 stages:
 - **With silence counted as wrong, the first five guesses only draw level: 52.0% against 52.1%.** They beat a prior of the kind we used to report (46.8%), but that kind is too weak. See [the two priors](#two-priors-for-whole-inputs).
 - **Jumps are now found.** PR-AUC on answered frames is 0.37, where the earlier model has 0.16 on the same crops and guessing 0.11. Shields rose from 0.38 to 0.52, attacks from 0.19 to 0.23.
 - **Specials (0.17) and attacks are still weak, and grabs are not found at all.**
-- **Nothing was replayed in an engine.** The loop is tested on made-up arenas only.
+- **The loop has run once on real pictures in a real engine**, on three stretches of two seconds. It brings the replay much closer to the match, from 28.5 stage units off to 6.6. **It does not find the true inputs more often than the first guesses do**, and 67% of the frames stay unresolved. See [the first pilot in a real engine](#first-pilot-in-a-real-engine).
 
 ## Why two stages
 
@@ -37,7 +37,7 @@ video ─► readers: HUD, KOs, stage, tracker ─► what was seen per frame: x
 | `verify`: spans, reasons, retry windows, order | done, tested on made-up trajectories only |
 | Paired crops, network, calibration, ONNX, scoring | done, five stages |
 | The search: checkpoints, retries, budget, audit by one uninterrupted replay (`closed_loop_verifier.py`) | done, tested on made-up arenas only |
-| `SimulatorBackend`: the engine behind the loop | interface only |
+| `SimulatorBackend`: the engine behind the loop | `MgptMatchEnvBackend`, for a private engine; one small pilot |
 | `propose_from_video`: crops placed by the video tracker, abstentions where it is blind | done, 12 unseen games on five stages |
 
 ## Which frames may be seen
@@ -385,6 +385,58 @@ Each prior here is the better of those from the two train sets. For the top 5, t
 | Placing, cutting, and proposing for 12 videos with both models, then scoring | 6.7 minutes |
 | ONNX in OpenCV against PyTorch, 32 test crops | at most 3.8e-6 apart (limit 1e-3) |
 
+## First pilot in a real engine
+
+`MgptMatchEnvBackend` puts one match of the private `mgpt-core` engine behind `SimulatorBackend`. `bundle_from_observations` turns the rows of the readers into one row per fighter and engine frame:
+
+- **Nothing is filled in.** A frame that no reader looked at, a repeated picture, and a fighter who was not found are blind rows. At 30 pictures per second, every second frame is blind.
+- **Places become stage units**: `x = rel_x * ledge_x` and `y = -rel_y * 2 * ledge_x - tag_height_world`. The tracker follows the tip of the tag, 16 units above the feet, where the engine has its origin.
+- The state is that of the proposal for this very frame, with its probability as confidence. Damage and stocks come from the HUD.
+
+### What was run
+
+- **Three stretches of 120 frames from two rendered human matches on `0x6b`**, the stage that the engine starts on. Neither match was in any split of the tracker or of the proposals, and neither is held out.
+- **One fighter, not two.** No rendered match at hand has two fighters that the local engine build can play. The opponent is a bystander who does nothing, out of the way. So telemetry chose stretches where neither fighter is hit: every one in these matches that starts from standing on the deck, with at least 9 units between the two. No reader's result was looked at for this.
+- **Video only, but for the start**: place, damage, and facing of the frame before. Tracker at 30 pictures per second, HUD at 15, proposals in every frame. States below a confidence of 0.9 are not used. The tolerance for damage is 1, as the HUD reader gives whole percents.
+- Scored in all 360 frames against the telemetry, and for inputs in the 233 frames where one was stored.
+
+### Results
+
+| | Stored inputs, exact | Stored inputs, nine-way | Video, open loop | **Video, closed loop** | No input at all |
+|---|---:|---:|---:|---:|---:|
+| Distance, mean, stage units | 0.13 | 16.1 | 28.5 | **6.6** | 25.6 |
+| Distance, p95 | 0.45 | 60.0 | 91.0 | **18.4** | 79.9 |
+| State accuracy | 0.928 | 0.928 | 0.653 | **0.789** | 0.553 |
+| Stick 9-way accuracy | | 1 | 0.468 | **0.455** | 0.305 |
+| All five buttons right | | 1 | 0.635 | **0.588** | 0.429 |
+| F1 of held buttons | | 1 | 0.528 | **0.474** | 0 |
+
+Distance, mean, per stretch:
+
+| | Stored inputs, exact | Stored inputs, nine-way | Video, open loop | **Video, closed loop** | No input at all | Readers alone | Unresolved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 0.40 | 0.40 | 32.5 | **5.7** | 19.0 | 7.0 | 89% |
+| B | 0.00 | 47.7 | 44.4 | **6.4** | 54.4 | 1.9 | 55% |
+| C | 0.00 | 0.28 | 8.7 | **7.7** | 3.4 | 7.1 | 57% |
+
+- **The engine is not the problem.** With the stored inputs it stays within 0.46 units of the match in every frame, and two of the three stretches are exact. The state is below 1 only because a button was already held when stretch A begins. Told so, the engine has every state right.
+- **The loop does what it was built for: it stops the drift.** Without it, one wrong dash moves everything after it.
+- **It does not read inputs better.** Stick and buttons agree with the stored ones about as often as before, or a little less. Many inputs lead to much the same path, and the search takes one of them. A path that looks right is no evidence for its inputs.
+- **On stretch C, doing nothing is better than both.** The fighter hardly moves there, and the tracker sees him 7 units to the left of where he is.
+- **67% of the frames are unresolved**, in 25 of 37 searched windows. 24% are ambiguous. No stretch is fully verified.
+- **The largest error is the tracker's stage.** On `0x6b` often only one ledge is in view, and the width of the stage is carried on from before. Two of the three stretches are then off by 5 to 7 units sideways, more than the tolerance of 3, so the search follows the error. With the true places and states in the same number of frames, which is *not* video only, the distance is 3.0 units, and 37% of the frames are unresolved.
+- **Nine directions at full tilt are too few.** The stored inputs, rounded to them, end up 48 units off in stretch B, which is full of dashes. The search can only make up for that with other inputs. That alone caps how many true inputs it can find.
+- **Tap jump was switched off**, although the players had it on, because a diagonal at full tilt would jump where theirs did not. With it on, the closed loop is 6.5 units off and unresolved in 67%. Stored inputs led to this choice, and to the bystander's place, before any result from video was seen.
+
+| Cost, on a CPU | |
+|---|---|
+| Reading three stretches at once, one thread each, from the start of the video | 3.8 minutes |
+| Proposals for 720 rows | 19 seconds |
+| Search: 309,152 engine steps | 29 to 37 seconds |
+| Memory, engine and search | at most 1.3 GiB, 3 MiB per snapshot |
+
+**Six seconds of one fighter who is never hit are a first sign and not a benchmark.** Hits, two fighters at once, other stages, and compressed footage are untested in the engine.
+
 ## Limits
 
 - **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.
@@ -398,7 +450,7 @@ Each prior here is the better of those from the two train sets. For the top 5, t
 ## Next
 
 1. Answer silent frames with the prior of train as explicit, marked candidates, and close the remaining 16%, above all on `0x6b`.
-2. Connect an engine to `SimulatorBackend`, and measure how many stretches of 60 frames are reproduced with `top_1`, `top_5`, and with retries.
+2. Repeat the engine pilot on many more stretches, with both fighters and with hits. First give the search tilts between neutral and full, and let it estimate a constant offset of the tracker from the known start.
 3. Score first frames of presses on their own. They decide whether a replay stays in step.
 4. Train `offline_bidir` and `causal` on the new data with the new recipe, over several seeds. Only that tells what the wide window is worth.
 5. More train matches. Validation loss was still falling, and specials and grabs are rare. A target for "was an input stored" is known in every frame.

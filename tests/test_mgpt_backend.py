@@ -21,7 +21,8 @@ import smash_vl.m3.inverse_dynamics as idm
 import smash_vl.m3.mgpt_backend as mb
 from smash_vl.m3.closed_loop_verifier import BackendError, ClosedLoopReconstructor, SimAction, VideoObservationFrame
 from smash_vl.m3.mgpt_backend import Bundle, MgptBackendConfig, MgptMatchEnvBackend, Placement
-from smash_vl.readers.tracking import StageGeometry
+from smash_vl.readers.tracking import FighterObservation, StageGeometry
+from smash_vl.schema import Observation
 from test_closed_loop_verifier import Arena, Fighter, blind_frames, film, guess, perform
 
 STATUS = {"grounded": 0x00, "airborne": 0x0B, "ledge_hang": 0x77, "shielding": 0x1C, "hitstun": 0x48, "dead_or_standby": 0x1D6}
@@ -455,6 +456,147 @@ def test_the_start_of_a_bundle_and_its_first_frame():
     assert report["frames"] == 10 and report["open_loop_to_closed_loop"]["0"]["position_mae"]["open_loop"] < 1e-9
     with pytest.raises(ValueError, match="max_snapshots"):
         mb.run_closed_loop_on_bundle(Bundle(sure, seen), engine(replace(config, max_snapshots=5)))
+
+
+def test_exact_inputs_reach_the_port_of_their_seat():
+    b = engine(MgptBackendConfig(side_of_port=SWAPPED, seats=(0,)))
+    sent = []
+    play, b._env.step_inputs = b._env.step_inputs, lambda words, *rest: (sent.append(words.tolist()), play(words, *rest))
+    word = mb.pack_input(0x8004, 100, -3)
+    assert len(b.step_words({0: word}).fighters) == 1 and b.frame == b.step_words({0: word, 1: 8})
+    assert sent == [[[0, word]], [[8, word]]]
+    with pytest.raises(ValueError, match="seats must be 0 or 1"):
+        b.step_words({2: 0})
+
+
+# ------------------------------------------------------------- from the readers' rows
+
+LEDGE_X = 80.0
+TAG = 16.0
+
+
+def watched(frame: int, *fighters, damage=(None, None), stocks=(None, None), stage=True, sure=1.0, duplicate=False, turn=0.0) -> list[Observation]:
+    """The readers' rows for one picture of a camera with 4 pixels per unit. A fighter is where the engine has him, or `None`, or "off"."""
+
+    def pixel(x: float, y: float) -> tuple[float, float]:
+        return 640 + 4 * x, 500 - 4 * y + turn * x
+
+    def told(side: str, name: str, value, confidence=0.9) -> Observation:
+        status = "unknown" if value is None else "ok"
+        return Observation(frame, frame / 60, None, side, name, value, confidence, status, "", "test", meta={"duplicate_frame": duplicate})
+
+    deck = StageGeometry(pixel(-LEDGE_X, 0), pixel(LEDGE_X, 0), 500.0, 8 * LEDGE_X, sure, "ok")
+    rows = [told("global", "stage_ledges", deck.to_value() if stage else None, sure), told("global", "timer", 120.0)]
+    for side, f, d, n in zip(mb.SIDES, fighters, damage, stocks):
+        value = None
+        if f is not None:
+            at = pixel(0, 50) if f == "off" else pixel(f[0], f[1] + TAG)
+            relative = deck.relative(*at) if stage and f != "off" else (None, None)
+            value = FighterObservation(side, *at, 0.0, 0.0, f == "off", None, *relative, 0.9).to_value()
+        rows += [told(side, "fighter_pos", value), told(side, "damage_pct", d), told(side, "stocks", n)]
+    return rows
+
+
+def proposed(frames, seat: int = 0, state: str = "airborne", chance: float = 0.9) -> list[idm.ActionProposal]:
+    rest = (1 - chance) / (len(idm.STATES) - 1)
+    some = guess([SimAction("right")] * (max(frames) + 1), 1, seat=seat, accuracy=1.0)[0]
+    probs = {s: chance if s == state else rest for s in idm.STATES}
+    return [replace(some, frame=f, state_frame=f, state=state, state_probs=probs) for f in frames]
+
+
+def test_pictures_at_15_per_second_leave_the_frames_between_blind():
+    rows = [r for f in (8, 12, 16) for r in watched(f, (f, 0.0), (-f, 25.0), damage=(f, 0), stocks=(3, 2))]
+    bundle = mb.bundle_from_observations(rows, [*proposed(range(8, 17)), *proposed(range(8, 17), 1, "grounded", 0.6)], ledge_x=LEDGE_X)
+    assert (bundle.first_frame, bundle.last_frame, bundle.coord_mode, bundle.seats) == (8, 16, "world", (0, 1))
+    assert [(o.frame, o.seat) for o in bundle.observations] == [(f, s) for f in range(8, 17) for s in (0, 1)]
+    assert len(bundle.proposals) == 18  # an input is proposed for the frames between as well
+    for o in bundle.observations:
+        if o.frame % 4:
+            assert o == VideoObservationFrame(o.frame, o.seat, visible=False)
+        else:
+            left = o.seat == 0
+            assert o.visible and (o.x, o.y) == pytest.approx((o.frame, 0.0) if left else (-o.frame, 25.0), abs=0.02)
+            assert (o.damage_pct, o.stocks) == ((o.frame, 3) if left else (0.0, 2))
+            assert (o.coarse_state, o.state_confidence) == (("airborne", 0.9) if left else ("grounded", 0.6))
+
+
+def test_every_frame_of_60_per_second_is_used_and_other_frame_counts_are_converted():
+    path = [(-40.0 + f, 2.0 * f) for f in range(10)]
+    bundle = mb.bundle_from_observations([r for f, p in enumerate(path) for r in watched(f, p, None)], ledge_x=LEDGE_X)
+    left, right = bundle.observations[::2], bundle.observations[1::2]
+    assert all(o.visible for o in left) and not any(o.visible for o in right)
+    assert np.array([(o.x, o.y) for o in left]) == pytest.approx(np.array(path), abs=0.02)
+    half = mb.bundle_from_observations([r for f in range(5) for r in watched(f, path[2 * f], None)], ledge_x=LEDGE_X, video_fps=30.0)
+    assert [o.frame for o in half.observations if o.visible] == [0, 2, 4, 6, 8]
+    assert [o for o in half.observations if o.visible] == [o for o in left if o.frame % 2 == 0]
+    with pytest.raises(ValueError, match="two rows"):  # two pictures cannot both be the same engine frame
+        mb.bundle_from_observations([r for f in range(4) for r in watched(f, path[f], None)], video_fps=240.0)
+
+
+def test_the_tag_is_above_the_feet_and_a_tilted_deck_is_level():
+    at = {}
+    for tag in (0.0, TAG, 20.0):
+        rows = watched(0, (0.0, 30.0), (95.0, -20.0), turn=0.2)
+        at[tag] = mb.bundle_from_observations(rows, ledge_x=LEDGE_X, tag_height_world=tag).observations
+    assert [(o.x, o.y) for o in at[TAG]] == [pytest.approx((0.0, 30.0), abs=0.02), pytest.approx((95.0, -20.0), abs=0.02)]
+    for a, b, c in zip(at[0.0], at[TAG], at[20.0]):
+        assert (a.y - b.y, b.y - c.y) == pytest.approx((16.0, 4.0)) and a.x == b.x == c.x
+    assert mb.bundle_from_observations(watched(0, (0.0, 30.0), None), ledge_x=LEDGE_X).observations[0].y == pytest.approx(30.0, abs=0.02)
+
+
+def test_what_the_readers_did_not_know_stays_unknown():
+    def first(rows, **more):
+        return mb.bundle_from_observations(rows, proposed([0]), ledge_x=LEDGE_X, **more).observations[0]
+
+    here = (10.0, 0.0)
+    assert first(watched(0, None, here)) == VideoObservationFrame(0, 0, visible=False)  # a proposal alone is no sighting
+    assert first(watched(0, None, here, damage=(42, 0))) == VideoObservationFrame(0, 0, damage_pct=42.0)
+    for rows in (watched(0, "off", here, stocks=(2, 3)), watched(0, here, here, stage=False, stocks=(2, 3)), watched(0, here, here, sure=0.1, stocks=(2, 3))):
+        assert first(rows) == VideoObservationFrame(0, 0, stocks=2)
+    assert first(watched(0, here, here, sure=0.1), min_stage_confidence=0.0).x == pytest.approx(10.0, abs=0.02)
+    assert first(watched(0, here, here, damage=(5, 5), duplicate=True)) == VideoObservationFrame(0, 0, visible=False)
+    rows = watched(0, here, here)
+    weak, contradicted = ([replace(r, status=s) for r in rows] for s in ("weak", "contradicts"))
+    assert first(weak).visible and not first(contradicted).visible
+    with pytest.raises(ValueError, match="two rows of fighter_pos for the left side in frame 0"):
+        first([*rows, *rows])
+    with pytest.raises(ValueError, match="nothing was observed"):
+        mb.bundle_from_observations([])
+    with pytest.raises(ValueError, match="video_fps"):
+        mb.bundle_from_observations(rows, video_fps=0.0)
+
+
+def test_a_bundle_of_readings_can_be_cut_and_survives_json(tmp_path):
+    rows = [r for f in range(0, 40, 4) for r in watched(f, (f, 0.0), None, damage=(7, None))]
+    start = {0: Placement(9.0, damage=7.0, facing=1.0)}
+    bundle = mb.bundle_from_observations(rows, proposed(range(40)), ledge_x=LEDGE_X, first_frame=10, last_frame=21, start=start)
+    assert [o.frame for o in bundle.observations if o.visible] == [12, 16, 20]
+    assert [p.frame for p in bundle.proposals] == list(range(10, 22)) and len(bundle.observations) == 24
+    bundle.write(tmp_path / "bundle.jsonl")
+    assert Bundle.read(tmp_path / "bundle.jsonl") == bundle
+    empty = mb.bundle_from_observations([], first_frame=1, last_frame=3)
+    assert len(empty.observations) == 6 and not any(o.visible for o in empty.observations)
+
+
+@pytest.mark.parametrize("sides", [("left", "right"), SWAPPED])
+def test_readings_of_either_side_close_the_loop(sides):
+    """A jump that was not proposed is found from pictures at 30 per second, whichever port is on the left of the HUD."""
+    config = MgptBackendConfig(side_of_port=sides, ledge_x=LEDGE_X)
+    still, b = SimAction(), engine(config)
+    b.place_fighters({0: Placement(-40.0), 1: Placement(40.0)})
+    move = [SimAction("right")] * 20 + [SimAction("right", ("jump",))] * 4 + [SimAction("right")] * 26
+    real = [b.step((a, still)).fighters for a in move]
+    assert max(f[0].y for f in real) > 10
+    rows = [r for i, f in enumerate(real, 1) if i % 2 == 0 for r in watched(i, f[0][:2], f[1][:2], damage=(0, 0), stocks=(3, 3))]
+    proposals = guess([SimAction("right")] * 50, 1, accuracy=1.0)
+    start = {0: Placement(-40.0), 1: Placement(40.0)}
+    bundle = mb.bundle_from_observations(rows, proposals, ledge_x=LEDGE_X, first_frame=1, start=start)
+    report = mb.run_closed_loop_on_bundle(bundle, engine(config))
+    left = report["open_loop_to_closed_loop"]["0"]
+    assert left["compared_frames"]["closed_loop"] == 25
+    assert left["position_mae"]["open_loop"] > 3 > 1.5 > left["position_mae"]["closed_loop"]
+    assert any("jump" in i["buttons"] for i in report["reconstruction"]["reconstructed_inputs"] if i["seat"] == 0)
+    assert report["open_loop_to_closed_loop"]["1"]["position_mae"]["closed_loop"] < 0.1
 
 
 def test_the_command_line(tmp_path, mgpt_py, capsys):
