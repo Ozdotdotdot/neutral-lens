@@ -891,6 +891,11 @@ class _Run:
         """
         if node.residual > root.residual:
             return False
+        if node.residual >= root.residual - 1e-6:
+            if node.flags == root.flags:
+                return False
+            if node.edits and all(e.seat != w.who for e in node.edits):
+                return False
         for who in range(len(self.seats)):
             now, then = (
                 self.differing({f: v for f, v in enumerate(n.flags, w.lo) if f not in self.unresolved[who]}, who)[0] for n in (node, root)
@@ -1060,13 +1065,15 @@ class _Run:
             else:
                 best = min(passed, key=lambda n: n.cost)
         else:
-            candidates = [root, *beam]
-            if c.tie_break_slack > 0:
-                min_res = min(n.residual for n in candidates)
-                near = [n for n in candidates if n.residual <= min_res + c.tie_break_slack]
+            improved = [n for n in beam if n is not root and n.residual < root.residual - 1e-6]
+            if not improved:
+                best = root
+            elif c.tie_break_slack > 0:
+                min_res = min(n.residual for n in improved)
+                near = [n for n in improved if n.residual <= min_res + c.tie_break_slack]
                 best = min(near, key=lambda n: (n.prior, n.residual))
             else:
-                best = min(candidates, key=lambda n: n.residual)
+                best = min(improved, key=lambda n: n.residual)
         return _Outcome(best, root.residual, [n for n in passed if n is not best], tried, stop)
 
     def leaders(self, w: _Window, pool: Sequence[_Node]) -> list[_Node]:

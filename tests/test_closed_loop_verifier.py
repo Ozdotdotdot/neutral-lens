@@ -1032,3 +1032,42 @@ def test_proximity_gated_cross_seat_edits_recover_close_interaction_without_dama
     far_run.seen[0][15] = FighterFrame(50.0, 0.0, "grounded", 0.0, 3)
     assert far_run._seats_within_proximity(w, node)
     assert any(e.seat == 0 for e in list(far_run.edits(w, node))[:20])
+
+
+def test_zero_improvement_cross_seat_edit_cannot_win_passes_or_tie_break() -> None:
+    """A pure opponent-seat edit with identical residual must not clear a window or beat root on tie-break."""
+    actions = [script((30, "neutral", ())), script((30, "right", ()))]
+    real = play(Arena(-5.0, 5.0), *actions)
+    # Corrupt seat 0 observations far beyond any reachable single-window fix so no candidate clears it.
+    seen = [
+        replace(o, x=o.x + (50.0 if o.frame >= 15 else 0.0)) for o in film(real, 0, seat=0, noise=(0.0, 0.0))
+    ] + film(real, 0, seat=1, noise=(0.0, 0.0))
+    props = sure(actions[0]) + [replace(p, seat=1) for p in sure(actions[1])]
+
+    cfg = VerifierConfig.analog_guided(cross_seat_proximity=25.0, max_sim_steps_per_window=2000)
+    run = clv._Run(Arena(-5.0, 5.0), cfg, (0, 1), range(1, 31), props, seen, "m-noop-cross")
+    run.extend(25)
+    w = clv._Window(who=0, at=15, lo=8, hi=25, reasons=("x",))
+    base = [run.plan[f] for f in range(w.lo, w.hi + 1)]
+    root = clv._Node((), base, run.prior_cost(w, base))
+    for f in range(w.lo, w.hi + 1):
+        more, flags = run.judge(f, run.trace[f])
+        root.frames.append(run.trace[f])
+        root.seen.append(more + (root.seen[-1] if root.seen else 0.0))
+        root.flags.append(flags)
+
+    # A fake opponent-only 'rest' edit that leaves residual identical to root must NOT pass `passes()`.
+    noop_cross = clv._Node(
+        (clv.Edit("rest", 1, w.lo, w.at, "neutral", release=clv.BUTTONS),),
+        base,
+        0.0,
+        frames=list(root.frames),
+        seen=list(root.seen),
+        flags=list(root.flags),
+    )
+    assert not run.passes(w, noop_cross, root)
+
+    # Full search must not accept a zero-improvement cross-seat 'rest' edit on seat 1.
+    out = run.search(w)
+    if out.best.edits:
+        assert out.best.residual < out.before - 1e-6 or not all(e.seat != w.who for e in out.best.edits)
