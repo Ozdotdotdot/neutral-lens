@@ -143,7 +143,7 @@ Before that, YOLO11n-pose (AGPL-3.0, no longer used here; 4 classes, 1 point, 2.
 | 960×544 | 1 | 195 ms | 173 ms | 176 ms |
 | 960×544 | 4 | 65 ms | 63 ms | 54 ms |
 
-The weights were untrained, which does not affect speed. Decoding the video and M3 v2 itself (about 50 ms per picture) come on top. **30 pictures per second is therefore not reached while the network runs on every picture.** The hybrid tracker runs it only while a tag is missing. Running it on every second picture is not built.
+The weights were untrained, which does not affect speed. Decoding the video and M3 v2 itself (about 50 ms per picture) come on top. **30 pictures per second is therefore not reached while the network runs on every picture.** A fighter model runs only while a tag is missing. A stage model runs on every picture, to check the deck finder. Running it on every second picture is not built.
 
 ## 3. Architecture
 
@@ -152,7 +152,7 @@ picture ─┬─ tag reader of M3 v2 ─ P1 / P2 where a tag is readable ──
          ├─ fighters.onnx, only while a tag is missing ─ bodies, no names ──┤
          │                                              HybridFighterTracker ─ fighter_pos
          ├─ deck finder of M3 v2 ─ stage, camera motion ────────────────────┤
-         └─ stage.onnx, only while the deck is unknown ─ both ledges ───────┘
+         └─ stage.onnx, on every picture ─ both ledges ─────────────────────┘
                                               HybridStageTracker ─ stage_ledges
                        both rows ─ LedgeDepartureDetector (unchanged)
 ```
@@ -211,6 +211,8 @@ On four DEV matches, against the cameras of a stage map (median and 90th percent
 | no ledge, carried up to 2 s | 0.021 / 0.061 | 0.90 to 1.08 |
 
 Carrying the ledge with the motion of the classical tracker, and without the ruler, was off by 0.15 in the median: that motion assumes scenery far behind the stage, and here most of what moves is close to it.
+
+On four other matches, scored once after the code was frozen, the stage is known in 95.9% of pictures (before: 75.0%), and ledge departures reach F1 0.92 on 25 true ones (before: 0.80). Names were wrong in 1.7% of scored places (before: 1.4%); all of that rise came from one match.
 
 **A carried stage is good enough to say where on the stage a fighter is, not for a hang.** The hang zone is only 0.095 stage widths across. `LedgeDepartureDetector` therefore tells hangs only from a ledge that is in view, or was within the last 0.35 s.
 

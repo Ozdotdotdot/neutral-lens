@@ -228,6 +228,18 @@ For PR-AUC over all rows, silent rows rank last. The buttons have 25 to 47 press
 - Where there is a crop, its place is off by 2.2 units sideways and 3.5 in height in the median, but by 17 and 14 in the worst tenth. There the fighter is at the edge of the crop, or it is the wrong fighter.
 - Neighbouring frames are alike, so 17,257 rows count for far fewer.
 
+**With later readers, the same model and the same 17,257 rows.** The readers changed, the model did not.
+
+| | Coverage | State | Stick 9-way | Whole input, first guess |
+|---|---:|---:|---:|---:|
+| Prior, all rows |  | 0.448 | 0.265 | 0.185 |
+| Names weighed over time; silence is wrong | 54.2% | 0.394 | 0.237 | 0.166 |
+| And the stage carried through close zoom; silence is wrong | 80.9% | 0.616 | 0.359 | 0.254 |
+| The same, covered rows |  | 0.762 | 0.442 | 0.312 |
+| Prior, covered rows |  | 0.474 | 0.269 | 0.191 |
+
+On state, stick, and the first guess of the whole input, video alone now beats the prior even when every silent row counts as wrong. Among its first five guesses it does not yet: 0.476 against 0.515. Most of what is still silent is an unknown fighter.
+
 **How the tracker rows were made.** One of the four videos was tracked anew in this run and gave exactly the rows saved from an earlier video-only pass of the same reader and network. For the other three the saved rows were used, because the machine was too busy to track them within the limit.
 
 | Cost | |
