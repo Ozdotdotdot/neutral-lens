@@ -1,14 +1,17 @@
 # Video to Controller Inputs: Proposals and a Closed Loop
 
-*Written 2026-12-31. Code: `src/smash_vl/m3/inverse_dynamics.py`. The proposal model and the verifier's interface exist. The engine and the search do not.*
+*Written 2026-12-31. Code: `src/smash_vl/m3/inverse_dynamics.py` proposes, `src/smash_vl/m3/closed_loop_verifier.py` replays and searches. Both exist and are tested. The engine does not: no proposal has been replayed in a real game yet.*
 
 ## Verdict
 
-- **From video alone, 41% of the frames get an answer.** There the nine-way stick is right in 44% (prior 26%) and the coarse state in 73% (prior 49%). Counting every silent frame as wrong, it is 18% and 30%, below the priors. The tracker's coverage is the bottleneck.
-- **On frames with an answer, the tracker costs little.** On the same actions, the stick is right in 51% with the tracker's crops and in 52% with crops from telemetry; the state in 77% against 80%.
-- **Looking 133 ms ahead (`offline_vod`) has not been shown to find buttons better.** Jump and attack rose a little, special fell, and all of these differences are within chance. Only the stick clearly improved, from 43.5% to 48.4%, and that model also had twice the training crops and another recipe.
-- **Jumps and attacks are still hardly better than guessing.** Shields are found clearly above their base rate.
-- **Nothing was replayed in an engine.** The loop below is a design with a tested interface, not a result.
+From video alone, on 12 unseen games across 5 stages:
+
+- **84% of the frames get an answer.** There the coarse state is right in 80% (prior 45%) and the nine-way stick in 47% (prior 27%). Counting every silent frame as wrong, it is 67% and 40%, still above the priors.
+- **The true whole input is among the first five guesses in 62% of the answered frames**, against 52% for the best prior.
+- **With silence counted as wrong, the first five guesses only draw level: 52.0% against 52.1%.** They beat a prior of the kind we used to report (46.8%), but that kind is too weak. See [the two priors](#two-priors-for-whole-inputs).
+- **Jumps are now found.** PR-AUC on answered frames is 0.37, where the earlier model has 0.16 on the same crops and guessing 0.11. Shields rose from 0.38 to 0.52, attacks from 0.19 to 0.23.
+- **Specials (0.17) and attacks are still weak, and grabs are not found at all.**
+- **Nothing was replayed in an engine.** The loop is tested on made-up arenas only.
 
 ## Why two stages
 
@@ -32,10 +35,10 @@ video ─► readers: HUD, KOs, stage, tracker ─► what was seen per frame: x
 |---|---|
 | `ActionProposal`, `DiscrepancyWindow`, `VerificationFeedback`, JSON round trip | done, tested |
 | `verify`: spans, reasons, retry windows, order | done, tested on made-up trajectories only |
-| Paired crops, network, calibration, ONNX, scoring | done, one small pilot |
-| `InputReplayer`: the engine behind the loop | interface only |
-| The search itself | not written |
-| `propose_from_video`: crops placed by the video tracker, abstentions where it is blind | done, one small pilot |
+| Paired crops, network, calibration, ONNX, scoring | done, five stages |
+| The search: checkpoints, retries, budget, audit by one uninterrupted replay (`closed_loop_verifier.py`) | done, tested on made-up arenas only |
+| `SimulatorBackend`: the engine behind the loop | interface only |
+| `propose_from_video`: crops placed by the video tracker, abstentions where it is blind | done, 12 unseen games on five stages |
 
 ## Which frames may be seen
 
@@ -59,7 +62,7 @@ Frame `f` counts fight frames. The action of `f` changes the state of `f` itself
 `propose_from_video(video, reader, model)` takes pictures, the frozen `HybridTrackingReader`, and the ONNX file, which runs in OpenCV. It has no argument for telemetry, a stage map, or a timing table.
 
 1. The tracker reads 15 pictures per second and writes `stage_ledges` and `fighter_pos` rows.
-2. The two ledges give the scale and the middle of the stage. The only outside number is the stage's width in units, a constant of the stage.
+2. The two ledges give the scale and the middle of the stage. The only outside number is the stage's width in units, a constant of the stage: half of it is 79.99 on four of the mapped stages and 93.67 on `0x6b` (`--ledge-x`).
 3. The tracker's point is above the head. The feet are taken 16 units below it. That is the convention of the tracker's training labels, and on the validation matches the median was 16 under a tag and 20 for a body without one.
 4. A frame between two tracked ones lies on the line between them, if both are known and at most 6 frames apart. In `causal` mode the later one is never used.
 5. Every asked frame and fighter gets an `ActionProposal` or an `Abstention` with its reason: fighter unknown, fighter off screen, stage unknown, stage width only assumed, fighter outside the picture, window leaves the video. A stage carried through a moment without ledges counts as known while its confidence is at least 0.2. A stage or fighter that was missed for a single picture is placed on the line between its neighbours.
@@ -92,6 +95,14 @@ Buttons are **held**, not newly pressed. Most positive frames are the middle of 
 - **The state is known in every frame**, so an unstored frame still trains and scores the state head.
 - **The mask is not random.** The replay leaves a fighter out when, most likely, the pad is neutral. No stored frame of the inspected match has stick and command both zero. The model therefore learns inputs *given that there was one*, and will propose too much on idle frames. Do not repair this by calling them neutral. The loop can offer "no input" as an extra candidate and let the engine decide.
 - **`shield` in the telemetry is what is left of the shield**, not whether it is up. The state `shielding` uses the guard statuses only.
+
+## Whole inputs
+
+The network gives one distribution over the stick and one probability per button. A whole input is a stick direction with a set of buttons, 288 in all.
+
+**The stick and the buttons are not independent.** "Neutral, no button" makes up 1.5% of the stored train inputs, because such frames are mostly not stored. Independence puts it at 11%, and so it took one of the first five places for nothing. A grab without a shield hardly ever happens either, because the grab button sets both.
+
+`fit_coupling` therefore counts on train how much more often each whole input occurs than independence says. `whole_inputs` multiplies by that, to a power chosen on validation (0.7). Only the ranking, `top_k_actions`, and the `entropy` feel it. The stick and button probabilities stay as they were. Models from before have no coupling and work as they did.
 
 ## The verifier's contract
 
@@ -252,22 +263,145 @@ On state, stick, and the first guess of the whole input, video alone now beats t
 
 Validation loss was still falling slowly at the last epoch. More training could help.
 
+## Third pilot: five stages
+
+Debian CPU, 2026-12-31, 45 minutes from the first tracked picture to the last score, under 1.6 GiB. Stages `0x15b`, `0x3`, `0x16a`, `0x0`, and `0x6b`. Whole matches, split by time within each stage: 60 to train, 12 for validation, 12 to test. Validation chose the run, epoch, temperatures, thresholds, and the strength of the coupling. Test was scored once.
+
+| | Train | Validation | Test |
+|---|---:|---:|---:|
+| Matches | 60 | 12 | 12 |
+| Crops | 17,406 | 1,697 | 3,506 |
+| Of these with a stored input | 11,769 | 1,171 | 2,458 |
+| Cameras tried / not found | 2,880 / 515 | 384 / 83 | 720 / 98 |
+
+What is new:
+
+- **The camera is followed to each action** (`carry_camera`). The pilots above held one camera for up to 7 frames, but the game's camera moves: held for 3 frames it is 14 pixels off in the median, for 6 frames 26. So their crops were placed worse than the noise we wrote down. Optical flow on the stage map's own points, then the same solver, stays within 0.2 pixels in the median and 1.1 in the 95th percentile up to 13 frames (one validation match per stage, 172 positions). It lost 4% of the training actions, most likely those with the fastest camera, and they are left out. Drawing a line between two solved cameras 12 frames apart is 5 pixels off.
+- One solved camera now serves 8 training crops in place of 6, so neighbours are more alike.
+- Training crops are also shifted by up to 3 pixels each way, and training ran 12 epochs in place of 8. The network is the same (322,167 parameters). Its validation loss was 2.845, against 2.890 with the unchanged recipe of the second pilot on the new data.
+- The coupling above.
+
+### Two priors for whole inputs
+
+The prior reported so far assumed independence too. The other one takes the commonest whole inputs of train. Over the 12 games its top 5 is the stronger by about 5 points, so **both are given below, and the second is the one to beat.** For the stick, the state, and single buttons they are the same.
+
+### Crops from telemetry
+
+**The very crops of the second pilot**, 1,278 actions of four games on `0x15b`, held camera included:
+
+| | Prior | Second pilot | **Five stages** | Difference, 95% interval |
+|---|---:|---:|---:|---:|
+| State accuracy | 0.430 | 0.758 | **0.804** | +0.028 to +0.069 |
+| State macro-F1 | 0.100 | 0.396 | **0.601** | |
+| Stick 9-way accuracy | 0.340 | 0.484 | 0.515 | −0.008 to +0.069 |
+| Whole input, first guess | 0.222 / 0.140 | 0.316 | 0.358 | |
+| Whole input, top 5 | 0.537 / 0.528 | 0.634 | 0.659 | −0.007 to +0.060 |
+| `jump` PR-AUC (78 of 883) | 0.088 | 0.122 | **0.303** | +0.091 to +0.283 |
+| `attack` PR-AUC (91) | 0.103 | 0.166 | **0.210** | +0.003 to +0.094 |
+| `special` PR-AUC (99) | 0.112 | 0.166 | 0.173 | −0.045 to +0.067 |
+| `shield` PR-AUC (57) | 0.065 | 0.326 | 0.389 | −0.012 to +0.131 |
+
+Where two priors are given, the independent one comes first. The stick, state, and buttons have only one. All are from the new train set; the top 5 of the earlier set's prior is 0.556 here.
+
+**All 12 games**, with the camera followed. The second pilot's model never saw four of these stages:
+
+| | Prior | Second pilot | **Five stages** | Difference, 95% interval |
+|---|---:|---:|---:|---:|
+| State accuracy | 0.438 | 0.672 | **0.792** | +0.101 to +0.140 |
+| State macro-F1 | 0.102 | 0.367 | **0.596** | |
+| State ECE | | 0.058 | 0.030 | |
+| Stick 9-way accuracy | 0.283 | 0.448 | **0.500** | +0.030 to +0.076 |
+| Stick ECE | | 0.040 | 0.037 | |
+| Whole input, first guess | 0.191 / 0.169 | 0.304 | 0.353 | |
+| Whole input, top 5 | 0.494 / 0.535 | 0.550 | **0.622** | +0.052 to +0.092 |
+| `jump` PR-AUC (271 of 2,458) | 0.110 | 0.150 | **0.355** | +0.137 to +0.266 |
+| `attack` PR-AUC (301) | 0.122 | 0.198 | **0.244** | +0.001 to +0.092 |
+| `special` PR-AUC (248) | 0.101 | 0.132 | **0.178** | +0.015 to +0.094 |
+| `shield` PR-AUC (276) | 0.112 | 0.308 | **0.452** | +0.103 to +0.196 |
+
+- **State and jumps improved beyond chance even on the old stage. Stick, top 5, specials, and shields did not**, on these 1,278 actions alone.
+- **The pictures now carry the jumps.** With the pictures of another crop, `jump` falls from 0.355 to 0.119 and the state from 0.792 to 0.463. With another place, they fall to 0.308 and 0.712.
+- Hitstun rose to an F1 of 0.47 and ledge hang to 0.57. `helpless` is still 0 (22 crops).
+- On the second pilot's recipe with the new data, `jump` is 0.285 and `shield` 0.425. So most of the gain comes with the new data, which includes the better placed crops. We did not separate the two.
+
+### Video alone
+
+The frozen five-stage tracker, every tracked frame with the fighter in play: 51,310 rows, 37,282 with a stored input. Both models get the same crops.
+
+| | Prior, covered | Second pilot, covered | **Five stages, covered** | **Five stages, all; silence is wrong** | Prior, all |
+|---|---:|---:|---:|---:|---:|
+| Coverage | | | 83.8% | | |
+| State accuracy | 0.446 | 0.670 | **0.795** | **0.666** | 0.423 |
+| State macro-F1 | 0.103 | 0.346 | **0.580** | **0.527** | 0.099 |
+| State ECE | | 0.062 | 0.020 | | |
+| Stick 9-way accuracy | 0.267 | 0.423 | **0.473** | **0.397** | 0.265 |
+| Stick ECE | | 0.012 | 0.018 | | |
+| Whole input, first guess | 0.185 | 0.294 | **0.340** | **0.286** | 0.181 |
+| Whole input, top 5, independent | 0.475 | 0.547 | 0.598 | 0.503 | 0.468 |
+| **Whole input, top 5, coupled** | 0.524 | | **0.620** | 0.520 | 0.521 |
+| `jump` PR-AUC (3,438 / 4,083) | 0.110 | 0.163 | **0.370** | 0.329 | 0.110 |
+| `attack` PR-AUC (4,122 / 4,939) | 0.132 | 0.188 | **0.233** | 0.217 | 0.132 |
+| `special` PR-AUC (2,816 / 3,398) | 0.090 | 0.122 | **0.172** | 0.159 | 0.091 |
+| `shield` PR-AUC (3,862 / 4,814) | 0.123 | 0.379 | **0.518** | 0.441 | 0.129 |
+| `grab` PR-AUC (207 / 293) | 0.007 | 0.008 | 0.012 | 0.011 | 0.008 |
+
+**Per stage**, model / prior. Top 5 is coupled for both.
+
+| Stage (games) | Coverage | State, covered | Stick, covered | Top 5, covered | Top 5, all; silence is wrong |
+|---|---:|---:|---:|---:|---:|
+| `0x15b` (4) | 82.2% | 0.803 / 0.470 | 0.462 / 0.242 | 0.626 / 0.535 | 0.520 / 0.530 |
+| `0x3` (2) | 86.7% | 0.797 / 0.383 | 0.452 / 0.253 | 0.599 / 0.477 | 0.517 / 0.480 |
+| `0x16a` (2) | 84.8% | 0.799 / 0.464 | 0.514 / 0.311 | 0.667 / 0.570 | 0.557 / 0.562 |
+| `0x0` (2) | 88.5% | 0.765 / 0.380 | 0.457 / 0.259 | 0.573 / 0.468 | 0.504 / 0.464 |
+| `0x6b` (2) | 76.6% | 0.825 / 0.550 | 0.506 / 0.307 | 0.666 / 0.603 | 0.517 / 0.596 |
+
+**The 17,257 rows of the second pilot again** (`0x15b`, silence is wrong):
+
+| | Second pilot, later readers | Second pilot, five-stage tracker | **Five stages** | Prior |
+|---|---:|---:|---:|---:|
+| Coverage | 80.9% | 82.2% | 82.2% | |
+| State accuracy | 0.616 | 0.621 | **0.660** | 0.448 |
+| Stick 9-way accuracy | 0.359 | 0.365 | **0.384** | 0.265 |
+| Whole input, first guess | 0.254 | 0.259 | **0.281** | 0.185 |
+| Whole input, top 5 | 0.476 | 0.485 | 0.520 | 0.515 / 0.530 |
+| `jump` PR-AUC | | 0.119 | **0.297** | 0.077 |
+| `attack` PR-AUC | | 0.142 | 0.159 | 0.109 |
+| `special` PR-AUC | | 0.158 | 0.178 | 0.118 |
+| `shield` PR-AUC | | 0.379 | **0.462** | 0.115 |
+
+Each prior here is the better of those from the two train sets. For the top 5, the independent one comes first.
+
+- **Does the top 5 beat the prior now? On answered frames yes, on every stage. Over all frames it beats the old, independent prior and ties with the fair one.** On `0x3` and `0x0` it wins, on `0x15b` and `0x16a` it is just below, and on `0x6b`, where coverage is lowest, clearly below.
+- **What is left is silence.** Answer each silent row with the prior of train, and the top 5 is right in 60.2%, the first guess in 31.1%. The verifier should do that: a prior is a better first try than nothing. It is not video evidence, so it is not in the tables.
+- On answered frames, all gains over the second pilot are outside chance over the 12 games (resampling stretches of 5 seconds). On `0x15b` alone, `special` is not: −0.010 to +0.063.
+- Hitstun is still covered less than other states, 73%, and `helpless` least, 53%.
+- Crops are off by 1.7 units sideways and 2.6 in height in the median, 7.6 and 9.3 in the worst tenth.
+
+| Cost | |
+|---|---|
+| Tracking 12 videos, two to six at once | 21 minutes |
+| Crops, 84 matches, one to four workers, beside the tracking | 25 minutes |
+| Two training runs side by side, 5 threads each | 6.5 minutes |
+| Placing, cutting, and proposing for 12 videos with both models, then scoring | 6.7 minutes |
+| ONNX in OpenCV against PyTorch, 32 test crops | at most 3.8e-6 apart (limit 1e-3) |
+
 ## Limits
 
 - **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.
 - **With crops from telemetry, only frames with a camera count.** Close zooms, where the stage map finds no camera, are left out, and so are fighters outside the picture or out of play. `dead_or_standby` never occurs in the crops: that state must come from the KO reader.
-- **Renders, one stage.** Recompiled renders are cleaner than broadcasts: no compression to speak of, no overlay, every frame shown. At 30 pictures per second, half of the window is missing.
+- **With several stages, time order holds within each stage only.** Some train matches of one stage are younger than test matches of another. No match is in two splits.
+- **Renders, five stages.** Recompiled renders are cleaner than broadcasts: no compression to speak of, no overlay, every frame shown. At 30 pictures per second, half of the window is missing.
 - **Matches are apart, people may not be.** The same player can be in train and test.
 - **The test matches are development data.** The tracking experiment on this stage used the same four. Nothing here was tuned on them, but they are not a sealed benchmark.
-- **Entropy treats stick and buttons as independent.** They are not, so the joint candidates are only roughly calibrated.
+- **The coupling is one table for all frames.** It knows that "neutral, no button" is rare, not that a shield is rarer in the air.
 
 ## Next
 
-1. Raise the tracker's coverage. At 41%, no better inverse dynamics can make up for the silent frames.
-2. Train `offline_bidir` and `causal` on the new data with the new recipe, over several seeds. Only that tells what the wide window is worth.
-3. Connect an engine to `InputReplayer`, and measure how many stretches of 60 frames are reproduced with `top_1`, `top_5`, and with retries.
-4. Score first frames of presses on their own. They decide whether a replay stays in step.
-5. More matches and stages, and a target for "was an input stored", which is known in every frame.
+1. Answer silent frames with the prior of train as explicit, marked candidates, and close the remaining 16%, above all on `0x6b`.
+2. Connect an engine to `SimulatorBackend`, and measure how many stretches of 60 frames are reproduced with `top_1`, `top_5`, and with retries.
+3. Score first frames of presses on their own. They decide whether a replay stays in step.
+4. Train `offline_bidir` and `causal` on the new data with the new recipe, over several seeds. Only that tells what the wide window is worth.
+5. More train matches. Validation loss was still falling, and specials and grabs are rare. A target for "was an input stored" is known in every frame.
 
 ## Run it
 
@@ -281,8 +415,12 @@ python -m smash_vl.m3.inverse_dynamics train --data $OUT/data --window-mode offl
 python -m smash_vl.m3.inverse_dynamics extract --manifest M.json --split train --sites 84 --noise 2.0 3.5 --window-modes causal offline_bidir offline_vod --out $OUT/data
 python -m smash_vl.m3.inverse_dynamics train --data $OUT/data --window-mode offline_vod --epochs 8 --motion steps_and_first --positive-weight 2 --hide-opponent 0.3 --out $OUT/run
 
+# Five stages: a manifest with `stages`. The third pilot cut and trained with (64 sites on `0x6b`, where the camera is found less often; validation and test: --sites 30 and 60 with the default actions and noise):
+python -m smash_vl.m3.inverse_dynamics extract --manifest M.json --split train --sites 42 --actions 1 5 9 13 --noise 2.0 3.5 --carry-camera --window-modes offline_vod --out $OUT/data
+python -m smash_vl.m3.inverse_dynamics train --data $OUT/data --window-mode offline_vod --epochs 12 --shift 3 --motion steps_and_first --positive-weight 2 --hide-opponent 0.3 --time-budget 720 --threads 5 --out $OUT/run
+
 # A whole video, from its pictures alone
 python -m smash_vl.m3.inverse_dynamics propose game.mp4 --tracker tracker.onnx --model $OUT/run/offline_vod.onnx --source-id game --out $OUT/proposals.jsonl
 ```
 
-`extract` writes `causal` and `offline_bidir` unless `--window-modes` says otherwise, always on the same actions. `load_manifest` describes the manifest and refuses held-out matches, other stages, and splits out of time order. Only `train` needs PyTorch. `propose` wants 60 pictures per second and refuses other videos.
+`extract` writes `causal` and `offline_bidir` unless `--window-modes` says otherwise, always on the same actions. `load_manifest` describes the manifest, for one stage or several, and refuses held-out matches, other stages, and splits out of time order. Only `train` needs PyTorch. `propose` wants 60 pictures per second and refuses other videos.

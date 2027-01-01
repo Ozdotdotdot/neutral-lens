@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import smash_vl.m3.inverse_dynamics as idm
-from smash_vl.eval.stage_camera import StageCamera
+from smash_vl.eval.stage_camera import StageCamera, StageMap
 from smash_vl.geometry import ScreenGeometry
 from smash_vl.schema import Observation
 
@@ -326,6 +326,49 @@ def test_windows_of_two_cameras_may_share_pictures(rendered):
     assert len(seen) > 12 and np.array_equal(seen, data["frame"][:, None] + np.array(idm.WINDOW_OFFSETS["offline_vod"]))
 
 
+def test_a_carried_camera_is_the_one_that_took_the_later_picture():
+    rng = np.random.default_rng(0)
+    points = np.c_[rng.uniform(-90, 90, 500), rng.uniform(-30, 70, 500), rng.uniform(-40, 10, 500)]
+
+    def taken(camera: StageCamera) -> np.ndarray:
+        """One soft dot per point of the map, so each keeps its look and moves with its own depth."""
+        picture = np.full((720, 1280), 20, np.float32)
+        for i, (u, v) in enumerate(camera.project(points)):
+            if 0 <= u < 1280 and 0 <= v < 720:
+                x, y = np.meshgrid(np.arange(max(0, int(u) - 9), min(1280, int(u) + 10)), np.arange(max(0, int(v) - 9), min(720, int(v) + 10)))
+                picture[y, x] += (60 + i % 7 * 20) * np.exp(-((x - u) ** 2 + (y - v) ** 2) / 12)
+        return np.clip(picture, 0, 255).astype(np.uint8)
+
+    stage = StageMap(points, np.ones((500, 128)), np.arange(500), focal=1000, pitch=0.0)
+    first, later = StageCamera(0, 20, 200, 0, 0, 0, 1000), StageCamera(5, 22, 194, 0.01, 0, 0, 1000)
+    found = idm.carry_camera(stage, first, taken(first), taken(later))
+    where = np.array([[0.0, 8.0], [-60.0, 30.0], [50.0, 0.0]])
+    off = lambda camera: np.linalg.norm(camera.project(where) - later.project(where), axis=1)  # noqa: E731
+    assert off(first).min() > 10 and off(found).max() < 1
+    assert idm.carry_camera(stage, first, taken(first), np.full((720, 1280), 20, np.uint8)) is None  # nothing to follow
+
+
+def test_every_action_gets_the_camera_of_its_own_anchor_and_never_a_later_one(rendered, monkeypatch):
+    asked = []
+
+    def carry(stage_map, camera, before, after):
+        start, end = (round(float(g.mean()) / 2) for g in (before, after))
+        asked.append((start, end))
+        return None if end == start + 7 else StageCamera(0, 20, 200 - end, 0, 0, 0, 1000)
+
+    monkeypatch.setattr(idm, "carry_camera", carry)
+    config = idm.ExtractConfig(sites=4, blocks=2, noise=(0.0, 0.0), carry=True)
+    data, stats = idm.extract_match(rendered, FixedCamera(), config)
+    starts = {a for a, _ in asked}
+    zoom = idm.CONTEXT.index("zoom")
+    for mode in idm.FIRST_MODES:
+        for f, context in zip(data[mode]["frame"].tolist(), data[mode]["context"]):
+            anchor = idm.anchor_frame(f, mode)
+            assert context[zoom] == pytest.approx(1000 / (200 - (0 if anchor in starts else anchor)) / 10)
+    # The action 7 frames after the camera is lost for both modes, though causal mode could still show it.
+    assert stats["camera_lost"] and {min(f - c for c in starts if c < f) for f in data["causal"]["frame"].tolist()} == {1, 4}
+
+
 def test_a_camera_from_the_actions_own_frame_is_refused():
     with pytest.raises(ValueError, match="leak"):
         idm.ExtractConfig(actions=(0, 3))
@@ -374,6 +417,57 @@ def test_splits_are_whole_matches_in_time_order():
         idm.check_match_splits({"train": ["m-1"]}, ["m-01"])
 
 
+def test_with_several_stages_the_time_order_holds_within_each():
+    splits = {"train": ["m-1", "m-7"], "val": ["m-2", "m-8"], "test": ["m-3", "m-9"]}
+    stage_of = {"m-1": "a", "m-2": "a", "m-3": "a", "m-7": "b", "m-8": "b", "m-9": "b"}
+    idm.check_match_splits(splits, (), stage_of)
+    with pytest.raises(ValueError, match="before"):
+        idm.check_match_splits(splits)  # as one stage, m-7 is after m-3
+    with pytest.raises(ValueError, match="on stage b"):
+        idm.check_match_splits({**splits, "train": ["m-1", "m-9"], "test": ["m-3", "m-7"]}, (), stage_of)
+    with pytest.raises(ValueError, match="held-out"):
+        idm.check_match_splits(splits, ["m-9"], stage_of)
+
+
+def test_each_stage_brings_its_own_map_and_width(rendered, tmp_path, monkeypatch):
+    rows = []
+    for i, stage in ((7, "a"), (8, "b")):
+        meta = tmp_path / f"{i}.json"
+        meta.write_text(json.dumps({"match_id": f"m-{i}", "stage_id": stage, "split": "pool", "status": "verified"}))
+        files = {k: str(getattr(rendered, k)) for k in ("video", "timing", "state", "labels")}
+        rows.append({"match_id": f"m-{i}", "stage_id": stage, "meta": str(meta), **files})
+    stages = {"a": {"stage_map": "map-a", "ledge_x": 79.99}, "b": {"stage_map": "map-b", "ledge_x": 93.67}}
+    data = {"stages": stages, "allowed_split": "pool", "forbidden": [], "splits": {"train": rows}}
+    (tmp_path / "m.json").write_text(json.dumps(data))
+    loaded = []
+    monkeypatch.setattr(StageMap, "load", classmethod(lambda cls, path: loaded.append(path) or FixedCamera()))
+    monkeypatch.setattr(idm, "check_ignored", lambda path: None)
+    out = tmp_path / "out"
+    try:
+        umask = os.umask(0o077)
+        idm.main(["extract", "--manifest", str(tmp_path / "m.json"), "--split", "train", "--sites", "4", "--actions", "1", "5", "--out", str(out)])
+    finally:
+        os.umask(umask)
+    assert loaded == ["map-a", "map-b"]
+    both = idm.load_dataset(sorted(out.glob("*__causal.npz")), "causal")
+    width = both["context"][:, [idm.CONTEXT.index("to_left_ledge"), idm.CONTEXT.index("to_right_ledge")]].sum(axis=1) * 50
+    assert set(both["stage_id"]) == {"a", "b"}
+    for stage, want in (("a", 79.99), ("b", 93.67)):
+        assert width[both["stage_id"] == stage] == pytest.approx(want, abs=1e-3)
+    (tmp_path / "m.json").write_text(json.dumps({**data, "stages": {"a": stages["a"]}}))
+    monkeypatch.undo()
+    with pytest.raises(ValueError, match="does not describe"):
+        idm.load_manifest(tmp_path / "m.json")
+
+
+def test_a_dataset_from_one_stage_days_still_loads(tmp_path):
+    data = dataset(12)
+    idm.save_dataset(tmp_path / "old.npz", [data], "causal")
+    idm.save_dataset(tmp_path / "new.npz", [{**data, "stage_id": np.array(["0x3"] * 12)}], "causal")
+    both = idm.load_dataset([tmp_path / "old.npz", tmp_path / "new.npz"], "causal")
+    assert both["stage_id"].tolist() == [""] * 12 + ["0x3"] * 12 and np.array_equal(both["crops"][12:], data["crops"])
+
+
 def test_a_manifest_cannot_name_a_sealed_match(tmp_path):
     def manifest(**meta):
         (tmp_path / "meta.json").write_text(
@@ -419,6 +513,68 @@ def test_the_likeliest_actions_and_the_entropy():
     assert sure.top_k_actions[0].p == pytest.approx(1 / (1 + math.exp(-0.5)), abs=1e-3)
     assert unsure.entropy == pytest.approx(math.log(9) + 5 * math.log(2)) and sure.entropy < 0.7
     assert len(sure.top_k_actions) == 5
+
+
+def tied_inputs(rows: int, seed: int) -> dict[str, np.ndarray]:
+    """Like the real ones: a direction or a button, hardly ever neither, and a grab always with its shield."""
+    data, rng = dataset(rows, seed), np.random.default_rng(seed + 100)
+    stored = data["stored"]
+    way = np.where(rng.random(rows) < 0.5, 0, rng.integers(1, 9, rows))
+    buttons = np.zeros((rows, 5), np.int8)
+    buttons[np.arange(rows), rng.integers(1, 4, rows)] = (way == 0) | (rng.random(rows) < 0.1)
+    buttons[rng.random(rows) < 0.03] = [0, 0, 0, 1, 1]
+    data["stick_9"] = np.where(stored, way, -1).astype(np.int8)
+    data["buttons"] = np.where(stored[:, None], buttons, -1).astype(np.int8)
+    return data
+
+
+def test_the_coupling_makes_whole_inputs_as_common_as_they_are():
+    data = tied_inputs(6000, 0)
+    prior, stored = idm.Prior.fit(data), data["stored"]
+    p = prior.predict(1)
+    apart, tied = (idm.whole_inputs(p["stick_9"], p["buttons"], c)[0] for c in ((), prior.coupling))
+    neutral = idm._whole_index(np.array([0]), np.zeros((1, 5), int))[0]
+    grab = idm._whole_index(np.array([0, 0]), np.array([[0, 0, 0, 0, 1], [0, 0, 0, 1, 1]]))
+    assert apart.sum() == pytest.approx(1) and tied.sum() == pytest.approx(1) and len(tied) == 9 * 32
+    want = np.bincount(idm._whole_index(data["stick_9"][stored], data["buttons"][stored]), minlength=288) / stored.sum()
+    assert np.abs(tied - want).max() < 0.005 and np.abs(apart - want).max() > 0.15
+    assert apart[neutral] > 0.15 and tied[neutral] < 0.003  # what never happens was the first guess
+    assert tied[grab[0]] < 1e-3 < tied[grab[1]] and (tied[apart > 0] > 0).all()
+    assert not idm.fit_coupling(np.zeros(0, int), np.zeros((0, 5), int)).any()
+
+
+def test_val_decides_how_strongly_the_coupling_counts():
+    train, val = tied_inputs(6000, 0), tied_inputs(3000, 1)
+    prior, raw = idm.Prior.fit(train), np.zeros((3000, idm.OUTPUTS))
+    idm.split_outputs(raw)["stick_9"][:] = np.log(prior.stick_9)
+    idm.split_outputs(raw)["buttons"][:] = [math.log((q + 1e-6) / (1 - q + 1e-6)) for q in prior.buttons]
+    fitted, plain = idm.fit_calibration(raw, val, prior.coupling), idm.fit_calibration(raw, val)
+    tie = np.array(prior.coupling)
+    strength = np.array(fitted.coupling)[tie != 0] / tie[tie != 0]
+    assert plain.coupling == () and np.ptp(strength) < 1e-9 and 0.8 < strength[0] <= 1.2
+    assert plain.thresholds == fitted.thresholds and plain.stick_9 == fitted.stick_9
+    result = idm.evaluate(raw, val, prior, fitted)
+    assert result["model"]["whole_input"]["top_1"] > result["whole_input_uncoupled"]["top_1"] + 0.1
+    assert result["prior_whole"]["top_1"] > result["prior"]["whole_input"]["top_1"] + 0.1
+    for part in ("stick", "buttons", "state"):  # the parts do not feel it
+        assert result["model"][part] == idm.score(plain.apply(raw), val, plain.thresholds)[part]
+    unrelated = dataset(3000, 5)
+    weak = idm.fit_calibration(outputs(3000), unrelated, prior.coupling).coupling
+    assert weak == () or abs(np.array(weak)[tie != 0] / tie[tie != 0]).max() < 0.3
+    row = {"frame": [9], "seat": [0], "t": [0.0], "match_id": ["m-1"]}
+    first, other = (idm.propose(raw[:1], row, "causal", c)[0] for c in (fitted, plain))
+    assert other.top_k_actions[0].buttons == () and other.top_k_actions[0].stick == "neutral"
+    assert first.top_k_actions[0].stick == "neutral" and first.top_k_actions[0].buttons and first.entropy < other.entropy
+    assert first.button_probs == other.button_probs and first.stick_probs == other.stick_probs
+
+
+def test_scores_are_given_per_stage():
+    data = {**dataset(90), "stage_id": np.repeat(["a", "b"], 45)}
+    raw, prior = outputs(90), idm.Prior.fit(data)
+    result = idm.evaluate(raw, data, prior, idm.Calibration())
+    only = {k: v[45:] for k, v in data.items()}
+    assert set(result["per_stage"]) == {"a", "b"}
+    assert result["per_stage"]["b"] == idm.score(idm.Calibration().apply(raw[45:]), only)
 
 
 def test_a_proposal_refuses_nonsense():
@@ -774,6 +930,16 @@ def test_calibration_cools_what_is_too_sure():
     assert calibration.state > 2 and before["accuracy"] == after["accuracy"] and after["ece"] < 0.05 < before["ece"]
 
 
+def test_shifted_crops_move_as_one_window_and_nothing_else_moves():
+    data = dataset(3)
+    out = idm.shift_crops(data, np.array([[0, 0], [2, 0], [-1, 3]]))
+    crops, moved = data["crops"], out["crops"]
+    assert np.array_equal(moved[0], crops[0]) and moved.dtype == np.uint8
+    assert np.array_equal(moved[1, :, :, :-2], crops[1, :, :, 2:]) and np.array_equal(moved[1, :, :, -1], crops[1, :, :, -1])
+    assert np.array_equal(moved[2, :, :-3, 1:], crops[2, :, 3:, :-1])
+    assert all(out[k] is data[k] for k in data if k != "crops")
+
+
 def test_hiding_the_opponent_changes_only_its_own_context():
     data = dataset(10)
     hide = np.arange(10) < 4
@@ -845,7 +1011,7 @@ def test_a_heavier_press_still_has_the_true_odds_at_the_least_loss():
 def test_the_wide_model_goes_from_training_to_a_video(tmp_path, flat_video):
     pytest.importorskip("torch")
     splits = {s: dataset(40, i, f"m-{i + 1}", "offline_vod") for i, s in enumerate(("train", "val", "test"))}
-    config = idm.TrainConfig(epochs=1, batch=16, threads=1, motion="steps_and_first", positive_weight=2.0, hide_opponent=0.3)
+    config = idm.TrainConfig(epochs=1, batch=16, threads=1, motion="steps_and_first", positive_weight=2.0, hide_opponent=0.3, shift=2)
     info = idm.train(splits, tmp_path, "offline_vod", config)
     assert info["window"] == [-2, 0, 2, 4, 6, 8] and info["anchor"] == 0 and info["window_mode"] == "offline_vod"
     assert (info["motion"], info["channels"], info["inputs"]["crops"]) == ("steps_and_first", 15, [1, 6, 64, 64])

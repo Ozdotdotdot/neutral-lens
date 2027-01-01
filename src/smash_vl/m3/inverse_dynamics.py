@@ -47,7 +47,7 @@ from smash_vl.eval.paired_ingest import GUARD_STATUS, STANDBY
 from smash_vl.geometry import ScreenGeometry
 from smash_vl.m3.eval_m3 import DEAD_STATUS
 from smash_vl.m3.pseudo_label import check_ignored
-from smash_vl.readers.tracking import SCREEN, SIDES
+from smash_vl.readers.tracking import HUD_BOXES, SCREEN, SIDES
 from smash_vl.schema import Observation, read_jsonl, write_jsonl
 
 FORMAT = "neutral-lens-inverse-dynamics-v1"
@@ -259,10 +259,43 @@ def read_proposals(path: str | pathlib.Path) -> list[ActionProposal]:
 _COMBOS = np.array(list(itertools.product((0, 1), repeat=len(BUTTONS))))
 
 
-def _top_actions(stick: np.ndarray, buttons: np.ndarray, k: int) -> list[CandidateAction]:
-    """The likeliest whole inputs, with the stick and each button taken as independent."""
-    combos = np.where(_COMBOS == 1, buttons, 1 - buttons).prod(axis=1)
-    joint = np.outer(stick, combos).ravel()
+def whole_inputs(stick: np.ndarray, buttons: np.ndarray, coupling: Sequence[float] = ()) -> np.ndarray:
+    """Probability of each whole input, `(n, 9 * 32)`: the stick's direction first, then `_COMBOS`.
+
+    Without a `coupling` the stick and each button are independent. They are not in the data: a stored
+    input is hardly ever "neutral, and no button", and a grab button sets `shield` too. The coupling is
+    the log of how much more often than that each whole input occurs, see `fit_coupling`.
+    """
+    combos = np.where(_COMBOS == 1, buttons[:, None], 1 - buttons[:, None]).prod(axis=-1)
+    joint = (stick[:, :, None] * combos[:, None]).reshape(len(stick), -1)
+    if len(coupling):
+        joint = joint * np.exp(np.asarray(coupling))
+        joint /= np.maximum(joint.sum(axis=1, keepdims=True), 1e-300)
+    return joint
+
+
+def _whole_index(stick_9: np.ndarray, buttons: np.ndarray) -> np.ndarray:
+    """Column of `whole_inputs` for stored targets."""
+    return stick_9.astype(int) * len(_COMBOS) + buttons.astype(int) @ (1 << np.arange(len(BUTTONS))[::-1])
+
+
+def fit_coupling(stick_9: np.ndarray, buttons: np.ndarray, pseudo: float = 32.0) -> np.ndarray:
+    """Log of how often each whole input occurs over how often it would, were its parts independent.
+
+    Takes stored inputs only. `pseudo` rows of the independent kind are mixed in, so that an input that
+    was never seen becomes unlikely but not impossible.
+    """
+    size = len(STICK_9) * len(_COMBOS)
+    if not len(stick_9):
+        return np.zeros(size)
+    stick = np.bincount(stick_9, minlength=len(STICK_9)) / len(stick_9)
+    apart = whole_inputs(stick[None], buttons.mean(axis=0)[None])[0]
+    seen = np.bincount(_whole_index(stick_9, buttons), minlength=size)
+    return np.log((seen + pseudo * apart + 1e-9) / ((len(stick_9) + pseudo) * apart + 1e-9))
+
+
+def _top_actions(joint: np.ndarray, k: int) -> list[CandidateAction]:
+    """The likeliest whole inputs of one row of `whole_inputs`."""
     out = []
     for i in np.argsort(-joint, kind="stable")[:k]:
         way, combo = divmod(int(i), len(_COMBOS))
@@ -435,6 +468,7 @@ class PairedMatch:
     state: pathlib.Path
     labels: pathlib.Path
     meta: pathlib.Path
+    stage_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +479,7 @@ class ExtractConfig:
     blocks: int = 4
     spacing: int = 24  # frames from one camera to the next
     actions: tuple[int, ...] = (1, 4, 7)  # frames after the camera; both fighters, so six crops per camera
+    carry: bool = False  # follow the camera to each action with `carry_camera`. Else it is held: several pixels off per frame.
     noise: tuple[float, float] = (0.8, 1.5)  # tracker error in stage units, sideways and in height
     ledge_x: float = 79.99
     seed: int = 0
@@ -466,24 +501,42 @@ def match_number(match_id: str) -> int:
 def load_manifest(path: str | pathlib.Path) -> tuple[dict[str, Any], dict[str, list[PairedMatch]]]:
     """Read and check a private manifest: whole matches, in time order, none of them held out.
 
-    `{"stage_map", "stage_id", "allowed_split", "forbidden": [...], "splits": {"train": [{...}]}}`
+    One stage: `{"stage_map", "stage_id", "ledge_x", "allowed_split", "forbidden": [...], "splits": {"train": [{...}]}}`.
+    Several: `"stages": {"<id>": {"stage_map", "ledge_x"}}` in place of the first three, and a `stage_id` in each match.
+    The time order then holds within each stage. What is returned has `stages` in both cases.
     """
     data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    if "stages" not in data:
+        data["stages"] = {data["stage_id"]: {k: data[k] for k in ("stage_map", "ledge_x") if k in data}}
+    only = next(iter(data["stages"])) if len(data["stages"]) == 1 else None
     splits = {
-        name: [PairedMatch(m["match_id"], *(pathlib.Path(m[k]) for k in ("video", "timing", "state", "labels", "meta"))) for m in rows]
+        name: [
+            PairedMatch(m["match_id"], *(pathlib.Path(m[k]) for k in ("video", "timing", "state", "labels", "meta")), m.get("stage_id", only))
+            for m in rows
+        ]
         for name, rows in data["splits"].items()
-    }  # fmt: skip
-    check_match_splits({k: [m.match_id for m in v] for k, v in splits.items()}, data["forbidden"])
-    for match in itertools.chain(*splits.values()):
+    }
+    everything = list(itertools.chain(*splits.values()))
+    if unknown := {m.stage_id for m in everything} - set(data["stages"]):
+        raise ValueError(f"matches on stages that the manifest does not describe: {sorted(map(str, unknown))}")
+    stage_of = {m.match_id: m.stage_id for m in everything}
+    check_match_splits({k: [m.match_id for m in v] for k, v in splits.items()}, data["forbidden"], stage_of)
+    for match in everything:
         meta = json.loads(match.meta.read_text(encoding="utf-8"))
-        want = (match.match_id, data["stage_id"], data["allowed_split"])
+        want = (match.match_id, match.stage_id, data["allowed_split"])
         if (meta["match_id"], meta["stage_id"], meta["split"]) != want or meta["status"] != "verified":
             raise ValueError(f"{match.match_id}: its meta.json does not allow this use")
     return data, splits
 
 
-def check_match_splits(splits: Mapping[str, Sequence[str]], forbidden: Iterable[str] = ()) -> None:
-    """Raise unless train, val, and test are apart, in this order in time, and free of held-out matches."""
+def check_match_splits(
+    splits: Mapping[str, Sequence[str]], forbidden: Iterable[str] = (), stage_of: Mapping[str, str] | None = None
+) -> None:
+    """Raise unless train, val, and test are apart, in this order in time, and free of held-out matches.
+
+    With `stage_of` the order must hold on each stage by itself: a train match of one stage may then be
+    younger than a test match of another.
+    """
     if set(splits) - {"train", "val", "test"}:
         raise ValueError(f"unknown splits {sorted(set(splits) - {'train', 'val', 'test'})}")
     numbers = {k: [match_number(m) for m in splits.get(k, ())] for k in ("train", "val", "test")}
@@ -492,9 +545,14 @@ def check_match_splits(splits: Mapping[str, Sequence[str]], forbidden: Iterable[
         raise ValueError("a match is there twice")
     if held := set(everything) & {match_number(m) for m in forbidden}:
         raise ValueError(f"held-out matches in the manifest: {sorted(held)}")
-    order = [v for v in numbers.values() if v]
-    if any(max(a) >= min(b) for a, b in zip(order, order[1:])):
-        raise ValueError("train must be before val, and val before test")
+    groups: dict[str, dict[str, list[int]]] = {}
+    for name in numbers:
+        for match, number in zip(splits.get(name, ()), numbers[name]):
+            groups.setdefault(stage_of[match] if stage_of else "", {}).setdefault(name, []).append(number)
+    for stage, group in groups.items():
+        order = list(group.values())
+        if any(max(a) >= min(b) for a, b in zip(order, order[1:])):
+            raise ValueError("train must be before val, and val before test" + f" on stage {stage}" * bool(stage))
 
 
 def read_timing(path: str | pathlib.Path) -> dict[int, int]:
@@ -561,6 +619,31 @@ def camera_frames(first: int, last: int, config: ExtractConfig, rng: np.random.G
     return [int(s + i * config.spacing + rng.integers(slack)) for s in starts for i in range(per_block)]
 
 
+def carry_camera(stage_map: Any, camera: Any, before: np.ndarray, after: np.ndarray, most: int = 400) -> Any | None:
+    """The camera of the gray picture `after`, from the one that `stage_map` found in `before` a few frames earlier.
+
+    The game's camera moves several pixels per frame, and `StageMap.locate` takes most of a second. Optical
+    flow follows the map's own points instead, and the same robust solver places the camera again. Points
+    that do not find their way back, and points on a moving fighter, drop out. `None` if too few are left.
+    """
+    pixels = camera.project(stage_map.points)
+    margin = 4
+    usable = ((pixels >= margin) & (pixels < np.array(SCREEN) - margin)).all(axis=1)  # false for a point behind the camera
+    for x, y, w, h in HUD_BOXES[:3]:
+        usable &= ~((pixels >= (x, y)) & (pixels < (x + w, y + h))).all(axis=1)
+    pick = np.flatnonzero(usable)
+    if len(pick) > most:
+        pick = pick[np.linspace(0, len(pick) - 1, most).astype(int)]
+    if not len(pick):
+        return None
+    start = pixels[pick].astype(np.float32)[:, None]
+    how = {"winSize": (21, 21), "maxLevel": 4}
+    there, seen, _ = cv2.calcOpticalFlowPyrLK(before, after, start, None, **how)
+    back, again, _ = cv2.calcOpticalFlowPyrLK(after, before, there, None, **how)
+    good = (seen[:, 0] > 0) & (again[:, 0] > 0) & (np.abs(back - start).max(axis=(1, 2)) < 0.5)
+    return stage_map.solve(there[good, 0].astype(float), stage_map.points[pick[good]])
+
+
 @dataclass(frozen=True, slots=True)
 class MatchTruth:
     """Telemetry of one match. Row `f - 1` is fight frame `f`. For training and scoring only."""
@@ -606,7 +689,7 @@ def extract_match(
     fight_of = {video_of[f]: f for frames in needed.values() for f in frames}
     pictures = _read_pictures(match.video, sorted(fight_of))
     rows: dict[str, list[dict[str, Any]]] = {m: [] for m in modes}
-    stats = dict.fromkeys(("cameras", "no_camera", "crops", "out_of_play", "out_of_picture", "stored"), 0)
+    stats = dict.fromkeys(("cameras", "no_camera", "camera_lost", "crops", "out_of_play", "out_of_picture", "stored"), 0)
     gray: dict[int, np.ndarray] = {}
     colour: dict[int, np.ndarray] = {}
     for c in cameras:
@@ -624,21 +707,29 @@ def extract_match(
             stats["no_camera"] += 1
             continue
         noise = rng.normal(0, config.noise, (2, 2))  # one error per fighter, the same for all modes
+        carried = {c: camera}
         for action, seat in itertools.product((c + a for a in config.actions), (0, 1)):
             if "dead_or_standby" in (names[seat][action - 1], names[seat][action - 2]):  # row = frame - 1
                 stats["out_of_play"] += 1
                 continue
             made = {}
-            for mode in modes:
-                anchor = anchor_frame(action, mode)
+            anchors = {mode: anchor_frame(action, mode) for mode in modes}
+            if config.carry:
+                for f in set(anchors.values()) - set(carried):
+                    carried[f] = carry_camera(stage_map, camera, gray[c], gray[f])
+                if any(carried[f] is None for f in anchors.values()):
+                    stats["camera_lost"] += 1
+                    continue
+            for mode, anchor in anchors.items():
+                view = carried[anchor] if config.carry else camera
                 own, other = where[anchor - 1, seat] + noise[seat], where[anchor - 1, 1 - seat] + noise[1 - seat]
-                centre = camera.project(np.array([own + (0, CROP_UP)]))[0]
+                centre = view.project(np.array([own + (0, CROP_UP)]))[0]
                 if not (0 <= centre[0] < SCREEN[0] and 0 <= centre[1] < SCREEN[1]):
                     break
                 opponent = None if names[1 - seat][anchor - 1] == "dead_or_standby" else other
                 made[mode] = {
-                    "crops": np.stack([crop_fighter(gray[f], centre, camera.px_per_unit) for f in window_frames(action, mode)]),
-                    "context": context_vector(own, opponent, config.ledge_x, camera.px_per_unit),
+                    "crops": np.stack([crop_fighter(gray[f], centre, view.px_per_unit) for f in window_frames(action, mode)]),
+                    "context": context_vector(own, opponent, config.ledge_x, view.px_per_unit),
                     "state": STATES.index(names[seat][anchor - 1]),
                 }
             if len(made) < len(modes):
@@ -649,7 +740,7 @@ def extract_match(
                 rows[mode].append(common | made[mode])
             stats["crops"] += 1
             stats["stored"] += int(common["stored"])
-    return {m: _columns(r, match.match_id, m) for m, r in rows.items()}, stats
+    return {m: _columns(r, match, m) for m, r in rows.items()}, stats
 
 
 _DTYPES = {
@@ -663,10 +754,10 @@ def crop_shape(mode: str) -> tuple[int, int, int]:
     return len(window_frames(0, mode)), CROP_PX, CROP_PX
 
 
-def _columns(rows: Sequence[Mapping[str, Any]], match_id: str, mode: str) -> dict[str, np.ndarray]:
+def _columns(rows: Sequence[Mapping[str, Any]], match: PairedMatch, mode: str) -> dict[str, np.ndarray]:
     shapes = {**_SHAPES, "crops": crop_shape(mode)}
     out = {k: np.array([r[k] for r in rows], t).reshape(len(rows), *shapes.get(k, ())) for k, t in _DTYPES.items()}
-    return out | {"match_id": np.array([match_id] * len(rows))}
+    return out | {"match_id": np.array([match.match_id] * len(rows), str), "stage_id": np.array([match.stage_id] * len(rows), str)}
 
 
 def save_dataset(path: str | pathlib.Path, parts: Sequence[Mapping[str, np.ndarray]], mode: str) -> None:
@@ -687,11 +778,12 @@ def load_dataset(paths: Iterable[str | pathlib.Path], mode: str) -> dict[str, np
             if "window" in z.files and tuple(z["window"].tolist()) != WINDOW_OFFSETS[mode]:
                 raise ValueError(f"{name} holds the frames {z['window'].tolist()}, and {mode} is {WINDOW_OFFSETS[mode]}")
             parts.append({k: z[k] for k in z.files if k not in ("window_mode", "window")})
+            parts[-1].setdefault("stage_id", np.full(len(parts[-1]["stored"]), ""))  # files from before there were several
         if parts[-1]["crops"].shape[1:] != crop_shape(mode):
             raise ValueError(f"{name}: crops {parts[-1]['crops'].shape[1:]} are not those of {mode}")
     if not parts:
         raise ValueError(f"no {mode} dataset files")
-    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    return {k: np.concatenate([p.pop(k) for p in parts]) for k in list(parts[0])}
 
 
 # ------------------------------------------------------------ outputs, loss, calibration
@@ -744,12 +836,17 @@ def loss_parts(raw: np.ndarray, data: Mapping[str, np.ndarray]) -> dict[str, flo
 
 @dataclass(frozen=True, slots=True)
 class Calibration:
-    """Temperatures that divide the logits, and the thresholds for a yes. Both come from val only."""
+    """Temperatures that divide the logits, and the thresholds for a yes. Both come from val only.
+
+    `coupling` ties the stick to the buttons in `whole_inputs`. Its shape comes from train and its
+    strength from val. The parts themselves, `apply`, do not feel it.
+    """
 
     state: float = 1.0
     stick_9: float = 1.0
     buttons: tuple[float, ...] = (1.0,) * len(BUTTONS)
     thresholds: tuple[float, ...] = (0.5,) * len(BUTTONS)
+    coupling: tuple[float, ...] = ()  # empty, or one number per whole input
 
     def apply(self, raw: np.ndarray) -> dict[str, np.ndarray]:
         """Probabilities `state`, `stick_9`, `buttons`, and the stick position."""
@@ -762,7 +859,8 @@ class Calibration:
         }
 
 
-def fit_calibration(raw: np.ndarray, data: Mapping[str, np.ndarray]) -> Calibration:
+def fit_calibration(raw: np.ndarray, data: Mapping[str, np.ndarray], coupling: Sequence[float] = ()) -> Calibration:
+    """Fit on val. A `coupling` from train is used as strongly as makes the whole inputs of val likeliest, or not at all."""
     out, stored = split_outputs(np.asarray(raw, float)), data["stored"]
     grid = np.exp(np.linspace(math.log(0.25), math.log(8), 71))
 
@@ -778,12 +876,22 @@ def fit_calibration(raw: np.ndarray, data: Mapping[str, np.ndarray]) -> Calibrat
         t = float(min(grid, key=lambda t: (np.logaddexp(0, z / t) - z / t * y).mean())) if both else 1.0
         temperatures.append(t)
         thresholds.append(best_f1_threshold(_sigmoid(z / t), y) if both else 0.5)
-    return Calibration(
+    fitted = Calibration(
         softmax_t(out["state"], data["state"]),
         softmax_t(out["stick_9"][stored], data["stick_9"][stored]),
         tuple(temperatures),
         tuple(thresholds),
     )
+    if not len(coupling) or not stored.any():
+        return fitted
+    p, truth = fitted.apply(np.asarray(raw)[stored]), _whole_index(data["stick_9"][stored], data["buttons"][stored])
+
+    def surprise(strength: float) -> float:
+        joint = whole_inputs(p["stick_9"], p["buttons"], strength * np.asarray(coupling))
+        return -float(np.log(np.clip(joint[np.arange(len(truth)), truth], 1e-12, None)).mean())
+
+    strength = min(np.linspace(0, 1.5, 31), key=surprise)
+    return replace(fitted, coupling=tuple((strength * np.asarray(coupling)).tolist()) if strength else ())
 
 
 def propose(
@@ -791,7 +899,8 @@ def propose(
 ) -> list[ActionProposal]:
     """One proposal per row. Only ids, frames, and times are read from `data`, never a target."""
     p = calibration.apply(raw)
-    entropy = _entropy(p["stick_9"]) + _entropy(np.stack([p["buttons"], 1 - p["buttons"]], -1)).sum(axis=-1)
+    joint = whole_inputs(p["stick_9"], p["buttons"], calibration.coupling)
+    entropy = _entropy(joint)
     rows = []
     for i in range(len(raw)):
         frame = int(data["frame"][i])
@@ -808,7 +917,7 @@ def propose(
                 stick_probs=dict(zip(STICK_9, p["stick_9"][i].tolist())),
                 stick_xy=(float(p["stick_xy"][i, 0]), float(p["stick_xy"][i, 1])),
                 button_probs=dict(zip(BUTTONS, p["buttons"][i].tolist())),
-                top_k_actions=_top_actions(p["stick_9"][i], p["buttons"][i], top_k),
+                top_k_actions=_top_actions(joint[i], top_k),
                 entropy=float(entropy[i]),
             )
         )
@@ -861,6 +970,7 @@ class Prior:
     stick_9: tuple[float, ...]
     stick_median: tuple[float, float]
     buttons: tuple[float, ...]
+    coupling: tuple[float, ...] = ()  # with it, `whole_inputs` of this prior are the whole inputs of train
 
     @classmethod
     def fit(cls, data: Mapping[str, np.ndarray]) -> Prior:
@@ -872,19 +982,18 @@ class Prior:
             tuple(np.bincount(data["stick_9"][stored], minlength=len(STICK_9)) / stored.sum()),
             tuple(np.median(data["stick_xy"][stored], axis=0).tolist()),
             tuple(data["buttons"][stored].mean(axis=0)),
+            tuple(fit_coupling(data["stick_9"][stored], data["buttons"][stored]).tolist()),
         )
 
     def predict(self, rows: int) -> dict[str, np.ndarray]:
         return {k: np.tile(getattr(self, a), (rows, 1)) for k, a in (("state", "state"), ("stick_9", "stick_9"), ("stick_xy", "stick_median"), ("buttons", "buttons"))}
 
 
-def _joint_rank(p: Mapping[str, np.ndarray], data: Mapping[str, np.ndarray], stored: np.ndarray) -> np.ndarray:
+def _joint_rank(p: Mapping[str, np.ndarray], data: Mapping[str, np.ndarray], stored: np.ndarray, coupling: Sequence[float]) -> np.ndarray:
     """How many whole inputs were thought likelier than the true one, per stored row."""
-    ranks = []
-    for stick, buttons, way, pressed in zip(p["stick_9"][stored], p["buttons"][stored], data["stick_9"][stored], data["buttons"][stored]):
-        joint = np.outer(stick, np.where(_COMBOS == 1, buttons, 1 - buttons).prod(axis=1))
-        ranks.append((joint > joint[way, int((_COMBOS == pressed).all(axis=1).argmax())]).sum())
-    return np.array(ranks)
+    joint = whole_inputs(p["stick_9"][stored], p["buttons"][stored], coupling)
+    truth = _whole_index(data["stick_9"][stored], data["buttons"][stored])
+    return (joint > joint[np.arange(len(joint)), truth][:, None]).sum(axis=1)
 
 
 def score(
@@ -892,8 +1001,10 @@ def score(
     data: Mapping[str, np.ndarray],
     thresholds: Sequence[float] = (0.5,) * len(BUTTONS),
     covered: np.ndarray | None = None,
+    coupling: Sequence[float] = (),
 ) -> dict[str, Any]:
     """Every metric for one set of probabilities. Inputs count where they were stored, states everywhere.
+    Only the ranks of whole inputs feel the `coupling`.
 
     Rows outside `covered` had no answer, and count as wrong: no state, no direction, and no button,
     ranked behind every row with an answer. What needs an answer, `mae` and `ece`, is then `None`.
@@ -917,7 +1028,7 @@ def score(
     }
     if not stored.any():
         return out
-    ranks = np.where(known[stored], _joint_rank(p, data, stored), len(STICK_9) * len(_COMBOS))
+    ranks = np.where(known[stored], _joint_rank(p, data, stored, coupling), len(STICK_9) * len(_COMBOS))
     out["stick"] = {
         "accuracy_9": float((way == stick).mean()),
         "macro_f1_9": macro_f1(way, stick),
@@ -938,19 +1049,31 @@ def score(
 
 
 def evaluate(raw: np.ndarray, data: Mapping[str, np.ndarray], prior: Prior, calibration: Calibration) -> dict[str, Any]:
-    """The model beside its priors. F1 of a prior is the better of never and always pressing."""
-    base = score(prior.predict(len(raw)), data, thresholds=(0.0,) * len(BUTTONS))
+    """The model beside its priors. F1 of a prior is the better of never and always pressing.
+
+    `prior_whole` names the commonest whole inputs of train, and `prior` those that would be common if
+    the stick and the buttons were independent: the weaker one of the two. Nothing else differs.
+    """
+    guess, never = prior.predict(len(raw)), (0.0,) * len(BUTTONS)
+
+    def parts(column: str) -> dict[str, Any]:
+        rows = {name: data[column] == name for name in np.unique(data[column]).tolist()}
+        return {
+            n: score(calibration.apply(raw[r]), {k: v[r] for k, v in data.items()}, calibration.thresholds, None, calibration.coupling)
+            for n, r in rows.items()
+        }
+
     return {
-        "model": score(calibration.apply(raw), data, calibration.thresholds),
+        "model": score(calibration.apply(raw), data, calibration.thresholds, None, calibration.coupling),
         "ece_before_calibration": {
             k: v["ece"] for k, v in score(Calibration().apply(raw), data).items() if k in ("state", "stick")
         },
-        "prior": base,
-        "per_match": {
-            m: score(calibration.apply(raw[data["match_id"] == m]), {k: v[data["match_id"] == m] for k, v in data.items()}, calibration.thresholds)
-            for m in np.unique(data["match_id"]).tolist()
-        },
-    }  # fmt: skip
+        "whole_input_uncoupled": score(calibration.apply(raw), data).get("whole_input"),
+        "prior": score(guess, data, never),
+        "prior_whole": score(guess, data, never, None, prior.coupling).get("whole_input"),
+        "per_match": parts("match_id"),
+        "per_stage": parts("stage_id") if "stage_id" in data else {},
+    }
 
 
 # --------------------------------------------------------------------- network, training
@@ -966,6 +1089,7 @@ class TrainConfig:
     seed: int = 0
     motion: str = "steps"  # one of MOTION_MODES
     positive_weight: float = 1.0  # weight of a pressed button in the loss. Its probability stays that of the data.
+    shift: int = 0  # most pixels by which a training crop is moved, each way: a tracker never stands still
     hide_opponent: float = 0.0  # share of rows trained as if the opponent were not found, as a tracker often reports
     time_budget_s: float = 300.0  # no new epoch begins after this, and the metadata say so: the rate is then still high
 
@@ -1029,6 +1153,14 @@ def mirror(data: Mapping[str, np.ndarray], flip: np.ndarray) -> dict[str, np.nda
     known = flip & data["stored"]
     out["stick_9"][known] = _STICK_MIRROR[data["stick_9"][known]]
     return out
+
+
+def shift_crops(data: Mapping[str, np.ndarray], by: np.ndarray) -> dict[str, np.ndarray]:
+    """Crops as if they had been cut `by` (n, 2) pixels further right and down. All pictures of a window move alike."""
+    crops, line = data["crops"], np.arange(CROP_PX)
+    x, y = (np.clip(line + by[:, k : k + 1], 0, CROP_PX - 1) for k in (0, 1))
+    n, t = np.arange(len(crops))[:, None, None, None], np.arange(crops.shape[1])[None, :, None, None]
+    return {**data, "crops": crops[n, t, y[:, None, :, None], x[:, None, None, :]]}
 
 
 def hide_opponent(data: Mapping[str, np.ndarray], hide: np.ndarray) -> dict[str, np.ndarray]:
@@ -1143,7 +1275,8 @@ def train(
     window_frames(0, mode)
     if config.motion not in MOTION_MODES or not config.positive_weight > 0:
         raise ValueError(f"motion must be one of {MOTION_MODES}, and positive_weight above 0")
-    check_match_splits({k: np.unique(v["match_id"]).tolist() for k, v in splits.items()})
+    stage_of = {m: s for v in splits.values() if "stage_id" in v for m, s in zip(v["match_id"].tolist(), v["stage_id"].tolist())}
+    check_match_splits({k: np.unique(v["match_id"]).tolist() for k, v in splits.items()}, (), stage_of or None)
     import torch
 
     torch.manual_seed(config.seed)
@@ -1169,6 +1302,8 @@ def train(
             if len(pick) < 2:
                 continue  # BatchNorm needs company
             part = mirror({k: data[k][pick] for k in _FED}, rng.random(len(pick)) < 0.5)
+            if config.shift:
+                part = shift_crops(part, rng.integers(-config.shift, config.shift + 1, (len(pick), 2)))
             if config.hide_opponent:
                 part = hide_opponent(part, rng.random(len(pick)) < config.hide_opponent)
             batch = _tensors(part)
@@ -1192,13 +1327,13 @@ def train(
     model.load_state_dict(best_state)
     torch.save({"state": best_state, "window_mode": mode, "window": list(WINDOW_OFFSETS[mode]), "motion": config.motion}, root / f"{mode}.pt")
 
-    calibration = fit_calibration(predict_torch(model, splits["val"]), splits["val"])
     prior = Prior.fit(data)
+    calibration = fit_calibration(predict_torch(model, splits["val"]), splits["val"], prior.coupling)
     test = splits["test"]
     raw = predict_torch(model, test)
     # Which input carries the score? Give each row the pictures, or the place, of another row.
     other = rng.permutation(len(raw))
-    shuffled = {k: score(calibration.apply(predict_torch(model, {**test, k: test[k][other]})), test, calibration.thresholds) for k in ("crops", "context")}
+    shuffled = {k: score(calibration.apply(predict_torch(model, {**test, k: test[k][other]})), test, calibration.thresholds, None, calibration.coupling) for k in ("crops", "context")}
     info = {
         "format": FORMAT,
         "license": LICENSE,
@@ -1545,6 +1680,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--match", help="only this match, so that several can run side by side")
     p.add_argument("--sites", type=int, default=ExtractConfig().sites, help="cameras per match")
     p.add_argument("--noise", type=float, nargs=2, default=ExtractConfig().noise, help="error of the place in stage units, x and y")
+    p.add_argument("--actions", type=int, nargs="+", default=list(ExtractConfig().actions), help="frames after each camera to cut")
+    p.add_argument("--carry-camera", action="store_true", help="follow the camera from the solved picture to each action")
     p.add_argument("--window-modes", nargs="+", choices=WINDOW_MODES, default=list(FIRST_MODES))
     p.add_argument("--out", required=True, help="private or gitignored folder")
     p = commands.add_parser("train", help="train, calibrate, export, and score one window mode")
@@ -1555,6 +1692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--threads", type=int, default=TrainConfig().threads)
     p.add_argument("--motion", choices=MOTION_MODES, default=TrainConfig().motion, help="frame differences that the network sees")
     p.add_argument("--positive-weight", type=float, default=TrainConfig().positive_weight, help="weight of pressed buttons in the loss")
+    p.add_argument("--shift", type=int, default=TrainConfig().shift, help="most pixels by which training crops are moved")
     p.add_argument("--hide-opponent", type=float, default=TrainConfig().hide_opponent, help="share of rows trained without the opponent")
     p.add_argument("--time-budget", type=float, default=TrainConfig().time_budget_s, help="seconds")
     p = commands.add_parser("propose", help="proposals for a whole video, from its pictures alone")
@@ -1590,13 +1728,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         matches = [m for m in splits[args.split] if args.match in (None, m.match_id)]
         if not matches:
             raise SystemExit(f"{args.match} is not in {args.split}")
-        config = ExtractConfig(sites=args.sites, noise=tuple(args.noise), ledge_x=float(manifest.get("ledge_x", ExtractConfig().ledge_x)))
-        stage_map = StageMap.load(manifest["stage_map"])
+        config = ExtractConfig(sites=args.sites, noise=tuple(args.noise), actions=tuple(args.actions), carry=args.carry_camera)
+        maps: dict[str, Any] = {}
         for match in matches:
-            data, stats = extract_match(match, stage_map, config, args.window_modes)
+            stage = manifest["stages"][match.stage_id]
+            if match.stage_id not in maps:
+                maps[match.stage_id] = StageMap.load(stage["stage_map"])
+            here = replace(config, ledge_x=float(stage.get("ledge_x", config.ledge_x)))
+            data, stats = extract_match(match, maps[match.stage_id], here, args.window_modes)
             for mode, columns in data.items():
                 save_dataset(out / f"{args.split}__{match.match_id}__{mode}.npz", [columns], mode)
-            print(json.dumps({"match": match.match_id, "split": args.split, **stats}), flush=True)
+            print(json.dumps({"match": match.match_id, "stage": match.stage_id, "split": args.split, **stats}), flush=True)
         return 0
     data = {
         s: load_dataset(sorted(pathlib.Path(args.data).glob(f"{s}__*__{args.window_mode}.npz")), args.window_mode)
@@ -1604,7 +1746,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     config = replace(
         TrainConfig(), epochs=args.epochs, threads=args.threads, time_budget_s=args.time_budget,
-        motion=args.motion, positive_weight=args.positive_weight, hide_opponent=args.hide_opponent,
+        motion=args.motion, positive_weight=args.positive_weight, hide_opponent=args.hide_opponent, shift=args.shift,
     )  # fmt: skip
     info = train(data, out, args.window_mode, config)
     shown = {k: {n: v for n, v in info["test"][k].items() if n != "rows"} for k in ("model", "prior")}
