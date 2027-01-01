@@ -244,6 +244,7 @@ class ActionProposal:
     top_k_actions: list[CandidateAction]
     entropy: float
     model_version: str = FORMAT
+    provenance: str = "visual"
 
     def __post_init__(self) -> None:
         if self.window_mode not in WINDOW_MODES:
@@ -1030,6 +1031,71 @@ def _joint_rank(p: Mapping[str, np.ndarray], data: Mapping[str, np.ndarray], sto
     return (joint > joint[np.arange(len(joint)), truth][:, None]).sum(axis=1)
 
 
+def button_onset_metrics(
+    p: Mapping[str, np.ndarray],
+    data: Mapping[str, np.ndarray],
+    thresholds: Sequence[float] = (0.5,) * len(BUTTONS),
+    covered: np.ndarray | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Score first frames of button presses (`0 -> 1` transitions) under strict consecutive-stored masking.
+
+    A row `i` enters button `k`'s candidate onset pool only when both `frame[i]` and `frame[i] - 1` exist
+    for the same `(match_id, seat)`, both have `stored=True`, and `buttons[prev, k] == 0`. Held frames
+    (`1 -> 1`) and gaps (`f != prev + 1` or unstored predecessor) are excluded so held inputs or missing
+    frames never invent false onsets.
+    """
+    stored = np.asarray(data["stored"], bool)
+    known = np.ones(len(stored), bool) if covered is None else np.asarray(covered, bool)
+    frames = np.asarray(data["frame"], np.int64)
+    seats = np.asarray(data["seat"], np.int64)
+    matches = data["match_id"]
+    buttons = np.asarray(data["buttons"], np.int8)
+    probs = np.where(known[:, None], np.asarray(p["buttons"], float), -1.0)
+
+    groups: dict[tuple[Any, int], list[int]] = {}
+    for idx in range(len(stored)):
+        groups.setdefault((str(matches[idx]), int(seats[idx])), []).append(idx)
+
+    cand_idx: list[list[int]] = [[] for _ in BUTTONS]
+    onset_hits_1f: list[list[bool]] = [[] for _ in BUTTONS]
+    for idxs in groups.values():
+        idxs.sort(key=lambda i: int(frames[i]))
+        by_frame = {int(frames[i]): i for i in idxs}
+        for pos in range(1, len(idxs)):
+            cur, prev = idxs[pos], idxs[pos - 1]
+            if not (stored[cur] and stored[prev]) or int(frames[cur]) != int(frames[prev]) + 1:
+                continue
+            f = int(frames[cur])
+            for k in range(len(BUTTONS)):
+                if buttons[prev, k] != 0:
+                    continue
+                cand_idx[k].append(cur)
+                if buttons[cur, k] == 1:
+                    hit = any(
+                        (j := by_frame.get(nf)) is not None and probs[j, k] >= thresholds[k]
+                        for nf in (f - 1, f, f + 1)
+                    )
+                    onset_hits_1f[k].append(hit)
+
+    out: dict[str, dict[str, Any]] = {}
+    for k, name in enumerate(BUTTONS):
+        idx_arr = np.asarray(cand_idx[k], np.int64)
+        if len(idx_arr) == 0:
+            out[name] = {"candidates": 0, "onsets": 0, "f1": None, "pr_auc": None, "within_1f_recall": None}
+            continue
+        q = probs[idx_arr, k]
+        y = buttons[idx_arr, k]
+        onsets = int((y == 1).sum())
+        out[name] = {
+            "candidates": int(len(idx_arr)),
+            "onsets": onsets,
+            "f1": _f1(q >= thresholds[k], y == 1),
+            "pr_auc": average_precision(q, y),
+            "within_1f_recall": float(np.mean(onset_hits_1f[k])) if onset_hits_1f[k] else None,
+        }
+    return out
+
+
 def score(
     p: Mapping[str, np.ndarray],
     data: Mapping[str, np.ndarray],
@@ -1078,6 +1144,8 @@ def score(
             "pr_auc": average_precision(q, y),
             "ece": expected_calibration_error(q, y) if whole else None,
         }
+    if {"frame", "seat", "match_id"} <= set(data):
+        out["button_onsets"] = button_onset_metrics(p, data, thresholds, known)
     out["whole_input"] = {f"top_{k}": float((ranks < k).mean()) for k in (1, 5, 20)}
     return out
 
@@ -1553,23 +1621,29 @@ class Abstention:
 
 @dataclass(slots=True)
 class VideoProposals:
-    """The answer for each asked frame and fighter: a proposal or an abstention, never neither."""
+    """The answer for each asked frame and fighter: a visual proposal, or an abstention (with optional prior fallback)."""
 
     proposals: list[ActionProposal]
     abstentions: list[Abstention]
 
     @property
     def coverage(self) -> float:
-        return len(self.proposals) / max(1, len(self.proposals) + len(self.abstentions))
+        visual = sum(p.provenance == "visual" for p in self.proposals)
+        return visual / max(1, visual + len(self.abstentions))
 
     def summary(self) -> dict[str, Any]:
         why = [a.abstained for a in self.abstentions]
-        return {
-            "asked": len(self.proposals) + len(why),
-            "proposals": len(self.proposals),
+        visual = sum(p.provenance == "visual" for p in self.proposals)
+        fallbacks = len(self.proposals) - visual
+        out: dict[str, Any] = {
+            "asked": visual + len(why),
+            "proposals": visual,
             "coverage": self.coverage,
             "abstained": {k: why.count(k) for k in sorted(set(why))},
         }
+        if fallbacks:
+            out["prior_fallbacks"] = fallbacks
+        return out
 
     def write(self, path: str | pathlib.Path) -> int:
         rows = [*self.proposals, *(asdict(a) for a in self.abstentions)]
@@ -1584,6 +1658,41 @@ class VideoProposals:
         )
 
 
+def _prior_proposal(
+    prior: Prior,
+    *,
+    source_id: str,
+    seat: int,
+    frame: int,
+    t: float,
+    window_mode: WindowMode,
+    model_version: str,
+    top_k: int,
+) -> ActionProposal:
+    """Build one explicitly marked low-confidence prior fallback `ActionProposal` for an abstained frame."""
+    st = np.asarray(prior.state, float)
+    sk = np.asarray(prior.stick_9, float)
+    bt = np.asarray(prior.buttons, float)
+    joint = whole_inputs(sk[None], bt[None], prior.coupling)[0]
+    return ActionProposal(
+        source_id=source_id,
+        seat=seat,
+        frame=frame,
+        t=t,
+        window_mode=window_mode,
+        state=STATES[int(st.argmax())],
+        state_frame=anchor_frame(frame, window_mode),
+        state_probs={k: float(v) for k, v in zip(STATES, st)},
+        stick_probs={k: float(v) for k, v in zip(STICK_9, sk)},
+        stick_xy=(float(prior.stick_median[0]), float(prior.stick_median[1])),
+        button_probs={k: float(v) for k, v in zip(BUTTONS, bt)},
+        top_k_actions=_top_actions(joint, top_k),
+        entropy=float(_entropy(joint)),
+        model_version=f"{model_version}+prior_fallback",
+        provenance="prior_fallback",
+    )
+
+
 def propose_from_observations(
     video: str | pathlib.Path,
     rows: Iterable[Observation],
@@ -1595,6 +1704,7 @@ def propose_from_observations(
     placement: VideoPlacement = VideoPlacement(),
     top_k: int = 5,
     batch: int = 64,
+    fallback_prior: Prior | None = None,
 ) -> VideoProposals:
     """The second half of `propose_from_video`, for rows that a tracker has written before."""
     tracked = tracked_frames(rows, placement)
@@ -1613,7 +1723,21 @@ def propose_from_observations(
         return near.t + (frame - near.frame) / fps
 
     def abstain(frame: int, seat: int, why: str) -> None:
-        out.abstentions.append(Abstention(source_id, seat, frame, seconds(frame), mode, why))
+        ts = seconds(frame)
+        out.abstentions.append(Abstention(source_id, seat, frame, ts, mode, why))
+        if fallback_prior is not None:
+            out.proposals.append(
+                _prior_proposal(
+                    fallback_prior,
+                    source_id=source_id,
+                    seat=seat,
+                    frame=frame,
+                    t=ts,
+                    window_mode=mode,  # type: ignore[arg-type]
+                    model_version=model.version,
+                    top_k=top_k,
+                )
+            )
 
     places: dict[int, list[tuple[int, Placed]]] = {}  # by action frame
     for frame in asked:
@@ -1672,6 +1796,7 @@ def propose_from_video(
     action_frames: Iterable[int] | None = None,
     placement: VideoPlacement = VideoPlacement(),
     top_k: int = 5,
+    fallback_prior: Prior | None = None,
 ) -> VideoProposals:
     """Inputs of both fighters from the pictures of a video and nothing else.
 
@@ -1684,7 +1809,7 @@ def propose_from_video(
 
     rows = list(reader.observe(iter_sampled_frames(video, sample_fps), source_id=source_id))
     return propose_from_observations(
-        video, rows, model, source_id=source_id, geometry=reader.geometry, action_frames=action_frames, placement=placement, top_k=top_k
+        video, rows, model, source_id=source_id, geometry=reader.geometry, action_frames=action_frames, placement=placement, top_k=top_k, fallback_prior=fallback_prior
     )  # fmt: skip
 
 

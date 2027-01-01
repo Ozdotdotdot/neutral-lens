@@ -1089,3 +1089,88 @@ def test_training_exports_a_model_that_opencv_runs_alike(tmp_path):
     assert again[0].stick_probs == pytest.approx(rows[0].stick_probs, abs=1e-3)
     with pytest.raises(ValueError, match="before"):
         idm.train({**splits, "val": splits["test"], "test": splits["val"]}, tmp_path, "causal")
+
+
+def test_button_onset_metrics_respects_consecutive_stored_masking_and_1f_tolerance():
+    # Sequence of frames for one fighter:
+    # f=10 (stored, 0) -> f=11 (stored, 1: TRUE ONSET) -> f=12 (stored, 1: HELD, excluded!)
+    # -> f=13 (stored, 0: non-onset cand) -> f=15 (gap! excluded!) -> f=16 (unstored, excluded!)
+    # -> f=17 (stored, 1: prev unstored -> excluded!) -> f=18 (stored, 0: held prev -> excluded!) -> f=19 (stored, 1: TRUE ONSET)
+    frames = np.array([10, 11, 12, 13, 15, 16, 17, 18, 19], dtype=np.int64)
+    stored = np.array([True, True, True, True, True, False, True, True, True], dtype=bool)
+    jump = np.array([0, 1, 1, 0, 1, 0, 1, 0, 1], dtype=np.int8)
+    buttons = np.zeros((len(frames), len(idm.BUTTONS)), dtype=np.int8)
+    buttons[:, 0] = jump
+    data = {
+        "frame": frames,
+        "seat": np.zeros(len(frames), dtype=np.int64),
+        "match_id": np.array(["m-1"] * len(frames)),
+        "stored": stored,
+        "state": np.zeros(len(frames), dtype=np.int64),
+        "stick_9": np.zeros(len(frames), dtype=np.int64),
+        "stick_xy": np.zeros((len(frames), 2), dtype=np.float32),
+        "buttons": buttons,
+    }
+    # Valid non-held candidates for jump:
+    # f=11 (prev f=10 stored & 0 -> onset=1), f=19 (prev f=18 stored & 0 -> onset=1)
+    # Note: f=12 prev is 1 (held), f=13 prev is 1 (held), f=15 gap, f=17 prev unstored, f=18 prev is 1.
+    # Add one clean 0->0 candidate at f=20 -> wait: f=19 is 1, so add f=21 (stored, 0) & f=22 (stored, 0).
+    frames = np.append(frames, [20, 21])
+    stored = np.append(stored, [True, True])
+    buttons = np.vstack([buttons, np.zeros((2, len(idm.BUTTONS)), dtype=np.int8)])
+    data.update(
+        frame=frames,
+        seat=np.zeros(len(frames), dtype=np.int64),
+        match_id=np.array(["m-1"] * len(frames)),
+        stored=stored,
+        state=np.zeros(len(frames), dtype=np.int64),
+        stick_9=np.zeros(len(frames), dtype=np.int64),
+        stick_xy=np.zeros((len(frames), 2), dtype=np.float32),
+        buttons=buttons,
+    )
+    # Predict exact hit on f=11 (0.9), 1-frame-early hit on f=18 (0.8, f=19 has 0.2), and low on f=21 (0.1).
+    p_btn = np.full((len(frames), len(idm.BUTTONS)), 0.05, dtype=float)
+    p_btn[1, 0] = 0.9   # f=11 exact onset
+    p_btn[7, 0] = 0.8   # f=18 (1 frame before f=19 onset)
+    p_btn[8, 0] = 0.2   # f=19 onset missed at exact frame, caught within ±1f!
+    p_btn[10, 0] = 0.1  # f=21 true negative candidate (prev f=20 is 0)
+    p = {
+        "state": np.tile([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], (len(frames), 1)),
+        "stick_9": np.tile([1.0] + [0.0] * 8, (len(frames), 1)),
+        "stick_xy": np.zeros((len(frames), 2)),
+        "buttons": p_btn,
+    }
+    onsets = idm.button_onset_metrics(p, data)
+    assert onsets["jump"]["candidates"] == 3  # f=11 (1), f=19 (1), f=21 (0)
+    assert onsets["jump"]["onsets"] == 2
+    assert onsets["jump"]["pr_auc"] == pytest.approx(1.0)
+    assert onsets["jump"]["within_1f_recall"] == pytest.approx(1.0)  # f=11 exact, f=19 via f=18!
+    assert onsets["attack"]["onsets"] == 0 and onsets["attack"]["pr_auc"] is None
+    scored = idm.score(p, data)
+    assert scored["button_onsets"]["jump"] == onsets["jump"]
+
+
+def test_propose_from_observations_opt_in_prior_fallback(flat_video, tmp_path):
+    data = dataset(60)
+    prior = idm.Prior.fit(data)
+    model = idm.ProposalModel(lambda crops, ctx: np.zeros((len(crops), idm.OUTPUTS)), "offline_vod")
+
+    # Default (fallback_prior=None): all frames with empty tracker rows abstain with 0 proposals.
+    none_out = idm.propose_from_observations(flat_video, [], model, source_id="v", action_frames=[10, 12])
+    assert len(none_out.proposals) == 0 and len(none_out.abstentions) == 4
+    assert none_out.coverage == 0.0 and "prior_fallbacks" not in none_out.summary()
+
+    # With fallback_prior=prior: abstentions stay recorded AND explicitly marked prior_fallback proposals are emitted.
+    fb_out = idm.propose_from_observations(flat_video, [], model, source_id="v", action_frames=[10, 12], fallback_prior=prior)
+    assert len(fb_out.abstentions) == 4
+    assert len(fb_out.proposals) == 4
+    assert all(p.provenance == "prior_fallback" and p.model_version.endswith("+prior_fallback") for p in fb_out.proposals)
+    assert fb_out.coverage == 0.0  # honest visual coverage is NOT inflated by prior fallbacks!
+    assert fb_out.summary()["prior_fallbacks"] == 4
+
+    # JSONL round-trip preserves provenance and both abstentions + fallback proposals.
+    out_path = tmp_path / "props.jsonl"
+    fb_out.write(out_path)
+    loaded = idm.VideoProposals.read(out_path)
+    assert len(loaded.proposals) == 4 and len(loaded.abstentions) == 4
+    assert all(p.provenance == "prior_fallback" for p in loaded.proposals)
