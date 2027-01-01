@@ -948,7 +948,7 @@ def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for contour in contours:
             x, y, bw, bh = cv2.boundingRect(contour)
-            if not (8 <= bw <= 26 and 4 <= bh <= 16 and 1.0 <= bw / bh <= 2.6) or _in_hud(x + bw / 2, y + bh / 2):
+            if not (7 <= bw <= 26 and 4 <= bh <= 16) or _in_hud(x + bw / 2, y + bh / 2):
                 continue
             blob = mask[y : y + bh, x : x + bw] > 0
             if blob.sum() < 22:
@@ -961,13 +961,15 @@ def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape
             cx = x + bw / 2
             port = _is_port_tag(mask, x, y, bw, bh)
             if not port:
+                if not (8 <= bw <= 26 and 1.0 <= bw / bh <= 2.6):
+                    continue
                 # Blue scenery/crystals are paler cyan (H~102-104, S~135-165) than real P2 blue (H~104-108, S~185-215).
                 if side == "right":
                     tri_hsv = hsv[y : y + bh, x : x + bw][blob]
                     if float(np.median(tri_hsv[:, 0])) < 104.0 or float(np.median(tri_hsv[:, 1])) < 170.0:
                         continue
-                # A real name-tag triangle sits isolated beside its flanks and below its dark bar
-                # (never check far below the tip, where a same-colour fighter head/body starts).
+                # A real name-tag triangle sits isolated beside its flanks (never check directly above,
+                # where partially-obscured P1/P2 port letters share the same mask, nor below the tip).
                 oy0, oy1 = max(0, y - 4), min(h, y + bh + 2)
                 ox0, ox1 = max(0, x - 12), min(w, x + bw + 12)
                 iy0, iy1 = max(oy0, y - 2), min(oy1, y + bh + 2)
@@ -975,10 +977,6 @@ def detect_tags(picture: np.ndarray, hsv: np.ndarray | None = None, *, min_shape
                 inner = int((mask[iy0:iy1, ix0:ix1] > 0).sum())
                 surr = int((mask[oy0:oy1, ox0:ox1] > 0).sum()) - inner
                 if surr >= 18 and surr > 0.35 * max(inner, 1):
-                    continue
-                by0, by1 = max(0, y + bh - 35), max(0, y + bh - 14)
-                bx0, bx1 = max(0, int(cx) - 24), min(w, int(cx) + 25)
-                if by1 > by0 and bx1 > bx0 and float((mask[by0:by1, bx0:bx1] > 0).mean()) > 0.12:
                     continue
             label = 1.0 if port else _label_score(picture, cx, y + bh)
             if shape < min_shape and label < 0.5:
