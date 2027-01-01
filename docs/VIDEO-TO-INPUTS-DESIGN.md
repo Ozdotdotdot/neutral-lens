@@ -524,6 +524,32 @@ Tuned strictly on development stretches A–C and synthetic unit tests, then fro
 - **Jump guard**: zero false positives across A, B, C, and D (239/239 frames kept). On E it masked 52/58 corrupted frames after the stage-lock snap, dropping kept-frame reader error from 102.8 to 5.1 units and avoiding 100k wasted search steps (leaving E as an honest open-loop rollout after frame 12 rather than chasing a 125-unit phantom teleport).
 - **Stick tie-breaking**: on A–C, mean error dropped 4.0 to 2.9 (stretch C fell from 4.3 to 2.0, beating doing nothing at 3.4), unresolved fell 54% to 39%, state accuracy rose 0.800 to 0.897, and stick-9 recovered 0.412 to 0.433. On fresh D, stick-9 surged 0.408 to 0.571, `lx` MAE dropped 0.274 to 0.166, and all-five-buttons rose 0.531 to 0.633, with mean distance trading 2.7 to 3.6 (still below v1's 3.9).
 
+## Fourth pilot: two-fighter interactive closed loop in the real engine
+
+Both fighters reconstructed **simultaneously** (`seats=(0, 1)`) in the real Rust engine across three 120-frame stretches of one real match (`720` fighter-frames pooled: neutral spacing, a close-quarters combo/hit exchange, and a low-coverage stress stretch; development data, not a sealed test).
+
+Three targeted upgrades landed from this pilot:
+
+- **`Tolerance(damage_integer_floor=True)`**: video HUD damage readers emit floored integers (`134.83 -> 134`). Measuring continuous distance to `[obs, obs + 1)` eliminates permanent sub-1% neutral discrepancies while keeping `>= 1%` hit detection intact.
+- **Proximity-gated two-fighter cross-seat edits (`cross_seat_proximity=25.0`) + zero-improvement guard**: enables opponent-seat retries during close-quarters exchanges even before damage diverges, while requiring pure opponent-seat edits to strictly reduce the failing seat's own residual rather than winning on prior cost alone.
+- **Pure Python/NumPy `mgpt_backend.py` + `held_inputs` pre-start**: deferred OpenCV imports allow running inside `cv2`-free engine virtual environments, and `place_fighters(..., held_inputs=...)` seeds `prev_pad` edge-trigger memory before frame 0.
+
+| Pooled (both seats, 720 fighter-frames) | Open loop | No input | Default tol (`dmg=0.15`) | Floor HUD (`prox=None`) | **Floor HUD + guarded `prox=25`** |
+|---|---:|---:|---:|---:|---:|
+| Distance, mean (stage units) | 21.30 | 14.02 | 9.74 | 9.13 | **9.12** |
+| Distance, p95 | 57.80 | 39.65 | 35.70 | **28.41** | 29.92 |
+| Damage MAE (%) | 2.83 | 2.65 | 2.65 | **2.42** | **2.42** |
+| State accuracy | 0.701 | 0.744 | **0.803** | 0.756 | 0.753 |
+| Stick 9-way accuracy | 0.342 | 0.482 | **0.525** | 0.493 | 0.479 |
+| All five buttons right | 0.653 | 0.662 | **0.671** | 0.632 | 0.636 |
+| Unresolved frames | — | — | 71.5% | **51.7%** | 57.9% |
+| Engine steps | 360 | 360 | 518,524 | 401,596 | **360,963** |
+| Search, seconds | 26.1 | 23.4 | 78.1 | 74.8 | **35.4** |
+
+- **Neutral stretch:** bit-exact two-fighter oracle floor (`0.00 / 0.00` MAE/p95 on both fighters); guarded `analog_guided()` dropped pooled neutral error to **`5.96`** stage units (`90.0%` state, `74.6%` all-5-buttons) in `12.0 s`.
+- **Close-quarters combo stretch:** closed loop cut position error `4–5.5×` vs open loop (`6.30` and `3.05` stage units at `dmg=0.15`; `5.88` and `5.64` with `floor=True`), and recovered partial damage (`Dmg MAE 2.29 -> 1.61`). A late bury hit at frame 100 was unrecoverable only because the 120-frame window ended before the HUD shook out of hit-flash.
+- **Snapshot memory:** pooling full `MatchEnv` instances uses `~7.2 MiB` per snapshot; capping `max_lookback_frames=28` keeps peak RSS at `518–1,311 MiB` (moving `_Pool` to `mgpt_py.Snapshot` once exposed on `MatchEnv` will reduce this ~220×).
+
 ## Limits
 
 - **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.

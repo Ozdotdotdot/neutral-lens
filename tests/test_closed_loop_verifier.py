@@ -1067,6 +1067,19 @@ def test_zero_improvement_cross_seat_edit_cannot_win_passes_or_tie_break() -> No
     )
     assert not run.passes(w, noop_cross, root)
 
+    # Even if a pure cross-seat edit lowers the *other* seat's residual slightly, leaving w.who's own
+    # residual unchanged must still be rejected by passes().
+    other_only_better = clv._Node(
+        (clv.Edit("rest", 1, w.lo, w.at, "neutral", release=clv.BUTTONS),),
+        base,
+        0.0,
+        frames=list(root.frames),
+        seen=[max(0.0, s - 0.5) for s in root.seen],
+        flags=list(root.flags),
+    )
+    assert other_only_better.residual < root.residual
+    assert not run.passes(w, other_only_better, root)
+
     # Full search must not accept a zero-improvement cross-seat 'rest' edit on seat 1.
     out = run.search(w)
     if out.best.edits:

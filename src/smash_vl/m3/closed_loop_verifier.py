@@ -891,10 +891,22 @@ class _Run:
         """
         if node.residual > root.residual:
             return False
-        if node.residual >= root.residual - 1e-6:
-            if node.flags == root.flags:
-                return False
-            if node.edits and all(e.seat != w.who for e in node.edits):
+        if node.residual >= root.residual - 1e-6 and node.flags == root.flags:
+            return False
+        if node.edits and all(e.seat != w.who for e in node.edits):
+            # A pure opponent-seat edit must actually improve the failing seat's own residual,
+            # not merely lower the opponent's residual while leaving `w.who` unchanged.
+            own_now = sum(
+                _residual(self.seen[w.who].get(f), node.frames[f - w.lo].fighters[w.who], self.config)[0]
+                for f in range(w.lo, w.hi + 1)
+                if f not in self.unresolved[w.who]
+            )
+            own_root = sum(
+                _residual(self.seen[w.who].get(f), root.frames[f - w.lo].fighters[w.who], self.config)[0]
+                for f in range(w.lo, w.hi + 1)
+                if f not in self.unresolved[w.who]
+            )
+            if own_now >= own_root - 1e-6:
                 return False
         for who in range(len(self.seats)):
             now, then = (
