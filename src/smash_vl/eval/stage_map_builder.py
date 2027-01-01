@@ -255,7 +255,9 @@ def find_tracks(frames: Sequence[Keyframe], cameras: np.ndarray, focal: float, c
         if trusted:
             return found[epipolar_px(cameras[i], cameras[j], a, b, focal) < config.inlier_px]
         _, good = cv2.findFundamentalMat(np.float32(a), np.float32(b), cv2.FM_RANSAC, 2.0, 0.999)
-        return found[:0] if good is None else found[good.ravel() > 0]
+        fm_ok = np.zeros(len(found), bool) if good is None else (good.ravel() > 0)
+        epi_ok = epipolar_px(cameras[i], cameras[j], a, b, focal) < 20.0
+        return found[fm_ok | epi_ok]
 
     pairs = similar_views(cameras, frames, config.neighbours)
     with ThreadPoolExecutor(config.workers) as pool:
@@ -320,7 +322,15 @@ def tag_errors(solution: Solution, frames: Sequence[Keyframe]) -> tuple[np.ndarr
 
 
 def bundle_adjust(
-    solution: Solution, frames: Sequence[Keyframe], tracks: Tracks, *, tag_weight: float = 0.3, scale_px: float = 1.5, rounds: int = 25
+    solution: Solution,
+    frames: Sequence[Keyframe],
+    tracks: Tracks,
+    *,
+    tag_weight: float = 0.3,
+    scale_px: float = 1.5,
+    rounds: int = 25,
+    fix_focal: bool = False,
+    focal_bounds: tuple[float, float] = (700.0, 2400.0),
 ) -> Solution:
     """Move cameras, points, focal length, and tag heights until all sightings and tags fit best.
 
@@ -337,6 +347,7 @@ def bundle_adjust(
     of_camera = [np.flatnonzero(f == i) for i in range(n)]
     tag_columns = np.c_[6 * at[:, None] + np.arange(6), np.full(len(at), 6 * n), 6 * n + 1 + who]
     stiff = np.array([2e3, 2e3])
+    lo_f, hi_f = focal_bounds
 
     def off(cams: np.ndarray, pts: np.ndarray, focal: float, high: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         lifted = world + np.c_[np.zeros(len(at)), high[who], np.zeros(len(at))]
@@ -354,11 +365,11 @@ def bundle_adjust(
     def slopes(cams: np.ndarray, pts: np.ndarray, focal: float) -> tuple[np.ndarray, np.ndarray]:
         """Derivatives by camera and focal length `(k, 2, 7)`, and by the point `(k, 2, 3)`."""
         out = [(project(cams + d, pts, focal) - project(cams - d, pts, focal)) / (2 * s) for s, d in zip(_STEPS, np.diag(_STEPS))]
-        out.append((project(cams, pts, focal + 0.1) - project(cams, pts, focal - 0.1)) / 0.2)
+        out.append(np.zeros_like(out[0]) if fix_focal else (project(cams, pts, focal + 0.1) - project(cams, pts, focal - 0.1)) / 0.2)
         by_point = [(project(cams, pts + d, focal) - project(cams, pts - d, focal)) / 2e-3 for d in np.eye(3) * 1e-3]
         return np.nan_to_num(np.stack(out, axis=-1)), np.nan_to_num(np.stack(by_point, axis=-1))
 
-    cams, pts, focal = solution.cameras.copy(), solution.points[used].copy(), solution.focal
+    cams, pts, focal = solution.cameras.copy(), solution.points[used].copy(), float(np.clip(solution.focal, lo_f, hi_f))
     high = np.array([solution.heights[k] for k in names], float)
     r = off(cams, pts, focal, high)
     value, damp = cost(r), 1e-3
@@ -379,6 +390,8 @@ def bundle_adjust(
             i = 6 * np.arange(n) + column
             normal[i, i] += stiff[k] ** 2
             slope[i] += r[2][:, k] * stiff[k]
+        if fix_focal:
+            normal[6 * n, 6 * n] += 1e12
         own, own_slope = np.zeros((m, 3, 3)), np.zeros((m, 3))
         np.add.at(own, q, np.einsum("nij,nik,n->njk", by_point, by_point, w))
         np.add.at(own_slope, q, np.einsum("nij,ni,n->nj", by_point, r[0], w))
@@ -394,7 +407,8 @@ def bundle_adjust(
             left -= carried.transpose(1, 0, 2).reshape(size, -1) @ cross.transpose(1, 0, 2).reshape(size, -1).T
             step = -np.linalg.solve(left, slope - np.einsum("pdi,pi->d", carried, own_slope))
             moved = -np.einsum("pij,pj->pi", inverse, own_slope + np.einsum("pdi,d->pi", cross, step))
-            new = cams + step[: 6 * n].reshape(n, 6), pts + moved, focal + float(step[6 * n]), high + step[6 * n + 1 :]
+            next_focal = focal if fix_focal else float(np.clip(focal + float(step[6 * n]), lo_f, hi_f))
+            new = cams + step[: 6 * n].reshape(n, 6), pts + moved, next_focal, high + step[6 * n + 1 :]
             fresh = off(*new)
             if cost(fresh) < value:
                 better = True
@@ -445,7 +459,12 @@ def find_deck(points: np.ndarray, config: BuildConfig = BuildConfig(), *, reach:
             inside = np.abs(near[:, 1] - np.c_[np.ones(len(near)), near[:, [0, 2]]] @ plane) < w
             if inside.sum() < 12:
                 break
-            plane = np.linalg.lstsq(np.c_[np.ones(inside.sum()), near[inside][:, [0, 2]]], near[inside, 1], rcond=None)[0]
+            pts_in = near[inside]
+            if pts_in[:, 2].std() < 1.0:
+                line = np.linalg.lstsq(np.c_[np.ones(len(pts_in)), pts_in[:, 0]], pts_in[:, 1], rcond=None)[0]
+                plane = np.array([line[0], line[1], 0.0])
+            else:
+                plane = np.linalg.lstsq(np.c_[np.ones(len(pts_in)), pts_in[:, [0, 2]]], pts_in[:, 1], rcond=None)[0]
         else:
             away = near[:, 1] - np.c_[np.ones(len(near)), near[:, [0, 2]]] @ plane
             inside = np.abs(away) < width
@@ -463,6 +482,7 @@ def align_world(
 
     Tags alone cannot tell a high stage from a high tag. The deck can: fighters stand on it at y = 0.
     """
+    solution = _fit_tags(solution, frames)
     deck = None
     for _ in range(rounds):
         deck = find_deck(solution.points, config)
@@ -666,8 +686,13 @@ def _adjust(
     solution: Solution, frames: Sequence[Keyframe], tracks: Tracks, limits: Sequence[float], config: BuildConfig, tag_weight: float
 ) -> Solution:
     """Adjust on the sightings within each limit in turn, and triangulate all points anew after each."""
+    low, high = np.array(config.box, float).T
     for limit in limits:
         good = errors(solution.cameras, solution.points, solution.focal, tracks) < limit
+        with np.errstate(invalid="ignore"):
+            in_box = ((solution.points >= low * 1.2) & (solution.points <= high * 1.2)).all(axis=1)
+        if (good & in_box[tracks.point]).sum() >= 200:
+            good &= in_box[tracks.point]
         views = np.bincount(tracks.point[good], minlength=tracks.count)
         # Long tracks tie the cameras together best, and a few thousand sightings are plenty.
         busy = np.argsort(-views, kind="stable")[: config.adjust_points]
@@ -676,7 +701,7 @@ def _adjust(
         good &= chosen[tracks.point]
         if good.sum() < 100:
             raise ValueError(f"only {int(good.sum())} sightings agree within {limit:g} px: the first cameras are too far off")
-        solution = bundle_adjust(solution, frames, tracks.only(good), tag_weight=tag_weight)
+        solution = bundle_adjust(solution, frames, tracks.only(good), tag_weight=tag_weight, fix_focal=(limit >= 15.0))
         solution.points = triangulate_robust(solution.cameras, solution.focal, tracks, max(config.inlier_px, limit / 4))
     return solution
 

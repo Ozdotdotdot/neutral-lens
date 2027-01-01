@@ -181,6 +181,58 @@ def test_no_deck_is_an_error_not_a_guess():
         sb.find_deck(rng.uniform((-80, 30, -40), (80, 90, 40), (300, 3)))
 
 
+def test_find_deck_handles_flat_two_dimensional_stage():
+    """A flat 2D stage has near-zero z spread; fitting slope_z must not blow up the tilt."""
+    rng = np.random.default_rng(12)
+    deck = np.c_[rng.uniform(-70, 70, 120), rng.normal(2.5, 0.12, 120), rng.normal(0.5, 0.08, 120)]
+    rest = np.c_[rng.uniform(-70, 70, 80), rng.uniform(15, 40, 80), rng.normal(0.5, 0.08, 80)]
+    found = sb.find_deck(np.r_[deck, rest])
+    assert abs(found.height - 2.5) < 0.2 and found.slope_z == 0.0 and abs(found.slope_x) < 0.02 and found.points >= 100
+
+
+def test_bundle_adjustment_respects_fix_focal_and_focal_bounds():
+    rng = np.random.default_rng(13)
+    points, cameras = make_stage(rng, 120), make_cameras(rng, 10)
+    frames, _ = make_frames(rng, cameras, points)
+    frame, point = (g.ravel() for g in np.meshgrid(np.arange(10), np.arange(120), indexing="ij"))
+    tracks = sb.Tracks(frame, point, point, sb.project(cameras[frame], points[point], FOCAL) + rng.normal(0, 0.3, (1200, 2)), 120)
+    off = cameras + rng.normal(0, 1, cameras.shape) * (0.01, 1.0, 1.0, 3, 0, 0)
+    start = sb.Solution(off, sb.triangulate(off, 1300.0, tracks), 1300.0, {"a": 16.0, "b": 16.0})
+    fixed = sb.bundle_adjust(start, frames, tracks, fix_focal=True, rounds=15)
+    assert fixed.focal == 1300.0
+    bounded = sb.bundle_adjust(start, frames, tracks, focal_bounds=(1250.0, 1320.0), rounds=15)
+    assert 1250.0 <= bounded.focal <= 1320.0
+
+
+def test_build_survives_dominant_moving_far_background():
+    """A large distant background that oscillates vertically must not hijack pass-1 matching or BA."""
+    rng = np.random.default_rng(14)
+    points, cameras = make_stage(rng, 180), make_cameras(rng, 28)
+    n_bg = 400
+    looks = rng.uniform(0, 160, (len(points) + n_bg, 128))
+    wall = np.c_[rng.uniform(-400, 400, n_bg), rng.uniform(-100, 250, n_bg), np.full(n_bg, -600.0)]
+    frames = []
+    for i, camera in enumerate(cameras):
+        t = 4.0 * i
+        # Far background oscillates vertically while the stage stays rigid.
+        dy_bg = 80.0 * np.sin(0.5 * i)
+        there = np.r_[points, wall + (0.0, dy_bg, 0.0)]
+        pixels = sb.project(np.repeat(camera[None], len(there), axis=0), there, FOCAL) + rng.normal(0, 0.3, (len(there), 2))
+        seen = np.flatnonzero(((pixels > 0) & (pixels < (1280, 720))).all(axis=1) & (rng.random(len(there)) < 0.85))
+        look = looks[seen] + rng.normal(0, 5, (len(seen), 128))
+        tags = []
+        for name, x in (("a", rng.uniform(-75, -20)), ("b", rng.uniform(20, 75))):
+            y = rng.choice([0.0, rng.uniform(0, 40)])
+            u, v = sb.project(camera[None], np.array([[x, y + HEIGHTS[name], 0.0]]), FOCAL)[0]
+            tags.append(sb.TagFix(name, x, y, u + rng.normal(0, 1.5), v + rng.normal(0, 3)))
+        frames.append(sb.Keyframe(pixels[seen], np.clip(look, 0, 255).astype(np.uint8), tuple(tags), f"m{i % 2}", t))
+    stage, report = sb.build_stage_map(frames, sb.BuildConfig(neighbours=8))
+    assert report.deck is not None and report.points >= 80 and report.tag_dx_median_px < 4.0
+    unit = sb._unit(stage.descriptors)
+    bg_hits = (unit @ sb._unit(looks[len(points) :]).T).max(axis=1) > 0.95
+    assert bg_hits.mean() < 0.02
+
+
 # --------------------------------------------------------------------------- the map
 
 
