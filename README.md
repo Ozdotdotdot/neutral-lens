@@ -21,8 +21,14 @@ Given ordinary gameplay video—either **clean direct-capture / tournament VODs*
   - Unseen webcam timer (`card-000249`): **97.2% coverage, 0 wrong**.
 - **Grounded coaching & dataset scale** ([docs/DATASET-V1.md](docs/DATASET-V1.md), [docs/M4-COACHING-V1.md](docs/M4-COACHING-V1.md)):
   - Resumable streaming ingestion (~150 MB peak RAM) segments BO3/BO5 sets, filters instant replays, and cites every KO, unanswered damage run (`>=30%`), and comeback by on-screen match clock (`G1 6:24 [video 2:47.4, 3:00.2]`).
-- **M3 fighter tracking & ledge departures (active research)** ([docs/M3-TRACKING-DESIGN.md](docs/M3-TRACKING-DESIGN.md), [docs/M3-LEARNED-PIPELINE.md](docs/M3-LEARNED-PIPELINE.md)):
-  - 100% MIT/BSD-compatible decoupled `MobileNetV3-Small` CenterNet → ONNX → `cv2.dnn` hybrid tracker (~23 ms/frame on CPU, zero AGPL dependencies).
+- **M3 fighter/stage tracking & ledge departures** ([docs/M3-TRACKING-DESIGN.md](docs/M3-TRACKING-DESIGN.md), [docs/M3-LEARNED-PIPELINE.md](docs/M3-LEARNED-PIPELINE.md)):
+  - 100% MIT/BSD-compatible decoupled `MobileNetV3-Small` CenterNet → ONNX → `cv2.dnn` hybrid tracker with joint two-fighter `NameFilter`, single-ledge + deck-flow stage persistence, HUD-panel colour polarity auto-calibration, and `P1`/`P2` port-tag reading.
+  - On 4 unseen human `0x15b` matches (strictly video-only at inference, zero telemetry): **`95.9%` stage lock**, **`79.9%` fighter coverage** (`1.69%` ID swaps), and **`24 / 25` (`96%`) ledge-departure recall / `89%` precision (`F1 = 0.923`, `0.75` FP/game, `0` wrong side)**.
+- **Pillar 1 — Citation-backed AI coaching (`src/smash_vl/coach/`)** ([docs/M4-COACHING-V1.md](docs/M4-COACHING-V1.md)):
+  - Summarizes stock losses, unanswered damage runs (`>=30%`), comebacks, ledge habits, **stage-control zone shares, corner/offstage pressure stretches, and spatial stock-loss situations**, citing every claim on the on-screen match clock (`G1 6:24 [video 2:47.4, 3:00.2]`) with explicit low-coverage honesty gates.
+- **Pillar 2 — Video-to-inputs inverse dynamics & closed-loop verifier (`src/smash_vl/m3/`)** ([docs/VIDEO-TO-INPUTS-DESIGN.md](docs/VIDEO-TO-INPUTS-DESIGN.md)):
+  - Temporal inverse-dynamics proposal network (`causal`, `offline_bidir`, and `+133 ms` `offline_vod` windows, strictly masking unstored inputs) achieving **`80.9%` end-to-end video-only proposal coverage** and beating overall priors on coarse state (`61.6%` vs `44.8%`), 9-way stick (`35.9%` vs `26.5%`), and top-1 input (`25.4%` vs `18.5%`) even when silent frames count as wrong.
+  - Engine-agnostic **closed-loop verifier & retry reconstructor** (`closed_loop_verifier.py`, `SimulatorBackend` 3-method protocol ready for deterministic game engines): cuts trajectory error `25–32×` and lifts jump recovery from `3% → 92%` on noisy proposals with 50% missing video frames in synthetic platform-fighter benchmarks.
 
 ## Design Principles
 
@@ -32,7 +38,7 @@ Given ordinary gameplay video—either **clean direct-capture / tournament VODs*
    - `--crop x,y,w,h` (or automatic `neutral-lens localize`): gameplay sub-rectangle inside a tournament overlay
    - `--corners corners.txt`: 4-point perspective warp for oblique Switch webcam footage
 3. **Explicit uncertainty and causality.** Every observation emits `(frame, picture_id, t, seen_since, decided_t, screen_side, field, value, confidence, status, why, model_version)` with first-class `blank` vs. `unknown` states and duplicate-frame immunity.
-4. **No game assets or private footage in Git.** All 660+ automated tests run on synthetic OpenCV-drawn frames; videos, trained weights, and private datasets live in gitignored `data/`.
+4. **No game assets or private footage in Git.** All 990+ automated tests run on synthetic OpenCV-drawn frames and synthetic physics fixtures; videos, trained weights, stage maps, and private datasets live outside Git.
 
 ## Quickstart
 
@@ -77,8 +83,9 @@ uv run python -m smash_vl.eval.review_clips \
 - [docs/M3-TRACKING-DESIGN.md](docs/M3-TRACKING-DESIGN.md), [docs/M3-LEARNED-PIPELINE.md](docs/M3-LEARNED-PIPELINE.md) & [docs/PAIRED-INGEST-PILOT.md](docs/PAIRED-INGEST-PILOT.md) — Fighter/stage tracking, MIT/BSD learned detector, and paired-data ingest pilot.
 - [docs/CAPTURE-CARD-PREFLIGHT.md](docs/CAPTURE-CARD-PREFLIGHT.md) — Capture-card settings, go/no-go gates, and the telemetry-to-pixel staging audit.
 - [docs/RENDER-PREFLIGHT.md](docs/RENDER-PREFLIGHT.md) — The same gates on five human matches as recompiled renders. Kept apart from HDMI validation.
+- [docs/VIDEO-TO-INPUTS-DESIGN.md](docs/VIDEO-TO-INPUTS-DESIGN.md) — Pillar 2 inverse-dynamics proposal architecture, masking semantics, and closed-loop verification design.
 - `src/smash_vl/readers/` — Causal video-only `localize`, `timer`, `damage`, `stocks`, `stock_loss`, `tracking`, `ledge`, and `learned_tracking` readers.
 - `src/smash_vl/dataset/` — Multi-game BO3/BO5 segmenter (`segment.py`) and resumable streaming dataset builder (`builder.py`).
-- `src/smash_vl/coach/` — Citation-backed coaching analytics (`analytics.py`) and Markdown/JSON report formatters (`report.py`).
-- `src/smash_vl/m3/` — Decoupled pseudo-label exporter (`pseudo_label.py`), PyTorch/ONNX CenterNet trainer (`train_detector.py`), and M3 eval harness (`eval_m3.py`).
-- `src/smash_vl/eval/` — Truth loaders, timer/damage/KO metrics, live HTTP review sheets (`review_clips.py`), event/non-event audit sampler (`audit_sampler.py`), and paired telemetry ingest (`paired_ingest.py`).
+- `src/smash_vl/coach/` — Citation-backed coaching analytics (`analytics.py`), stage-control & spatial KO attribution (`stage_control.py`), and Markdown/HTML/JSON formatters (`report.py`).
+- `src/smash_vl/m3/` — Decoupled pseudo-label exporter (`pseudo_label.py`), PyTorch/ONNX CenterNet trainer (`train_detector.py`), inverse-dynamics proposals (`inverse_dynamics.py`), closed-loop verifier (`closed_loop_verifier.py`), and M3 eval harness (`eval_m3.py`).
+- `src/smash_vl/eval/` — Truth loaders, timer/damage/KO metrics, live HTTP review sheets (`review_clips.py`), event/non-event audit sampler (`audit_sampler.py`), paired telemetry ingest (`paired_ingest.py`), 3D `StageMap` camera/builder (`stage_camera.py`, `stage_map_builder.py`), and capture preflight (`capture_preflight.py`).
