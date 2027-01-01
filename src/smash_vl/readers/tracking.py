@@ -977,8 +977,12 @@ def detect_bubbles(
     radii: tuple[int, int] = (34, 58),
     reach: int = 112,
     min_cover: float = 0.6,
+    ignore: Iterable[tuple[float, float, float]] = (),
 ) -> list[MarkerDetection]:
-    """Coloured rings near the picture border: a fighter shown in the off-screen bubble."""
+    """Coloured rings near the picture border: a fighter shown in the off-screen bubble.
+
+    At most one per side. Nothing inside the discs `ignore`, each `x, y, radius`, counts.
+    """
     width, height = SCREEN
     hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV) if hsv is None else hsv
     out: list[MarkerDetection] = []
@@ -987,6 +991,8 @@ def detect_bubbles(
         mask = _colour_mask(hsv, RING_HSV[side])
         band = reach + radii[1]
         mask[band : height - band, band : width - band] = 0
+        for x, y, radius in ignore:
+            cv2.circle(mask, (round(x), round(y)), round(radius), 0, -1)
         # A ring is thin. Water, icons and digits are not: drop everything a 7x7 square fits in.
         solid = cv2.dilate(cv2.erode(mask, np.ones((7, 7), np.uint8)), np.ones((11, 11), np.uint8))
         mask[solid > 0] = 0
@@ -1030,6 +1036,118 @@ def detect_bubbles(
             continue  # Coloured all over: water or scenery, not a ring around a portrait.
         out.append(MarkerDetection(x, y, side, "bubble", cover, 0.0, 2 * radius))
     return out
+
+
+@dataclass(slots=True)
+class _Place:
+    """Where a ring has been seen in the picture, whatever the camera did."""
+
+    x: float
+    y: float
+    size: float
+    last_t: float
+    still_t: float | None = None  # when its pixels were last found unchanged
+    still_s: float = 0.0  # for how long in all they were seen unchanged
+    since: float = 0.0  # start of the present unbroken stay, changing inside or not
+
+
+class OverlayGuard:
+    """Tells the magnifying bubble from round artwork of the broadcast, such as the logo of an event.
+
+    Both are rings of a player's colour near the border. But the bubble shows a living fighter and
+    follows it, while a logo keeps its very pixels as the game moves on around it. So a ring is
+    dropped when its whole disc is the same as `LOOK_BACK_S` before. That needs no warm-up: a
+    bubble that has just opened differs from what was there before, and a logo does not.
+
+    - A new picture of the encoder (a keyframe) redraws the logo a little. A place found still is
+      therefore distrusted for `DISTRUST_S` more.
+    - A place seen still for `LEARN_S` in all, or a ring that has not moved for as long in one go,
+      whatever it shows, is an overlay for the rest of the video. Its disc is then left out of the
+      search, so that it cannot hide a real bubble of the same colour either.
+    - While the whole picture stands still, nothing can be told. Then only a bubble that was alive
+      just before goes on.
+    """
+
+    LOOK_BACK_S = 0.06
+    STILL = 3.0  # mean change of the disc, of 255. Logos: 0.5 or less in 95% of pictures; real bubbles: 22 and more
+    SCENE = 0.01  # least share of the picture that must have changed for stillness to mean anything
+    DISTRUST_S = 0.5
+    LEARN_S = 2.5
+    SAME_PX = 12.0  # a logo with two rings is measured now by one, now by the other
+    FIXED_PX = 4.0
+    GAP_S = 0.25
+
+    def __init__(self) -> None:
+        self.overlays: list[tuple[float, float, float]] = []  # learned discs: x, y, radius
+        self._places: list[_Place] = []
+        self._past: deque[tuple[float, np.ndarray]] = deque()
+        self._alive: dict[Side, tuple[float, float, float]] = {}  # t, x, y of the last living bubble
+
+    def find(self, t: float, picture: np.ndarray, hsv: np.ndarray, sides: Iterable[Side]) -> list[MarkerDetection]:
+        """The living bubbles of these sides. Call it for every picture, also with no side to look for."""
+        while len(self._past) > 1 and t - self._past[1][0] >= self.LOOK_BACK_S - 1e-3:
+            self._past.popleft()
+        before = self._past[0][1] if self._past and t - self._past[0][0] >= self.LOOK_BACK_S - 1e-3 else None
+        self._places = [p for p in self._places if p.still_s > 0 or t - p.last_t <= self.DISTRUST_S]
+        out = []
+        for side in sides:
+            skip = list(self.overlays)
+            for _ in range(3):  # Artwork must not hide a bubble elsewhere.
+                found = detect_bubbles(picture, hsv, sides=(side,), ignore=skip)
+                if not found:
+                    break
+                if self._is_alive(t, picture, before, found[0]):
+                    out += found
+                    break
+                skip.append((found[0].x, found[0].y, found[0].size / 2 + 6))
+        self._past.append((t, picture))
+        return out
+
+    def _is_alive(self, t: float, picture: np.ndarray, before: np.ndarray | None, d: MarkerDetection) -> bool:
+        still = None if before is None else self._still(picture, before, d)
+        if still is None:
+            seen_t, x, y = self._alive.get(d.side, (-math.inf, 0.0, 0.0))
+            return t - seen_t <= self.DISTRUST_S and math.dist((x, y), (d.x, d.y)) <= d.size
+        place = self._note(t, d, still)
+        if max(place.still_s, t - place.since) >= self.LEARN_S:
+            self.overlays.append((place.x, place.y, place.size / 2 + 6))
+            self._places.remove(place)
+            return False
+        if still or (place.still_t is not None and t - place.still_t <= self.DISTRUST_S):
+            return False
+        self._alive[d.side] = (t, d.x, d.y)
+        return True
+
+    def _note(self, t: float, d: MarkerDetection, still: bool) -> _Place:
+        """Remember the ring, and how long it has been where it is."""
+        at = (d.x, d.y)
+        place = min(self._places, key=lambda p: math.dist((p.x, p.y), at), default=None)
+        if place is None or math.dist((place.x, place.y), at) > self.SAME_PX:
+            place = _Place(d.x, d.y, d.size, t, since=t)
+            self._places.append(place)
+        if t - place.last_t > self.GAP_S or math.dist((place.x, place.y), at) > self.FIXED_PX:
+            place.since = t
+            place.x, place.y = at
+        if still:
+            if place.still_t is not None and t - place.still_t <= self.GAP_S:
+                place.still_s += t - place.still_t
+            place.still_t = t
+        place.last_t, place.size = t, max(place.size, d.size)
+        return place
+
+    def _still(self, picture: np.ndarray, before: np.ndarray, d: MarkerDetection) -> bool | None:
+        """Is the disc what it was, although the game moved? `None` if the game stood still too."""
+        r = d.size / 2
+        x0, x1 = (int(np.clip(v, 0, SCREEN[0])) for v in (d.x - r, d.x + r + 1))
+        y0, y1 = (int(np.clip(v, 0, SCREEN[1])) for v in (d.y - r, d.y + r + 1))
+        box = np.s_[y0:y1, x0:x1]
+        yy, xx = np.mgrid[box]
+        disc = (xx - d.x) ** 2 + (yy - d.y) ** 2 <= r**2  # with the ring, which tells when it moves
+        if not disc.any() or cv2.absdiff(picture[box], before[box]).max(axis=2)[disc].mean() > self.STILL:
+            return False
+        small = [cv2.resize(p, (160, 90), interpolation=cv2.INTER_AREA) for p in (picture, before)]
+        moved = float((cv2.absdiff(*small).max(axis=2) > 16).mean())
+        return True if moved >= self.SCENE else None
 
 
 # -------------------------------------------------------------------------- tracking
@@ -1270,14 +1388,18 @@ class FighterTracker:
         self.markers: list[MarkerDetection] = []  # all that was found in the last picture, accepted or not
         self._tracks: dict[Side, _Track] = {side: _Track() for side in SIDES}
         self._stage: StageGeometry | None = None
+        self._overlays = OverlayGuard()
 
-    def detect(self, picture: np.ndarray) -> list[MarkerDetection]:
+    def detect(self, picture: np.ndarray, t: float | None = None) -> list[MarkerDetection]:
+        """The markers in one picture. With its time `t`, rings that are artwork are left out (`OverlayGuard`)."""
         hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV)
         found = self._without_look_alikes(detect_tags(picture, hsv))
         if self.find_bubbles:
             named = {d.side for d in found if d.label >= self.min_label}
             missing = [side for side in SIDES if side not in named]
-            if missing:
+            if t is not None:
+                found += self._overlays.find(t, picture, hsv, missing)
+            elif missing:
                 found += detect_bubbles(picture, hsv, sides=missing)
         return found
 
@@ -1329,7 +1451,7 @@ class FighterTracker:
         if found is None:
             if self.read_hud_sides:
                 self._read_hud(picture)
-            found = self.detect(picture)
+            found = self.detect(picture, t)
             if self.swapped:
                 found = [replace(d, side="right" if d.side == "left" else "left") for d in found]
         self.markers = found

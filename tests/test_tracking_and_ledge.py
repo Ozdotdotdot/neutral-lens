@@ -83,6 +83,24 @@ def draw_bubble(img, x, y, colour, radius=45):
     cv2.circle(img, (x, y), radius, colour, 3)
 
 
+def draw_logo(img, x, y, colour, radius=47):
+    """Round artwork of a broadcast: a ring in a player's colour around a drawing that never changes."""
+    cv2.circle(img, (x, y), radius, (160, 170, 60), -1)
+    cv2.ellipse(img, (x, y), (26, 18), 20, 0, 360, (40, 170, 240), -1)
+    cv2.circle(img, (x - 9, y - 4), 5, (30, 30, 30), -1)
+    cv2.circle(img, (x, y), radius, colour, 3)
+
+
+def draw_living_bubble(img, x, y, colour, n, radius=47):
+    """The magnifying bubble: the scenery behind the fighter, and the fighter, who never stands still."""
+    draw_bubble(img, x, y, colour, radius)
+    inside = np.zeros(img.shape[:2], np.uint8)
+    cv2.circle(inside, (x, y), radius - 3, 255, -1)
+    fighter = img.copy()
+    draw_body(fighter, Camera(0.7, x - 192, y - 108), (0.0, -50.0), LOOKS["left"], n)  # its middle is at (x, y)
+    img[inside > 0] = fighter[inside > 0]
+
+
 def scene(camera, p1=None, p2=None):
     """`p1`, `p2` are world positions of the triangle tips; the first drawn may be covered."""
     img = camera.view()
@@ -196,6 +214,98 @@ def test_offscreen_bubble(colour, side):
     solid = Camera().view()
     cv2.circle(solid, (600, 650), 45, colour, -1)
     assert detect_bubbles(solid) == []
+
+
+def busy(n):
+    """A camera that never rests, and the fighter with the other colour, whose tag is in view."""
+    return Camera(1.0 + 0.1 * np.sin(n / 9), 30 * np.sin(n / 7)), (640 + 200 * np.sin(n / 11), 300.0)
+
+
+def play(length, draw, colour=RED):
+    """Pictures in which one fighter is seen by the tag, and `draw(img, n)` adds the rest."""
+    pictures = []
+    for n in range(length):
+        camera, other = busy(n)
+        img = scene(camera, **{"p2" if colour == RED else "p1": other})
+        draw(img, n)
+        pictures.append(img)
+    return pictures
+
+
+def watch(pictures):
+    """What the fighter tracker alone says of each picture."""
+    tracker = FighterTracker(follow_bodies=False)
+    return [tracker.push(n / FPS, picture) for n, picture in enumerate(pictures)]
+
+
+@pytest.mark.parametrize(
+    ("place", "colour", "side"), [((640, 74), RED, "left"), ((1215, 90), BLUE, "right"), ((70, 640), RED, "left")]
+)
+def test_a_round_logo_is_no_bubble_from_the_first_picture_on(place, colour, side):
+    def logo(img, n):
+        draw_logo(img, *place, colour)
+        if n % 20 >= 10:  # a keyframe of the encoder redraws everything a little
+            box = np.s_[place[1] - 50 : place[1] + 50, place[0] - 50 : place[0] + 50]
+            img[box] = np.clip(img[box].astype(int) + 9, 0, 255)
+
+    pictures = play(100, logo, colour)
+    assert [d.side for d in detect_bubbles(pictures[0], sides=(side,))] == [side]  # it does look like one
+    tracker = FighterTracker()
+    out = track(pictures, fighter_tracker=tracker)
+    assert all(r.value is None for r in out[side])
+    other = out["right" if side == "left" else "left"]
+    assert sum(r.status == "ok" and not r.value["offscreen"] for r in other if r.value) >= 95
+    ((x, y, radius),) = tracker._overlays.overlays  # learned once, for the rest of the video
+    assert np.hypot(x - place[0], y - place[1]) <= 6 and radius >= 47
+
+
+@pytest.mark.parametrize(("colour", "side", "speed"), [(RED, "left", 0), (BLUE, "right", 3)])
+def test_a_living_bubble_is_seen_at_once_even_if_it_hovers(colour, side, speed):
+    def bubble(img, n):
+        if 20 <= n < 65:  # 1.5 s
+            draw_living_bubble(img, 1215, 200 + speed * (n - 20), colour, n)
+
+    tracker = FighterTracker()
+    rows = track(play(75, bubble, colour), fighter_tracker=tracker)[side]
+    assert all(r.value is None for r in rows[:20] + rows[65:])
+    for n, row in enumerate(rows[23:65], 23):  # the fourth picture confirms it, as without the guard
+        assert row.status == "ok" and row.value["offscreen"] is True
+        assert abs(row.value["x"] - 1215) <= 6 and abs(row.value["y"] - 200 - speed * (n - 20)) <= 8
+    assert not tracker._overlays.overlays
+
+
+def test_a_logo_does_not_hide_a_bubble_of_its_colour():
+    def both(img, n):
+        draw_logo(img, 640, 74, RED)
+        if 15 <= n < 40 or n >= 120:  # before the logo is learned, and after
+            draw_living_bubble(img, 60, 250 + 2 * (n % 40), RED, n)
+
+    seen = [out["left"][0] for out in watch(play(140, both))]
+    assert seen[:15] + seen[40:120] == [None] * 95
+    assert all(s and s.offscreen and abs(s.x - 60) <= 6 for s in seen[18:40] + seen[123:])
+
+
+def test_a_ring_that_never_moves_is_an_overlay_whatever_it_shows():
+    def webcam(img, n):
+        if not 120 <= n < 150:  # hidden for a second by the tag of its colour
+            draw_living_bubble(img, 1215, 90, RED, n)
+        else:
+            draw_tag(img, 300 + n, 300, RED, "Ana")
+
+    seen = [n for n, out in enumerate(watch(play(180, webcam))) if out["left"][0] and out["left"][0].offscreen]
+    assert seen and seen[-1] <= 2.5 * FPS + 1
+
+
+def test_stillness_means_nothing_while_the_whole_picture_stands_still():
+    picture = play(1, lambda img, n: draw_living_bubble(img, 1215, 200, RED, 3))[0]
+    before = play(8, lambda img, n: None)
+    guard, said = tracking.OverlayGuard(), []
+    for n, img in enumerate(before + [picture] * 8):
+        said.append(bool(guard.find(n / 15, img, cv2.cvtColor(img, cv2.COLOR_BGR2HSV), ("left",))))
+    assert said == [False] * 8 + [True] * 8 and not guard.overlays  # hitlag: a bubble that was alive goes on
+    guard = tracking.OverlayGuard()
+    for n in range(8):  # but nothing starts from a still picture
+        assert not guard.find(n / 15, picture, cv2.cvtColor(picture, cv2.COLOR_BGR2HSV), ("left",))
 
 
 def test_assignment_is_the_joint_optimum():

@@ -7,7 +7,7 @@ import pathlib
 import cv2
 import numpy as np
 import pytest
-from test_tracking_and_ledge import BLUE, LOOKS, RED, Camera, draw_body, draw_tag, obs, scene, track
+from test_tracking_and_ledge import BLUE, LOOKS, RED, Camera, draw_body, draw_logo, draw_tag, obs, scene, track
 
 from smash_vl.geometry import ScreenGeometry
 from smash_vl.readers import learned_tracking, tracking
@@ -804,6 +804,31 @@ def test_a_fighter_off_the_screen_has_no_body():
         out = film.tracker.push(film.n * DT, picture, LEDGES, found=[bubble, tag((900.0, 300.0), "right")])
         film.n += 1
     assert out["left"][0].offscreen and film.tracker.names.guesses.sighting[0, 0] == -1
+
+
+def test_a_logo_does_not_take_the_body_of_a_hidden_fighter():
+    """A logo read as a bubble said that `left` is off the screen, and its body went to `right`."""
+
+    def pictures(n):
+        camera = Camera(1.0, 25 * math.sin(n / 5))
+        img = camera.view()
+        places = {"left": camera(500.0 + 3 * n, 320.0), "right": camera(800.0, 320.0)}
+        for side, x in (("left", 500.0 + 3 * n), ("right", 800.0)):
+            draw_body(img, camera, (x, 320.0), LOOKS[side], n)
+        if n < 12:
+            draw_tag(img, *places["left"], RED, "Ana")
+            draw_tag(img, *places["right"], BLUE, "Bo7")
+        draw_logo(img, 640, 74, RED)
+        return img, places
+
+    now = []
+    tracker = HybridFighterTracker(lambda picture: list(now))
+    for n in range(40):
+        img, places = pictures(n)
+        now[:] = [body(at, 0.8) for at in places.values()]
+        out = tracker.push(n * DT, img, LEDGES)
+        for side, (seen, _) in out.items():
+            assert n < 3 or seen is not None and not seen.offscreen and math.dist((seen.x, seen.y), places[side]) < 8
 
 
 # ------------------------------------------------------------------- the filter alone
