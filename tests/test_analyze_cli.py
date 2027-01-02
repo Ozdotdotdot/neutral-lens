@@ -369,3 +369,68 @@ def test_analyze_rejects_conflicting_flags(tmp_path):
         cli.main(["analyze", "x.mp4", "--crop", "0,0,10,10", "--corners", "c.txt"])
     with pytest.raises(SystemExit, match="--out cannot be used"):
         cli.main(["analyze", "x.mp4", "--fmt", "all", "--out", str(tmp_path / "r.html")])
+
+
+def test_propose_inputs_cli_wiring_and_broadcast_profile(tmp_path, monkeypatch, capsys):
+    from smash_vl.m3 import inverse_dynamics as idm
+    from smash_vl.readers.broadcast_profile import BroadcastProfile, ExclusionZone
+
+    prof = BroadcastProfile(
+        mode="crop",
+        crop=(0.0, 0.0, 1280.0, 720.0),
+        exclude_zones=(ExclusionZone(10.0, 10.0, 110.0, 110.0, kind="logo", label="evt"),),
+    )
+    prof_path = prof.save(tmp_path / "bp.json")
+    fake_m3 = tmp_path / "m3.onnx"
+    fake_prop = tmp_path / "prop.onnx"
+    fake_m3.write_bytes(b"m3")
+    fake_prop.write_bytes(b"prop")
+    out_jsonl = tmp_path / "proposals.jsonl"
+
+    captured = {}
+    monkeypatch.setattr(LearnedDetector, "from_onnx", classmethod(lambda cls, p, min_score=0.3: "FAKE_DET"))
+    monkeypatch.setattr(idm.ProposalModel, "from_onnx", classmethod(lambda cls, p: "FAKE_PROP"))
+
+    class FakeReader:
+        def __init__(self, geom, *, fighters, stage, exclude_zones=()):
+            captured["geom_mode"] = geom.mode
+            captured["exclude_zones"] = exclude_zones
+
+    monkeypatch.setattr("smash_vl.readers.learned_tracking.HybridTrackingReader", FakeReader)
+
+    def fake_propose(video, reader, model, *, source_id, sample_fps, placement, top_k):
+        captured["source_id"] = source_id
+        captured["ledge_x"] = placement.ledge_x
+        captured["top_k"] = top_k
+        return idm.VideoProposals(
+            proposals=[],
+            abstentions=[idm.Abstention(source_id=source_id, frame=0, t=0.0, seat=0, abstained="fighter_unknown", window_mode="offline_vod")],
+        )
+
+    monkeypatch.setattr(idm, "propose_from_video", fake_propose)
+
+    cli.main(
+        [
+            "propose-inputs",
+            str(tmp_path / "match.mp4"),
+            "--m3-model",
+            str(fake_m3),
+            "--proposal-model",
+            str(fake_prop),
+            "--broadcast-profile",
+            str(prof_path),
+            "--ledge-x",
+            "93.67",
+            "--top-k",
+            "7",
+            "--out",
+            str(out_jsonl),
+        ]
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["asked"] == 1 and summary["written_rows"] == 1
+    assert out_jsonl.is_file()
+    assert captured["geom_mode"] == "crop"
+    assert captured["exclude_zones"] == prof.exclude_zones
+    assert captured["ledge_x"] == pytest.approx(93.67)
+    assert captured["top_k"] == 7

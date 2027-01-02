@@ -414,6 +414,41 @@ def cmd_coach(args: argparse.Namespace) -> None:
         print(text, end="")
 
 
+def cmd_propose_inputs(args: argparse.Namespace) -> None:
+    """Video-only Pillar 2 CLI: run M3 tracking + inverse-dynamics ONNX -> ActionProposal/Abstention JSONL."""
+    from smash_vl.m3.inverse_dynamics import ProposalModel, VideoPlacement, propose_from_video
+    from smash_vl.readers.broadcast_profile import BroadcastProfile
+    from smash_vl.readers.learned_tracking import HybridTrackingReader, LearnedDetector
+
+    exclude_zones = ()
+    geom = _geometry_from_args(args)
+    if args.broadcast_profile:
+        prof = BroadcastProfile.load(args.broadcast_profile)
+        exclude_zones = prof.exclude_zones
+        if not args.crop and not args.corners and prof.mode in ("full", "crop", "overlay"):
+            geom = prof.geometry()
+    det = LearnedDetector.from_onnx(args.m3_model, min_score=args.m3_min_score)
+    reader = HybridTrackingReader(geom, fighters=det, stage=det, exclude_zones=exclude_zones)
+    model = ProposalModel.from_onnx(args.proposal_model)
+    source_id = args.source_id or _sanitize_vod_id(pathlib.Path(args.video).stem)
+    placement = VideoPlacement(ledge_x=args.ledge_x)
+    vp = propose_from_video(
+        args.video,
+        reader,
+        model,
+        source_id=source_id,
+        sample_fps=args.sample_fps,
+        placement=placement,
+        top_k=args.top_k,
+    )
+    out_summary = vp.summary()
+    if args.out:
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_summary["written_rows"] = vp.write(out_path)
+    print(json.dumps(out_summary, indent=2))
+
+
 def cmd_analyze(args: argparse.Namespace) -> None:
     if args.corners and args.crop:
         raise SystemExit("pass at most one of --corners or --crop")
@@ -690,6 +725,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_coach.add_argument("--out", default=None, help="Optional output file path (defaults to stdout).")
     _add_side_name_args(p_coach)
 
+    p_pi = sub.add_parser(
+        "propose-inputs",
+        help="Pillar 2 video-only inverse dynamics: track fighters/stage with M3 ONNX and emit ActionProposal/Abstention JSONL.",
+    )
+    p_pi.add_argument("video", help="Input match video path.")
+    p_pi.add_argument("--m3-model", required=True, help="ONNX joint/stage/fighter M3 detector path.")
+    p_pi.add_argument("--proposal-model", required=True, help="ONNX Pillar 2 inverse-dynamics proposal model path.")
+    p_pi.add_argument("--m3-min-score", type=float, default=0.30, help="Minimum M3 detection score (default: 0.30).")
+    p_pi.add_argument("--broadcast-profile", default=None, help="Optional BroadcastProfile JSON (crop + exclude_zones).")
+    p_pi.add_argument("--ledge-x", type=float, default=79.99, help="Stage half-width in world units (79.99 standard, 93.67 PS2).")
+    p_pi.add_argument("--sample-fps", type=float, default=15.0, help="Tracker sampling FPS (default: 15.0).")
+    p_pi.add_argument("--top-k", type=int, default=5, help="Top-K candidate actions per proposal (default: 5).")
+    p_pi.add_argument("--source-id", default=None, help="Sanitized source identifier (default: derived from filename).")
+    p_pi.add_argument("-o", "--out", default=None, help="Optional output JSONL path for proposals and abstentions.")
+    _add_geometry_args(p_pi)
+
     return ap
 
 
@@ -709,6 +760,7 @@ def main(argv: list[str] | None = None) -> None:
         "profile-broadcast": cmd_profile_broadcast,
         "build-dataset": cmd_build_dataset,
         "coach": cmd_coach,
+        "propose-inputs": cmd_propose_inputs,
     }[args.cmd](args)
 
 
