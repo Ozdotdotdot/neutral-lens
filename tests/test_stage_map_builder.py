@@ -397,3 +397,34 @@ def test_no_reader_imports_the_builder():
     assert not [p for p in readers.rglob("*.py") if "stage_map_builder" in p.read_text(encoding="utf-8")]
     code = "import sys, smash_vl.readers.tracking, smash_vl.readers.damage\nassert not [m for m in sys.modules if m.startswith('smash_vl.eval')]"
     subprocess.run([sys.executable, "-c", code], check=True, cwd=readers.parents[1])
+
+
+def test_z0_camera_solver_and_symmetric_edge_inference():
+    from smash_vl.eval.stage_camera import infer_symmetric_edge_x, solve_z0_camera
+
+    # Symmetric stage snapped to standard 79.99 edge
+    rng = np.random.default_rng(0)
+    xs = rng.uniform(-79.8, 79.8, size=(300, 2))
+    ys = np.zeros_like(xs)
+    assert infer_symmetric_edge_x(xs, ys) == pytest.approx(79.99, abs=1e-6)
+    # Asymmetric walk-off stage must be refused cleanly
+    xs_asym = rng.uniform(-40.0, 95.0, size=(300, 2))
+    assert infer_symmetric_edge_x(xs_asym, ys) is None
+
+    # Exact synthetic Z=0 projection recovery
+    true_scale, true_cx, true_deck_y = 6.0, 640.0, 480.0
+    w0, w1 = (-42.0, 10.0), (38.0, 0.0)
+    p0 = (true_cx + true_scale * w0[0], true_deck_y - true_scale * (w0[1] + 16.0))
+    p1 = (true_cx + true_scale * w1[0], true_deck_y - true_scale * (w1[1] + 16.0))
+    cam = solve_z0_camera(p1, p0, w0, w1)  # intentionally swapped pixel order
+    assert cam is not None
+    assert cam.scale == pytest.approx(true_scale, abs=1e-6)
+    assert cam.cx == pytest.approx(true_cx, abs=1e-6)
+    assert cam.deck_y == pytest.approx(true_deck_y, abs=1e-6)
+    ll, rl = cam.ledges(79.99)
+    assert ll == pytest.approx((true_cx - true_scale * 79.99, true_deck_y), abs=1e-4)
+    assert rl == pytest.approx((true_cx + true_scale * 79.99, true_deck_y), abs=1e-4)
+
+    # Vertical disagreement outlier must be rejected
+    bad_p1 = (p1[0], p1[1] + 40.0)
+    assert solve_z0_camera(p0, bad_p1, w0, w1) is None

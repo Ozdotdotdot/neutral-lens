@@ -77,6 +77,8 @@ class TrainConfig:
     device: str | None = None  # the GPU if there is one
     amp: bool = True  # on a GPU only
     augment: bool = True
+    color_aug: bool = False  # stage-skin hue/saturation/grayscale/JPEG/cutout domain randomization (color-agnostic classes only)
+    init_weights: str | None = None  # optional checkpoint (.pt) to warm-start from
 
     def __post_init__(self) -> None:
         if self.backbone not in BACKBONES or self.weights not in ("imagenet", "none"):
@@ -202,10 +204,69 @@ def encode_targets(targets: Sequence[Target], meta: ModelMeta) -> dict[str, np.n
     return {"heat": heat, "care": care, "boxes": boxes, "use": use}
 
 
+_COLOR_KEYED_CLASSES = frozenset({"fighter_red", "fighter_blue"})
+
+
+def _apply_color_domain_aug(
+    picture: np.ndarray, targets: Sequence[Target], rng: np.random.Generator
+) -> np.ndarray:
+    """Stage-skin & capture-domain randomization for color-agnostic classes (fighter + ledges).
+
+    Applies full 360-degree hue rotation, saturation/value jitter, grayscale drops, random channel
+    permutations, JPEG/HDMI compression artifacts, and small off-target occlusion patches so the
+    detector learns stage/fighter geometry instead of memorizing a handful of RGB stage palettes.
+    """
+    out = picture
+    if rng.random() < 0.12:
+        gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+        out = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    else:
+        if rng.random() < 0.20:
+            perm = rng.permutation(3)
+            out = out[:, :, perm].copy()
+        if rng.random() < 0.75:
+            hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV).astype(np.float32)
+            hsv[:, :, 0] = (hsv[:, :, 0] + float(rng.integers(0, 180))) % 180.0
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * float(rng.uniform(0.25, 1.80)), 0.0, 255.0)
+            hsv[:, :, 2] = np.clip(hsv[:, :, 2] * float(rng.uniform(0.65, 1.35)), 0.0, 255.0)
+            out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+    if rng.random() < 0.30:
+        quality = int(rng.integers(55, 92))
+        ok, buf = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if ok:
+            decoded = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            if decoded is not None:
+                out = decoded
+    if rng.random() < 0.25:
+        h, w = out.shape[:2]
+        n_patches = int(rng.integers(1, 3))
+        for _ in range(n_patches):
+            pw = int(rng.integers(32, 104))
+            ph = int(rng.integers(32, 104))
+            x0 = int(rng.integers(0, max(1, w - pw)))
+            y0 = int(rng.integers(0, max(1, h - ph)))
+            x1, y1 = x0 + pw, y0 + ph
+            # Keep every target's immediate center uncovered so supervision stays honest.
+            hits_target = any(
+                t.point is not None and (x0 - 18) <= t.point[0] <= (x1 + 18) and (y0 - 18) <= t.point[1] <= (y1 + 18)
+                for t in targets
+            )
+            if not hits_target:
+                out[y0:y1, x0:x1] = [int(v) for v in rng.integers(0, 256, 3)]
+    return out
+
+
 def augment(
-    picture: np.ndarray, targets: Sequence[Target], classes: Sequence[str], rng: np.random.Generator
+    picture: np.ndarray,
+    targets: Sequence[Target],
+    classes: Sequence[str],
+    rng: np.random.Generator,
+    *,
+    color_aug: bool = False,
 ) -> tuple[np.ndarray, list[Target]]:
-    """Mirror, shift, zoom, and light. A mirrored left ledge becomes a right one; colours keep their hue."""
+    """Mirror, shift, zoom, and light. With `color_aug=True`, also randomizes hue/domain for color-agnostic classes."""
+    if color_aug and (set(classes) & _COLOR_KEYED_CLASSES):
+        raise ValueError(f"color_aug=True cannot be used with color-keyed classes: {classes}")
     width, height = SCREEN
     zoom = float(rng.uniform(0.85, 1.25))
     matrix = np.array([[zoom, 0.0, 0.0], [0.0, zoom, 0.0]])
@@ -228,6 +289,8 @@ def augment(
         name = classes[t.kind]
         kind = classes.index(_MIRRORED.get(name, name)) if mirror else t.kind
         moved.append(Target(kind, tuple(float(v) for v in box), point, t.size_known))
+    if color_aug:
+        out = _apply_color_domain_aug(out, moved, rng)
     return out, moved
 
 
@@ -238,8 +301,18 @@ class PictureSet:
     of workers does not matter.
     """
 
-    def __init__(self, samples: Sequence[Sample], meta: ModelMeta, *, seed: int = 0, augmented: bool = False):
-        self.samples, self.meta, self.seed, self.augmented, self.epoch = samples, meta, seed, augmented, 0
+    def __init__(
+        self,
+        samples: Sequence[Sample],
+        meta: ModelMeta,
+        *,
+        seed: int = 0,
+        augmented: bool = False,
+        color_aug: bool = False,
+    ):
+        self.samples, self.meta, self.seed, self.augmented, self.color_aug, self.epoch = (
+            samples, meta, seed, augmented, color_aug, 0,
+        )
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -252,7 +325,7 @@ class PictureSet:
         targets: Sequence[Target] = sample.targets
         if self.augmented:
             rng = np.random.default_rng([self.seed, self.epoch, k])
-            picture, targets = augment(picture, targets, self.meta.classes, rng)
+            picture, targets = augment(picture, targets, self.meta.classes, rng, color_aug=self.color_aug)
         return {"image": preprocess(picture, self.meta)[0], **encode_targets(targets, self.meta)}
 
 
@@ -483,8 +556,17 @@ def train(
     device = config.device or ("cuda" if torch.cuda.is_available() else "cpu")
     amp = config.amp and device.startswith("cuda")
     meta = ModelMeta(config.input_size, config.stride, splits["train"].classes, MEAN, STD)
-    model = build_network(config, len(meta.classes)).to(device)
-    pictures = PictureSet(splits["train"].samples, meta, seed=config.seed, augmented=config.augment)
+    if config.color_aug and (set(meta.classes) & _COLOR_KEYED_CLASSES):
+        raise ValueError(f"color_aug=True cannot be used with color-keyed classes: {meta.classes}")
+    model = build_network(config, len(meta.classes), pretrained=config.init_weights is None).to(device)
+    if config.init_weights is not None:
+        saved = torch.load(config.init_weights, map_location=device, weights_only=True)
+        if tuple(saved["classes"]) != tuple(meta.classes):
+            raise ValueError(f"init_weights classes {saved['classes']} != dataset classes {meta.classes}")
+        model.load_state_dict(saved["state"])
+    pictures = PictureSet(
+        splits["train"].samples, meta, seed=config.seed, augmented=config.augment, color_aug=config.color_aug
+    )
     # The last batch is dropped if it is small, unless it is the only one: BatchNorm needs company.
     drop_last = len(pictures) > config.batch
     steps = config.epochs * max(1, len(pictures) // config.batch if drop_last else 1)
@@ -644,11 +726,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", help="cuda, cpu, ... (default: the GPU if there is one)")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--color-aug", action="store_true", help="full hue/saturation/grayscale/JPEG/cutout domain aug")
+    parser.add_argument("--init-weights", help="warm-start from an existing checkpoint (.pt)")
     args = parser.parse_args(argv)
     names = ("epochs", "batch", "lr", "backbone", "weights", "stride", "channels", "workers", "seed", "device")
     config = replace(
         d, **{n: getattr(args, n) for n in names}, input_size=args.input, amp=not args.no_amp,
-        augment=not args.no_augment,
+        augment=not args.no_augment, color_aug=args.color_aug, init_weights=args.init_weights,
     )  # fmt: skip
     info = train(args.dataset, args.out, config, export_onnx=args.export_onnx)
     print(json.dumps({"best_epoch": info["best_epoch"], "scores": info["scores"]}, indent=1))

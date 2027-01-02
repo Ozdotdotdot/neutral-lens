@@ -388,6 +388,36 @@ def test_augmented_labels_stay_on_their_objects():
     assert kinds == {0, 1}
 
 
+def test_color_aug_deterministic_refuses_color_keyed_and_preserves_targets():
+    m = meta("fighter", "ledge_left", "ledge_right")
+    pic = np.zeros((720, 1280, 3), np.uint8)
+    pic[:, :, 1] = 180  # green stage background
+    pic[:, :, 2] = 60
+    targets = [
+        Target(0, (560, 260, 640, 380), (600.0, 260.0)),
+        Target(1, (200, 400, 280, 480), (240.0, 440.0)),
+        Target(2, (1000, 400, 1080, 480), (1040.0, 440.0)),
+    ]
+    # Deterministic given same RNG seed, and preserves exact target positions relative to color_aug=False.
+    out_plain, moved_plain = augment(pic, targets, m.classes, np.random.default_rng(11), color_aug=False)
+    out_aug1, moved_aug1 = augment(pic, targets, m.classes, np.random.default_rng(11), color_aug=True)
+    out_aug2, moved_aug2 = augment(pic, targets, m.classes, np.random.default_rng(11), color_aug=True)
+    assert np.array_equal(out_aug1, out_aug2)
+    assert moved_aug1 == moved_aug2 == moved_plain
+    # Across several seeds, color_aug must actually alter image colors compared to color_aug=False.
+    changed = any(
+        not np.array_equal(
+            augment(pic, targets, m.classes, np.random.default_rng(s), color_aug=False)[0],
+            augment(pic, targets, m.classes, np.random.default_rng(s), color_aug=True)[0],
+        )
+        for s in range(10)
+    )
+    assert changed
+    # Must refuse color-keyed fighter classes.
+    with pytest.raises(ValueError, match="color-keyed"):
+        augment(pic, targets[:1], ("fighter_red", "fighter_blue"), np.random.default_rng(0), color_aug=True)
+
+
 def test_scores():
     truth = [[body_target(400, 200), body_target(800, 200)], [body_target(500, 300, size_known=False)]]
 

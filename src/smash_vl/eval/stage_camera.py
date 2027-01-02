@@ -186,3 +186,98 @@ def similarity_camera(
     scale = (complex(*right) - complex(*left)) / (b - a)
     shift = complex(*left) - scale * a
     return np.array([[scale.real, scale.imag, shift.real], [scale.imag, -scale.real, shift.imag]])
+
+
+# --------------------------------------------------------------------------- Z=0 telemetry camera
+
+
+@dataclass(frozen=True, slots=True)
+class Z0Camera:
+    """Stage-agnostic `Z=0` similarity camera solved from two fighter observations and world `(x, y)`.
+
+    Projects any world point `(x, y, 0)` onto canonical 1280x720 pixels via:
+        px = cx + scale * x
+        py = deck_y - scale * y
+    Used offline to bootstrap training labels on stages that lack a 3D SIFT `StageMap`.
+    """
+
+    scale: float
+    cx: float
+    deck_y: float
+    dy_err_units: float
+
+    def project_world(self, x: float, y: float = 0.0) -> tuple[float, float]:
+        return float(self.cx + self.scale * x), float(self.deck_y - self.scale * y)
+
+    def ledges(self, edge_x: float) -> tuple[tuple[float, float], tuple[float, float]]:
+        return self.project_world(-edge_x, 0.0), self.project_world(edge_x, 0.0)
+
+
+def infer_symmetric_edge_x(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    status: np.ndarray | None = None,
+    situation: np.ndarray | None = None,
+    *,
+    standby_status: int = 0x1D6,
+    max_asymmetry: float = 3.0,
+    min_edge: float = 55.0,
+    max_edge: float = 115.0,
+    canonical_edges: Sequence[float] = (79.99, 93.67),
+    snap_tol: float = 1.2,
+    min_samples: int = 100,
+) -> float | None:
+    """Infer symmetric main-deck half-width `edge_x` from grounded `y≈0` telemetry, or `None` if asymmetric/walk-off."""
+    mask = np.isfinite(xs) & np.isfinite(ys) & (np.abs(ys) < 0.35)
+    if status is not None:
+        mask = mask & (status != standby_status)
+    if situation is not None:
+        mask = mask & (situation == 0)
+    gx = xs[mask]
+    if gx.size < min_samples:
+        return None
+    lx = float(-np.percentile(gx, 0.2))
+    rx = float(np.percentile(gx, 99.8))
+    edge = 0.5 * (lx + rx)
+    if abs(lx - rx) > max_asymmetry or not (min_edge <= edge <= max_edge):
+        return None
+    for canon in canonical_edges:
+        if abs(edge - canon) <= snap_tol:
+            return float(canon)
+    return float(edge)
+
+
+def solve_z0_camera(
+    pixel_a: tuple[float, float],
+    pixel_b: tuple[float, float],
+    world_a: tuple[float, float],
+    world_b: tuple[float, float],
+    *,
+    head_up_world: float = 16.0,
+    min_world_dx: float = 48.0,
+    scale_bounds: tuple[float, float] = (3.2, 12.0),
+    max_dy_err_units: float = 2.2,
+    deck_y_bounds: tuple[float, float] = (120.0, 670.0),
+) -> Z0Camera | None:
+    """Solve a `Z=0` similarity camera from two detected fighter points (`head_up_world` above feet) and world `(x, y)`.
+
+    Matches left-to-right horizontally (camera is never mirrored) and rejects frames where the vertical
+    separation between the two fighters disagrees with telemetry by more than `max_dy_err_units`.
+    """
+    wx0, wy0 = float(world_a[0]), float(world_a[1])
+    wx1, wy1 = float(world_b[0]), float(world_b[1])
+    if abs(wx1 - wx0) < min_world_dx:
+        return None
+    p_left, p_right = (pixel_a, pixel_b) if pixel_a[0] <= pixel_b[0] else (pixel_b, pixel_a)
+    pk0, pk1 = (p_left, p_right) if wx0 < wx1 else (p_right, p_left)
+    scale = (pk1[0] - pk0[0]) / (wx1 - wx0)
+    if not (scale_bounds[0] <= scale <= scale_bounds[1]):
+        return None
+    dy_err = abs((pk0[1] - pk1[1]) / scale - (wy1 - wy0))
+    if dy_err > max_dy_err_units:
+        return None
+    cx = 0.5 * ((pk0[0] - scale * wx0) + (pk1[0] - scale * wx1))
+    deck_y = 0.5 * ((pk0[1] + scale * (head_up_world + wy0)) + (pk1[1] + scale * (head_up_world + wy1)))
+    if not (deck_y_bounds[0] <= deck_y <= deck_y_bounds[1]):
+        return None
+    return Z0Camera(scale=float(scale), cx=float(cx), deck_y=float(deck_y), dy_err_units=float(dy_err))
