@@ -1174,3 +1174,26 @@ def test_propose_from_observations_opt_in_prior_fallback(flat_video, tmp_path):
     loaded = idm.VideoProposals.read(out_path)
     assert len(loaded.proposals) == 4 and len(loaded.abstentions) == 4
     assert all(p.provenance == "prior_fallback" for p in loaded.proposals)
+
+
+def test_photometric_jitter_crops_deterministic_and_leaves_targets_intact():
+    data = dataset(8)
+    j1 = idm.photometric_jitter_crops(data, np.random.default_rng(5))
+    j2 = idm.photometric_jitter_crops(data, np.random.default_rng(5))
+    assert np.array_equal(j1["crops"], j2["crops"])
+    assert j1["crops"].dtype == np.uint8 and j1["crops"].shape == data["crops"].shape
+    assert not np.array_equal(j1["crops"], data["crops"])
+    assert all(j1[k] is data[k] for k in data if k != "crops")
+
+
+def test_res_conv_backbone_onnx_contract_and_invalid_backbone(tmp_path):
+    with pytest.raises(ValueError, match="backbone"):
+        idm.build_network("offline_vod", "steps_and_first", backbone="bogus")
+    torch = pytest.importorskip("torch")
+    net = idm.build_network("offline_vod", "steps_and_first", backbone="res_conv")
+    data = dataset(4, mode="offline_vod")
+    out = idm.predict_torch(net, data)
+    assert out.shape == (4, idm.OUTPUTS) and np.isfinite(out).all()
+    onnx_path = tmp_path / "res_conv.onnx"
+    info = idm.export(net, onnx_path, data["crops"], data["context"])
+    assert info["opencv_check"]["max_abs_error"] < 1e-3

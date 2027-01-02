@@ -1181,6 +1181,9 @@ def evaluate(raw: np.ndarray, data: Mapping[str, np.ndarray], prior: Prior, cali
 # --------------------------------------------------------------------- network, training
 
 
+BACKBONES = ("conv4", "res_conv")
+
+
 @dataclass(frozen=True, slots=True)
 class TrainConfig:
     epochs: int = 16
@@ -1190,29 +1193,54 @@ class TrainConfig:
     threads: int = 4
     seed: int = 0
     motion: str = "steps"  # one of MOTION_MODES
+    backbone: str = "conv4"  # "conv4" (original 322k) or "res_conv" (deeper residual CNN, same ONNX I/O)
     positive_weight: float = 1.0  # weight of a pressed button in the loss. Its probability stays that of the data.
     shift: int = 0  # most pixels by which a training crop is moved, each way: a tracker never stands still
     hide_opponent: float = 0.0  # share of rows trained as if the opponent were not found, as a tracker often reports
+    photometric_jitter: bool = False  # brightness/contrast jitter on training crops for dark stages & HDMI transfer
     time_budget_s: float = 300.0  # no new epoch begins after this, and the metadata say so: the rate is then still high
 
 
-def build_network(mode: str = "offline_bidir", motion: str = "steps") -> Any:
+def build_network(mode: str = "offline_bidir", motion: str = "steps", backbone: str = "conv4") -> Any:
     """`InverseDynamicsNet`: gray crops in, seen with `frame_channels`, and one row of `OUTPUTS` out."""
+    if backbone not in BACKBONES:
+        raise ValueError(f"backbone must be one of {BACKBONES}, got {backbone!r}")
     import torch
     from torch import nn
 
     def step(a: int, b: int) -> Any:
         return nn.Sequential(nn.Conv2d(a, b, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(b), nn.ReLU())
 
+    class _ResStage(nn.Module):
+        def __init__(self, a: int, b: int) -> None:
+            super().__init__()
+            self.down = nn.Sequential(nn.Conv2d(a, b, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(b), nn.ReLU())
+            self.conv1 = nn.Sequential(nn.Conv2d(b, b, 3, padding=1, bias=False), nn.BatchNorm2d(b), nn.ReLU())
+            self.conv2 = nn.Sequential(nn.Conv2d(b, b, 3, padding=1, bias=False), nn.BatchNorm2d(b))
+            self.act = nn.ReLU()
+
+        def forward(self, x: Any) -> Any:
+            h = self.down(x)
+            return self.act(h + self.conv2(self.conv1(h)))
+
     class InverseDynamicsNet(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.eye = nn.Sequential(step(channel_count(mode, motion), 32), step(32, 48), step(48, 64), step(64, 96), nn.Flatten())
-            self.look = nn.Sequential(nn.Dropout(0.3), nn.Linear(96 * (CROP_PX // 16) ** 2, 128), nn.ReLU())
-            self.place = nn.Sequential(nn.Linear(len(CONTEXT), 32), nn.ReLU())
-            self.trunk = nn.Sequential(nn.Dropout(0.3), nn.Linear(160, 128), nn.ReLU())
-            self.state, self.stick_9 = nn.Linear(128, len(STATES)), nn.Linear(128, len(STICK_9))
-            self.stick_xy, self.buttons = nn.Linear(128, 2), nn.Linear(128, len(BUTTONS))
+            in_ch = channel_count(mode, motion)
+            if backbone == "res_conv":
+                self.eye = nn.Sequential(_ResStage(in_ch, 48), _ResStage(48, 64), _ResStage(64, 96), _ResStage(96, 128), nn.Flatten())
+                self.look = nn.Sequential(nn.Dropout(0.25), nn.Linear(128 * (CROP_PX // 16) ** 2, 192), nn.ReLU())
+                self.place = nn.Sequential(nn.Linear(len(CONTEXT), 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU())
+                self.trunk = nn.Sequential(nn.Dropout(0.25), nn.Linear(256, 192), nn.ReLU())
+                dim = 192
+            else:
+                self.eye = nn.Sequential(step(in_ch, 32), step(32, 48), step(48, 64), step(64, 96), nn.Flatten())
+                self.look = nn.Sequential(nn.Dropout(0.3), nn.Linear(96 * (CROP_PX // 16) ** 2, 128), nn.ReLU())
+                self.place = nn.Sequential(nn.Linear(len(CONTEXT), 32), nn.ReLU())
+                self.trunk = nn.Sequential(nn.Dropout(0.3), nn.Linear(160, 128), nn.ReLU())
+                dim = 128
+            self.state, self.stick_9 = nn.Linear(dim, len(STATES)), nn.Linear(dim, len(STICK_9))
+            self.stick_xy, self.buttons = nn.Linear(dim, 2), nn.Linear(dim, len(BUTTONS))
 
         def forward(self, crops: Any, context: Any) -> Any:
             seen = self.look(self.eye(frame_channels(crops, motion, join=torch.cat)))
@@ -1270,6 +1298,16 @@ def hide_opponent(data: Mapping[str, np.ndarray], hide: np.ndarray) -> dict[str,
     context = data["context"].copy()
     context[np.ix_(hide, [CONTEXT.index(k) for k in ("opponent_dx", "opponent_dy", "opponent_seen")])] = 0
     return {**data, "context": context}
+
+
+def photometric_jitter_crops(data: Mapping[str, np.ndarray], rng: np.random.Generator) -> dict[str, np.ndarray]:
+    """Apply consistent per-window brightness/contrast jitter to uint8 crops for dark-stage & HDMI transfer."""
+    crops = data["crops"].astype(np.float32)
+    n = len(crops)
+    gain = rng.uniform(0.75, 1.25, size=(n, 1, 1, 1)).astype(np.float32)
+    bias = rng.uniform(-22.0, 22.0, size=(n, 1, 1, 1)).astype(np.float32)
+    jittered = np.clip(crops * gain + bias, 0.0, 255.0).round().astype(np.uint8)
+    return {**data, "crops": jittered}
 
 
 _FED = ("crops", "context", "state", "stored", "stick_xy", "stick_9", "buttons")
@@ -1377,6 +1415,8 @@ def train(
     window_frames(0, mode)
     if config.motion not in MOTION_MODES or not config.positive_weight > 0:
         raise ValueError(f"motion must be one of {MOTION_MODES}, and positive_weight above 0")
+    if config.backbone not in BACKBONES:
+        raise ValueError(f"backbone must be one of {BACKBONES}, got {config.backbone!r}")
     stage_of = {m: s for v in splits.values() if "stage_id" in v for m, s in zip(v["match_id"].tolist(), v["stage_id"].tolist())}
     check_match_splits({k: np.unique(v["match_id"]).tolist() for k, v in splits.items()}, (), stage_of or None)
     import torch
@@ -1389,7 +1429,7 @@ def train(
     data = splits["train"]
     rows = len(data["stored"])
     steps = -(-rows // config.batch)
-    model = build_network(mode, config.motion)
+    model = build_network(mode, config.motion, config.backbone)
     optimiser = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, config.lr, total_steps=steps * config.epochs, pct_start=0.15)
     best, best_epoch, best_state, history = math.inf, -1, None, []
@@ -1408,6 +1448,8 @@ def train(
                 part = shift_crops(part, rng.integers(-config.shift, config.shift + 1, (len(pick), 2)))
             if config.hide_opponent:
                 part = hide_opponent(part, rng.random(len(pick)) < config.hide_opponent)
+            if config.photometric_jitter:
+                part = photometric_jitter_crops(part, rng)
             batch = _tensors(part)
             loss = torch_loss(model(batch["crops"], batch["context"]), batch, config.positive_weight)
             if not torch.isfinite(loss):
@@ -1850,9 +1892,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--epochs", type=int, default=TrainConfig().epochs)
     p.add_argument("--threads", type=int, default=TrainConfig().threads)
     p.add_argument("--motion", choices=MOTION_MODES, default=TrainConfig().motion, help="frame differences that the network sees")
+    p.add_argument("--backbone", choices=BACKBONES, default=TrainConfig().backbone, help="CNN backbone architecture (conv4 or res_conv)")
     p.add_argument("--positive-weight", type=float, default=TrainConfig().positive_weight, help="weight of pressed buttons in the loss")
     p.add_argument("--shift", type=int, default=TrainConfig().shift, help="most pixels by which training crops are moved")
     p.add_argument("--hide-opponent", type=float, default=TrainConfig().hide_opponent, help="share of rows trained without the opponent")
+    p.add_argument("--photometric-jitter", action="store_true", help="brightness/contrast jitter on training crops")
     p.add_argument("--time-budget", type=float, default=TrainConfig().time_budget_s, help="seconds")
     p = commands.add_parser("propose", help="proposals for a whole video, from its pictures alone")
     p.add_argument("video")
@@ -1906,7 +1950,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     config = replace(
         TrainConfig(), epochs=args.epochs, threads=args.threads, time_budget_s=args.time_budget,
-        motion=args.motion, positive_weight=args.positive_weight, hide_opponent=args.hide_opponent, shift=args.shift,
+        motion=args.motion, backbone=args.backbone, positive_weight=args.positive_weight,
+        hide_opponent=args.hide_opponent, shift=args.shift, photometric_jitter=args.photometric_jitter,
     )  # fmt: skip
     info = train(data, out, args.window_mode, config)
     shown = {k: {n: v for n, v in info["test"][k].items() if n != "rows"} for k in ("model", "prior")}
