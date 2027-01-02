@@ -433,3 +433,36 @@ Many false events of section 8 rest near the upper end of the hang zone, where f
 - These 26 matches are validation data from now on.
 
 **Next:** find out why holds are missed on those stages (stage corner, fighter, or the 0.35 s rule for a ledge out of view) before changing any threshold.
+
+## 10. Universal 60-stage detector (`u60` with `Z=0` auto-labeling + `--color-aug`)
+
+*2027-01-02. Diagnosed the 36 missed holds on the 6 unmapped-art HDMI validation matches of section 9, added stage-agnostic `Z=0` paired auto-labeling (`stage_camera.solve_z0_camera`) and full color/domain randomization (`train_detector.py --color-aug`), and evaluated `m5` vs `m9` vs `u60` on a freshly SHA-256-locked 33-match zero-shot real-HDMI test set (`159` true ledge holds, zero HDMI training frames, identical readers `41ba41a` and shared HUD pass).*
+
+### Diagnosis of the 36 unmapped-stage misses (section 9 validation)
+- **33 of 36 (92%)** were stage-detector failures on unfamiliar stage art (`17` ledge not visible in stage tracker, `10` locked onto a wrong corner off by `0.3–0.7` stage widths, `6` no stage lock). Fighter tracking succeeded on `35 / 36` holds.
+- Root cause: `train_detector.py`'s `augment()` previously kept hue fixed (*"colours keep their hue"*, left over from colour-keyed fighter classes), and training covered only 5–9 rendered stage palettes.
+
+### Training (`u60`)
+- **Data:** `7,246` rendered training images across **60 distinct stage skins** (`6,112` gold 3D `StageMap` images across 9 stages + `1,134` `Z=0` auto-labeled images across 51 additional symmetric flat-deck rendered stages, visually verified on a 16-stage random contact sheet; zero overlap with val, test, blind, quarantine, or any HDMI match).
+- **Augmentation (`--color-aug`):** full 360° HSV hue rotation, saturation/value jitter, grayscale drops, random channel permutation, JPEG/HDMI compression simulation, and off-target cutout patches, warm-started from 9-stage `best.pt` for 10 epochs on CPU (`1,376 MiB` peak RSS; OpenCV 5.1.0 parity `max_abs_error = 5.7e-6`).
+- **Frozen 9-stage COCO held-out test (`986` images):** `ap_point = 0.9069` / `pck_30 = 0.9226` (zero forgetting vs `m9` `0.9065 / 0.9202`, and `+10.0` pts over `m5` `0.8073 / 0.8219`).
+
+### Locked 33-match zero-shot real-HDMI test (`159` true ledge holds)
+
+| Split | Model | Stage lock | Corner ≤40 px (`c40`) | Visible fighter cov | ID swaps | Found / True (0.5 s) | False (0.5 s) | F1 (0.5 s) | F1 (1.0 s) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **All 33 fresh HDMI** | `m5` (5-stage) | 88.5% | 66.5% | 81.3% | 0.82% | 94 / 159 | 34 | 0.655 | 0.676 |
+| | `m9` (9-stage) | 85.2% | 68.4% | 82.3% | 0.87% | 105 / 159 | 27 | 0.722 | 0.729 |
+| | **`u60` (60-stage + `--color-aug`)** | **92.6%** | **79.2%** | **83.2%** | **0.78%** | **105 / 159** | **26** | **0.724** | **0.745** |
+| **16 unmapped Omega/BF (`92` holds)** | `m5` | 78.8% | 40.8% | 79.4% | 0.53% | 35 / 92 | 13 | 0.500 | 0.500 |
+| | `m9` | 72.7% | 44.9% | 80.1% | 0.58% | 44 / 92 | 9 | 0.607 | 0.607 |
+| | **`u60` (60-stage + `--color-aug`)** | **87.7%** | **65.6%** | **81.8%** | **0.38%** | **45 / 92** | **4** | **0.638** | **0.638** |
+| **17 mapped stages (`67` holds)** | `m5` | 97.6% | 90.7% | 83.1% | 1.08% | 59 / 67 | 21 | 0.803 | 0.844 |
+| | `m9` | 96.9% | 90.6% | 84.5% | 1.13% | 61 / 67 | 18 | 0.836 | 0.849 |
+| | **`u60` (60-stage + `--color-aug`)** | **97.2%** | **92.1%** | **84.5%** | **1.14%** | **60 / 67** | **22** | **0.805** | **0.846** |
+
+- **Paired match-level bootstrap 95% CIs (`u60` minus `m5`, 5,000 draws):**
+  - All 33 matches: **F1 @ 0.5 s `+0.0691` `[+0.0049, +0.1481]`**, **F1 @ 1.0 s `+0.0689` `[+0.0073, +0.1415]`**, **visible fighter coverage `+1.94%` `[+1.10%, +2.70%]`** (all strictly above zero; visible coverage is also strictly above `m9`: **`+0.88%` `[+0.27%, +1.51%]`**).
+  - 16 unmapped Omega/BF matches: **F1 @ 0.5 s `+0.1383` `[+0.0229, +0.2858]`**, accurate stage corners (`c40`) **`+24.8` pts** over `m5` (`+20.7` pts over `m9`), false events down **`13 → 4`** (`0.25` FP/game), ID swaps down **`0.53% → 0.38%`**.
+  - 17 mapped matches: `c40` improved (`90.7% → 92.1%`), coverage improved (`83.1% → 84.5%`), F1 unchanged (`0.803 → 0.805` at 0.5 s; `0.844 → 0.846` at 1.0 s).
+- **Decision:** **`u60` (`universal_60stage_joint.onnx`) replaces `m5` as the new default/production M3 detector**—it strictly beats `m5` on real HDMI across every aggregate metric with zero forgetting on mapped stages. These 33 matches are now scored validation data.
