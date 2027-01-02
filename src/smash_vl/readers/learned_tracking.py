@@ -36,6 +36,7 @@ import cv2
 import numpy as np
 
 from smash_vl.geometry import ScreenGeometry, iter_frames
+from smash_vl.readers.broadcast_profile import ExclusionZone, point_in_zones
 from smash_vl.readers.tracking import (
     FIGHTER_VERSION,
     PORT_TAG,
@@ -592,11 +593,15 @@ class HybridFighterTracker:
         min_score: float = 0.1,
         min_sure: float = 0.9,
         odds: NameOdds = NameOdds(),
+        exclude_zones: Sequence[ExclusionZone] = (),
     ):
         self.detect = detect
-        self.tags = tags or FighterTracker(follow_bodies=False)
+        self.exclude_zones: tuple[ExclusionZone, ...] = tuple(exclude_zones)
+        self.tags = tags or FighterTracker(follow_bodies=False, exclude_zones=self.exclude_zones)
         if self.tags.follow_bodies:
             raise ValueError("bodies are followed here: use FighterTracker(follow_bodies=False)")
+        if self.exclude_zones and not self.tags.exclude_zones:
+            self.tags.exclude_zones = self.exclude_zones
         self.version = f"{FIGHTER_VERSION}+{version}"
         self.max_hidden_s, self.min_score, self.min_sure, self.odds = max_hidden_s, min_score, min_sure, odds
         self._swapped = self.tags.swapped
@@ -631,7 +636,18 @@ class HybridFighterTracker:
             if seen[side] is not None:
                 self._who[side].tag_t = t
         hidden = [side for side in SIDES if seen[side] is None and self._who[side].tag_t is not None]
-        bodies = [d for d in self.detect(picture) if d.kind == "body" and d.size > 0 and d.quality >= self.min_score] if hidden else []
+        bodies = (
+            [
+                d
+                for d in self.detect(picture)
+                if d.kind == "body"
+                and d.size > 0
+                and d.quality >= self.min_score
+                and not (self.exclude_zones and point_in_zones(d.x, d.y, self.exclude_zones))
+            ]
+            if hidden
+            else []
+        )
         looks = [body_colours(picture, d.x, d.y, d.size) for d in bodies]
         tagged = {side: s for side, s in seen.items() if s is not None and not s.offscreen}
         boxes = {side: (s.x, s.y, 0.0) for side, s in tagged.items()}  # where to learn the colours

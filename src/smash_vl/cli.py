@@ -30,6 +30,7 @@ from smash_vl.eval.metrics import match_stock_losses, report_timer
 from smash_vl.eval.truth import TimerTruth, about_offset, fit_offset, parse_clock
 from smash_vl.geometry import ScreenGeometry, iter_frames
 from smash_vl.layouts import load_stock_layout, load_timer_layout
+from smash_vl.readers.broadcast_profile import infer_broadcast_profile
 from smash_vl.readers.damage import (
     DamageReader,
     PaddleOcrDamageBackend,
@@ -332,12 +333,30 @@ def cmd_localize(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def cmd_profile_broadcast(args: argparse.Namespace) -> None:
+    profile = infer_broadcast_profile(
+        args.video,
+        samples=args.samples,
+        crop=args.crop,
+        localize_samples=args.localize_samples,
+        start_s=args.start_s,
+        end_s=args.end_s,
+        preview_out=args.preview,
+        max_mad=args.max_mad,
+        perimeter_only=not args.allow_interior,
+    )
+    if args.out:
+        profile.save(args.out)
+    print(json.dumps(profile.to_dict(), indent=2))
+
+
 def cmd_build_dataset(args: argparse.Namespace) -> None:
     cfg = DatasetConfig(
         timer_model=args.timer_model,
         damage_model=args.damage_model,
         m3_model=args.m3_model,
         m3_min_score=args.m3_min_score,
+        broadcast_profile=args.broadcast_profile,
         target_fps=None if args.target_fps <= 0 else args.target_fps,
         use_stocks=not args.no_stocks,
         use_signals=not args.no_signals,
@@ -415,6 +434,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             damage_model=args.damage_model,
             m3_model=args.m3_model,
             m3_min_score=args.m3_min_score,
+            broadcast_profile=args.broadcast_profile,
             target_fps=None if args.target_fps <= 0 else args.target_fps,
             use_stocks=not args.no_stocks,
             use_signals=not args.no_signals,
@@ -540,6 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_an.add_argument("--m3-model", default=None, help="Optional ONNX joint/stage/fighter detector for M3 tracking.")
     p_an.add_argument("--m3-min-score", type=float, default=0.30, help="Minimum detection score for M3 ledges (default: 0.30).")
+    p_an.add_argument("--broadcast-profile", default=None, help="Optional BroadcastProfile JSON (reusable crop + overlay exclusion zones).")
     p_an.add_argument("--timer-model", default=None, help="Optional calibrated TimerReader .npz path.")
     p_an.add_argument("--damage-model", default=None, help="Optional calibrated DamageReader .npz path.")
     p_an.add_argument("--target-fps", type=float, default=15.0, help="Target sampling FPS (<=0 reads every frame).")
@@ -629,6 +650,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_loc.add_argument("video", help="Input video path.")
     p_loc.add_argument("--samples", type=int, default=40, help="Evenly spaced frames to vote across.")
 
+    p_bp = sub.add_parser(
+        "profile-broadcast",
+        help="Infer a reusable per-broadcast profile (crop + static overlay exclusion zones) and optional 4-up preview sheet.",
+    )
+    p_bp.add_argument("video", help="Input broadcast video path.")
+    p_bp.add_argument("-o", "--out", default=None, help="Optional output BroadcastProfile JSON path.")
+    p_bp.add_argument("--preview", default=None, help="Optional output 2x2 annotated preview PNG path for 4-frame inspection.")
+    p_bp.add_argument("--samples", type=int, default=12, help="Evenly spaced frames to scan for static overlays (default: 12).")
+    p_bp.add_argument("--localize-samples", type=int, default=40, help="Frames to sample for HUD localization.")
+    p_bp.add_argument("--crop", default=None, help="Optional explicit gameplay box 'x,y,w,h'.")
+    p_bp.add_argument("--start-s", type=float, default=None, help="Optional start second inside the video.")
+    p_bp.add_argument("--end-s", type=float, default=None, help="Optional end second inside the video.")
+    p_bp.add_argument("--max-mad", type=float, default=3.5, help="Max per-pixel temporal MAD for static overlay detection (default: 3.5).")
+    p_bp.add_argument("--allow-interior", action="store_true", help="Also scan the central combat band (not just perimeter margins).")
+
     p_ds = sub.add_parser("build-dataset", help="Build a resumable structured tournament match dataset from a manifest.")
     p_ds.add_argument("manifest", help="Manifest JSON or JSONL listing VodEntry rows.")
     p_ds.add_argument("out_dir", help="Output dataset directory (keep inside gitignored data/).")
@@ -636,6 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--damage-model", default=None, help="Optional calibrated DamageReader .npz path.")
     p_ds.add_argument("--m3-model", default=None, help="Optional ONNX joint/stage/fighter detector for M3 tracking.")
     p_ds.add_argument("--m3-min-score", type=float, default=0.30, help="Minimum detection score for M3 ledges (default: 0.30).")
+    p_ds.add_argument("--broadcast-profile", default=None, help="Optional BroadcastProfile JSON (reusable crop + overlay exclusion zones).")
     p_ds.add_argument("--target-fps", type=float, default=15.0, help="Target sampling FPS (<=0 reads every frame).")
     p_ds.add_argument("--no-stocks", action="store_true", help="Disable self-templated stock counter.")
     p_ds.add_argument("--no-signals", action="store_true", help="Disable splash and GAME! detectors.")
@@ -669,6 +706,7 @@ def main(argv: list[str] | None = None) -> None:
         "detect-kos": cmd_detect_kos,
         "eval-kos": cmd_eval_kos,
         "localize": cmd_localize,
+        "profile-broadcast": cmd_profile_broadcast,
         "build-dataset": cmd_build_dataset,
         "coach": cmd_coach,
     }[args.cmd](args)

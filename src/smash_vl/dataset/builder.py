@@ -43,6 +43,7 @@ import numpy as np
 from smash_vl.dataset.segment import SEGMENT_VERSION, GameSegmenter, GameSegments
 from smash_vl.geometry import ScreenGeometry, parse_crop
 from smash_vl.layouts import load_stock_layout
+from smash_vl.readers.broadcast_profile import BroadcastProfile
 from smash_vl.readers.damage import DamageReader, observe_damage
 from smash_vl.readers.learned_tracking import (
     FIGHTER_NAMES,
@@ -139,6 +140,7 @@ class DatasetConfig:
     damage_model: str | pathlib.Path | None = None
     m3_model: str | pathlib.Path | None = None  # ONNX joint/stage/fighter detector for LearnedDetector
     m3_min_score: float = 0.30
+    broadcast_profile: str | pathlib.Path | None = None  # optional BroadcastProfile JSON (crop + exclude_zones)
     target_fps: float | None = 15.0  # None reads every frame
     use_stocks: bool = True
     use_signals: bool = True  # central stock splash and GAME! banner
@@ -167,6 +169,7 @@ class Models:
     timer: TimerReader | None = None
     damage: DamageReader | None = None
     m3: LearnedDetector | None = None
+    broadcast_profile: BroadcastProfile | None = None
     provenance: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
@@ -186,6 +189,12 @@ class Models:
             digest = hashlib.sha256(pathlib.Path(config.m3_model).read_bytes()).hexdigest()
             loaded["m3"] = detector
             provenance["m3"] = {"model_version": detector.version, "sha256": digest}
+        if config.broadcast_profile is not None:
+            prof_path = pathlib.Path(config.broadcast_profile)
+            profile = BroadcastProfile.load(prof_path)
+            digest = hashlib.sha256(prof_path.read_bytes()).hexdigest()
+            loaded["broadcast_profile"] = profile
+            provenance["broadcast_profile"] = {"format": profile.format, "sha256": digest}
         return cls(**loaded, provenance=provenance)
 
 
@@ -289,10 +298,12 @@ def observe_all(
         has_stage = len({LEDGE_NAMES[c] for c in classes if c in LEDGE_NAMES}) >= 2
         if not has_fighters and not has_stage:
             raise ValueError("m3_model has neither fighter nor both ledge classes")
+        exclude_zones = models.broadcast_profile.exclude_zones if models.broadcast_profile is not None else ()
         fighter_tracker = (
             HybridFighterTracker(
                 partial(detector.fighters, min_score=min(detector.min_score, detector.WEAKEST)),
                 version=detector.version,
+                exclude_zones=exclude_zones,
             )
             if has_fighters
             else None
@@ -412,7 +423,7 @@ def _without_names(
     if isinstance(entry.corners, str):
         paths.append(pathlib.Path(entry.corners))
     if config is not None:
-        for model_path in (config.timer_model, config.damage_model, config.m3_model):
+        for model_path in (config.timer_model, config.damage_model, config.m3_model, config.broadcast_profile):
             if model_path is not None:
                 paths.append(pathlib.Path(str(model_path)))
     for path in paths:
@@ -439,7 +450,12 @@ def _settings_id(entry: VodEntry, config: DatasetConfig, models: Models) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def _locate(entry: VodEntry, video: pathlib.Path, config: DatasetConfig) -> tuple[ScreenGeometry | None, dict]:
+def _locate(
+    entry: VodEntry,
+    video: pathlib.Path,
+    config: DatasetConfig,
+    broadcast_profile: BroadcastProfile | None = None,
+) -> tuple[ScreenGeometry | None, dict]:
     """The game's place in the picture, and where that knowledge comes from."""
     if entry.crop is not None:
         x, y, w, h = map(float, entry.crop_spec.split(","))
@@ -450,6 +466,15 @@ def _locate(entry: VodEntry, video: pathlib.Path, config: DatasetConfig) -> tupl
         else:
             geometry = ScreenGeometry.from_corners(np.float32(entry.corners))
         return geometry, {"origin": "given", "mode": "corners", "corners": geometry.resolve_corners().tolist()}
+    if broadcast_profile is not None and broadcast_profile.mode in ("full", "crop", "overlay"):
+        return broadcast_profile.geometry(), {
+            "origin": "broadcast_profile",
+            "mode": broadcast_profile.mode,
+            "box": list(broadcast_profile.crop) if broadcast_profile.crop is not None else None,
+            "scale": broadcast_profile.scale,
+            "confidence": broadcast_profile.confidence,
+            "exclude_zones": len(broadcast_profile.exclude_zones),
+        }
     found = localize_video(video, samples=config.localize_samples)
     if not found.frames_sampled:
         raise ValueError("no frame could be decoded")
@@ -603,6 +628,8 @@ def process_vod(
     }
     if "m3" in models.provenance:
         meta["m3_model_sha256"] = models.provenance["m3"]["sha256"]
+    if "broadcast_profile" in models.provenance:
+        meta["broadcast_profile_sha256"] = models.provenance["broadcast_profile"]["sha256"]
     video: pathlib.Path | None = None
     ours = False  # downloaded here, so ours to delete
     try:
@@ -616,7 +643,7 @@ def process_vod(
                 video = pathlib.Path(entry.path_or_url)
                 if not video.is_file():
                     raise FileNotFoundError("the video file does not exist")
-            geometry, meta["localization"] = _locate(entry, video, config)
+            geometry, meta["localization"] = _locate(entry, video, config, models.broadcast_profile)
             if geometry is None:
                 meta["status"] = "skipped_unlocalized"
                 meta["error"] = f"HUD not found: {meta['localization']['why']}"

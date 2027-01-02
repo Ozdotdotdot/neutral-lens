@@ -24,12 +24,13 @@ import itertools
 import math
 from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Iterator, Literal
+from typing import Any, Iterable, Iterator, Literal, Sequence
 
 import cv2
 import numpy as np
 
 from smash_vl.geometry import ScreenGeometry
+from smash_vl.readers.broadcast_profile import ExclusionZone, mask_excluded_hsv, point_in_zones
 from smash_vl.readers.timer import _is_duplicate_frame
 from smash_vl.schema import Observation
 
@@ -1377,6 +1378,7 @@ class FighterTracker:
         need_stage: bool = True,
         read_hud_sides: bool = True,
         need_hud: int = 8,
+        exclude_zones: Sequence[ExclusionZone] = (),
     ):
         self.need = need
         self.min_label = min_label
@@ -1394,6 +1396,7 @@ class FighterTracker:
         self.need_stage = need_stage
         self.read_hud_sides = read_hud_sides
         self.need_hud = need_hud
+        self.exclude_zones: tuple[ExclusionZone, ...] = tuple(exclude_zones)
         self.swapped = False  # blue has the left HUD panel
         self.hud_disagrees = False  # the last readable panel, one or both, spoke against `swapped`
         self._against = 0  # pictures since the HUD last agreed with `swapped`, in which it did not
@@ -1414,6 +1417,8 @@ class FighterTracker:
     def detect(self, picture: np.ndarray, t: float | None = None) -> list[MarkerDetection]:
         """The markers in one picture. With its time `t`, rings that are artwork are left out (`OverlayGuard`)."""
         hsv = cv2.cvtColor(picture, cv2.COLOR_BGR2HSV)
+        if self.exclude_zones:
+            hsv = mask_excluded_hsv(hsv, self.exclude_zones)
         found = self._without_look_alikes(detect_tags(picture, hsv))
         if self.find_bubbles:
             named = {d.side for d in found if d.label >= self.min_label}
@@ -1422,6 +1427,8 @@ class FighterTracker:
                 found += self._overlays.find(t, picture, hsv, missing)
             elif missing:
                 found += detect_bubbles(picture, hsv, sides=missing)
+        if self.exclude_zones:
+            found = [d for d in found if not point_in_zones(d.x, d.y, self.exclude_zones)]
         return found
 
     def _without_look_alikes(self, found: list[MarkerDetection]) -> list[MarkerDetection]:
