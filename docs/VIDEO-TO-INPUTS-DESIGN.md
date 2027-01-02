@@ -554,6 +554,23 @@ Three targeted upgrades landed from this pilot:
   - On the multi-hit exchange, cross-seat damage search recovered both the early projectile ticks (`special`) and the main heavy hit (`attack`, final damage `74.08%` vs `71.16%` true), cutting victim position MAE **`46.24 → 7.66`** (`6.0×`).
 - **Snapshot memory:** pooling full `MatchEnv` instances uses `~7.2 MiB` per snapshot; capping `max_lookback_frames=28` keeps peak RSS at `518–1,311 MiB` (moving `_Pool` to `mgpt_py.Snapshot` once exposed on `MatchEnv` will reduce this ~220×).
 
+## Fourth pilot: 9 stages, `res_conv` backbone, and `u60` end-to-end video-only (`2027-01-02`)
+
+Scaling training from 60 matches (5 stages, `17,406` rows) to **145 matches across 9 stages (`40,318` rows, including Hollow Bastion and two dark stages)**, upgrading the network to the new **`res_conv` residual CNN** (`1.23M` params, identical ONNX I/O contract, OpenCV 5.1.0 parity `3.8e-6`) with `--photometric-jitter`, and pairing it with the new **60-stage `u60` tracker** lifts **every single metric strictly above zero** across all 18 held-out 9-stage test matches (`85,988` pure video-only rows, `61,431` stored, **`85.6%` coverage**; 12 original 5-stage + 6 Wave-2 4-stage matches):
+
+| Split (pure video-only, `u60` tracker) | Model | Coverage | State Acc / F1 | Stick-9 / MAE | Top-1 / Top-5 (covered) | Top-5 overall (`sil=0`) vs joint prior | `jump` AP | `attack` AP | `special` AP | `shield` AP |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **All 9 stages (`18` matches, `85,988` rows)** | `conv4` (5-stage) | 85.6% | 77.7% / 0.578 | 47.1% / 0.373 | 33.7% / 61.5% | 52.5% vs 52.7% | 0.374 | 0.221 | 0.164 | 0.529 |
+| | **`res_conv` (9-stage)** | **85.6%** | **83.5% / 0.666** | **49.1% / 0.351** | **35.2% / 63.8%** | **54.4% vs 52.7%** | **0.430** | **0.252** | **0.224** | **0.572** |
+| **Orig 5 stages (`12` matches, `51,310` rows)** | `conv4` (5-stage) | 85.1% | 79.6% / 0.584 | 47.0% / 0.373 | 33.8% / 62.0% | 52.8% vs 52.1% | 0.375 | 0.233 | 0.172 | 0.518 |
+| | **`res_conv` (9-stage)** | **85.1%** | **83.0% / 0.665** | **48.7% / 0.354** | **35.1% / 63.9%** | **54.4% vs 52.1%** | **0.439** | **0.262** | **0.225** | **0.560** |
+| **Wave-2 4 stages (`6` matches, `34,678` rows)** | `conv4` (5-stage) | 86.4% | 74.9% / 0.569 | 47.1% / 0.374 | 33.4% / 60.8% | 52.0% vs 53.7% | 0.375 | 0.205 | 0.157 | 0.547 |
+| | **`res_conv` (9-stage)** | **86.4%** | **84.2% / 0.665** | **49.6% / 0.347** | **35.4% / 63.7%** | **54.4% vs 53.7%** | **0.423** | **0.237** | **0.226** | **0.588** |
+
+- **24 / 24 bootstrap 95% CIs (`res_conv` 9-stage minus `conv4` 5-stage, across all 8 metrics × all 3 splits) are strictly positive above zero** (on all 18 matches: state `+5.8%` `[+5.3%, +6.4%]`, stick `+2.1%` `[+1.7%, +2.6%]`, top-5 `+2.3%` `[+1.9%, +2.7%]`, jump `+0.056` `[+0.046, +0.069]`, attack `+0.030` `[+0.020, +0.041]`, special `+0.060` `[+0.049, +0.071]`, shield `+0.043` `[+0.034, +0.054]`).
+- **Even with every silent frame counted as wrong, pure video-only Top-5 whole input (`54.4%`) now strictly beats the strong joint prior (`52.1%–53.7%`) on every split**, closing the gap noted in the earlier 5-stage pilot.
+- **Rare states are now learned:** on the 18-match oracle test (`5,281` crops, `ECE = 0.026`), `grounded` reaches `0.900` F1, `shielding` `0.870`, `airborne` `0.846`, `ledge_hang` `0.830`, and `hitstun` `0.595`.
+
 ## Limits
 
 - **In the first pilot, and in all "telemetry" columns, the crops know where the fighter is.** Telemetry places them, with noise of 0.8 units sideways and 1.5 in height, constant over a window and across the crops of one camera. A real tracker also loses fighters and swaps them. The context (`x`, `y`, ledges, opponent) comes from the same source. These are scores of inverse dynamics behind a good tracker, **not of video to inputs from end to end**.
